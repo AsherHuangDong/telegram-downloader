@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Name=Telegram Downloader
+Comment=Professional Telegram downloader based on iyear/tdl
+# The Exec line includes %u to pass the URL to the application
+Exec=/usr/local/bin/telegram-downloader.exe %u
+Terminal=false
+Type=Application
+Icon=telegram-downloader.exe
+Categories=Utility;
+StartupWMClass=telegram-downloader.exe
+
+ 

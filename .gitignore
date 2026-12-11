@@ -1,0 +1,32 @@
+# ----- Build outputs -----
+.task
+.wails
+bin
+frontend/dist
+frontend/node_modules
+
+# ----- Logs & diagnostics -----
+*.log
+logs/
+
+# ----- Telegram auth / session data (NEVER commit) -----
+# tdl/core 的 bbolt session 文件、Desktop session 导入结果、验证码与密码等
+# 任何形式的凭据都不得进入版本库。
+*.session
+*.session-journal
+*.session.db
+session/
+sessions/
+data/
+*.tdl-session
+.env
+.env.*
+*.key
+*.pem
+
+# ----- OS / editor -----
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
