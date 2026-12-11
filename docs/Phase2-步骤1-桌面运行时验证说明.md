@@ -288,7 +288,33 @@ _ "github.com/pczx/telegram-downloader/internal/apicheck"
 
 ---
 
-## 十、请你反馈的内容
+## 十一、附：顺手修掉的一个构建噪音
+
+Wails v3 模板把 iOS 脚手架放在 `build/ios/`（`main_ios.go` / `app_options_ios.go` /
+`app_options_default.go`），它们声明 `package main` 但**没有 `func main`**——
+因为 iOS 构建并不把它们当独立包编译，而是用 `-overlay build/ios/xcode/overlay.json`
+把这些文件覆盖注入到根包的 `main.go`（见 `build/ios/Taskfile.yml` 的 build 任务）。
+
+后果：在 Windows 上执行 `go build ./...` 会把 `build/ios` 当成一个缺 main 的 main 包，
+报 `function main is undeclared in the main package`。
+
+**处理**：在 `build/ios/` 加一个嵌套模块（`build/ios/go.mod`），把它从根模块的包集合中隔离。
+
+处理后实测：
+
+| 检查 | 结果 |
+|---|---|
+| `go build ./...` | 退出码 0（修复前失败） |
+| `go vet ./...` | 退出码 0 |
+| `go test ./...` | 全部 ok |
+| `go build build/ios/scripts/deps/install_deps.go` | 退出码 0（iOS 依赖检查脚本仍可用） |
+| `wails3 generate bindings -ts -i` | 仍为 `387 Packages, 2 Services, 3 Methods, 1 Model, 2 Events` |
+
+`build/ios/go.mod` 内附有完整注释说明其存在理由，避免后续被误删。
+
+---
+
+## 十二、请你反馈的内容
 
 跑完第 5.3 节后，请告诉我：
 
