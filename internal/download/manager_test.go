@@ -2,6 +2,34 @@ package download
 
 import "testing"
 
+func TestFailedItemsPicksOnlyFailedEntries(t *testing.T) {
+	items := []ItemSpec{
+		{ChatID: 1, MessageID: 10, OriginalName: "a.jpg"},
+		{ChatID: 1, MessageID: 11, OriginalName: "b.jpg"},
+		{ChatID: 2, MessageID: 10, OriginalName: "c.jpg"},
+	}
+	byKey := make(map[string]ItemSpec, len(items))
+	for _, it := range items {
+		byKey[progressKey(it.ChatID, it.MessageID)] = it
+	}
+
+	files := []FileProgress{
+		{ChatID: 1, MessageID: 10, Status: StatusCompleted},
+		{ChatID: 1, MessageID: 11, Status: StatusFailed},
+		{ChatID: 2, MessageID: 10, Status: StatusCanceled},
+	}
+	got := failedItems(files, byKey)
+	if len(got) != 1 || got[0].MessageID != 11 || got[0].OriginalName != "b.jpg" {
+		t.Fatalf("failedItems = %+v, want only message 11", got)
+	}
+
+	// 会话 + 消息 ID 必须成对匹配：ChatID 不同不能算同一个条目。
+	files = []FileProgress{{ChatID: 3, MessageID: 11, Status: StatusFailed}}
+	if got = failedItems(files, byKey); len(got) != 0 {
+		t.Fatalf("failedItems = %+v, want empty for unknown chat", got)
+	}
+}
+
 func TestOnFileProgressKeepsChatScopedFileSnapshots(t *testing.T) {
 	m := NewManager(Options{})
 	const taskID = "task-1"

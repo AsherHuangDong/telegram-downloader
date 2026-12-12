@@ -3,10 +3,13 @@ package download
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/iyear/tdl/core/downloader"
 	"github.com/iyear/tdl/core/tmedia"
+
+	"github.com/pczx/telegram-downloader/internal/apperr"
 )
 
 func TestSanitizeFileName(t *testing.T) {
@@ -108,6 +111,28 @@ func TestUniquePath(t *testing.T) {
 	}
 	if want := "a (1).txt"; baseOf(got2) != want {
 		t.Errorf("UniquePath base = %q, want %q", baseOf(got2), want)
+	}
+}
+
+func TestSpaceError(t *testing.T) {
+	dir := `D:\downloads`
+
+	if err := spaceError(0, 0, dir); err != nil {
+		t.Fatalf("零需求不应报错，得到 %v", err)
+	}
+	if err := spaceError(100<<20, 1<<30, dir); err != nil {
+		t.Fatalf("空间充足不应报错，得到 %v", err)
+	}
+	// 刚好差 64 MB 余量也应该拦下。
+	err := spaceError(100<<20, 150<<20, dir)
+	if err == nil {
+		t.Fatal("空间不足应当报错")
+	}
+	if code := apperr.CodeOf(err); code != apperr.CodeIO {
+		t.Fatalf("错误码 = %s, want %s", code, apperr.CodeIO)
+	}
+	if msg := apperr.MessageOf(err); !strings.Contains(msg, "磁盘剩余空间不足") {
+		t.Fatalf("提示不友好：%q", msg)
 	}
 }
 

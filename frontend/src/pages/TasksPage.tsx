@@ -76,6 +76,15 @@ export function TasksPage({
         }
     };
 
+    const retryFailed = async (taskId: string) => {
+        try {
+            await downloads.retryFailed(taskId);
+            onRefresh();
+        } catch (err) {
+            setError(errorMessage(err));
+        }
+    };
+
     const openDirectory = async (dir: string) => {
         try {
             await dialogs.openDirectory(dir);
@@ -198,6 +207,14 @@ export function TasksPage({
                                             onClick={() => cancel(task.id)}
                                         >
                                             取消
+                                        </button>
+                                    )}
+                                    {!running && task.failed > 0 && (
+                                        <button
+                                            className="btn btn-primary btn-sm"
+                                            onClick={() => retryFailed(task.id)}
+                                        >
+                                            重试失败项
                                         </button>
                                     )}
                                     {!running && (

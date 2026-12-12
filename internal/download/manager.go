@@ -370,7 +370,35 @@ func (m *Manager) run(taskID string, runCtx context.Context) {
 		return
 	}
 	if len(elems) == 0 {
-		m.finish(taskID, TaskFailed, "没有可下载的文件")
+		// 常见原因（没有写权限、磁盘满）都在逐文件失败里，
+		// 任务级提示要带上它，否则用户只看到「没有可下载的文件」不知道错在哪。
+		msg := "没有可下载的文件"
+		m.mu.RLock()
+		failed, first := 0, ""
+		if t := m.tasks[taskID]; t != nil {
+			for _, f := range t.Files {
+				if f.Status != StatusFailed {
+					continue
+				}
+				failed++
+				if first == "" {
+					first = f.Error
+				}
+			}
+		}
+		m.mu.RUnlock()
+		if failed > 0 && first != "" {
+			msg = fmt.Sprintf("%d 个文件全部失败：%s", failed, first)
+		}
+		m.finish(taskID, TaskFailed, msg)
+		return
+	}
+
+	// 阶段一之后就能算出真实体积，先做磁盘预检，避免下到一半把盘写满。
+	if err := m.checkDiskSpace(task, elems); err != nil {
+		msg := apperr.MessageOf(err)
+		m.finalize(taskID, elems, nil, StatusFailed, msg)
+		m.finish(taskID, TaskFailed, msg)
 		return
 	}
 
@@ -585,16 +613,17 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec) *El
 			}
 		}
 		if err != nil {
+			reason := "无法创建临时文件：" + apperr.MessageOf(err)
 			m.onFileProgress(task.ID, FileProgress{
 				TaskID:    task.ID,
 				ChatID:    item.ChatID,
 				MessageID: item.MessageID,
 				Name:      saveName,
 				Status:    StatusFailed,
-				Error:     "创建临时文件失败：" + err.Error(),
+				Error:     reason,
 			})
 			m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
-				media.Name, saveName, finalPath, media.Size, StatusFailed, "创建临时文件失败："+err.Error())
+				media.Name, saveName, finalPath, media.Size, StatusFailed, reason)
 			return nil
 		}
 		// UniquePath may append a suffix when a same-named file is already being downloaded.
@@ -949,6 +978,87 @@ func (m *Manager) DiscardPartial(id int64) error {
 	return apperr.New(apperr.CodeNotFound, "断点记录不存在")
 }
 
+// checkDiskSpace 在真正落盘前预估所需空间，空间不足时直接失败并给出可读原因。
+//
+// 只统计还没下完的部分（续传任务按剩余字节算），并留 64 MB 余量给
+// 文件系统与同时进行的最小写入，避免刚好卡在临界值上。
+func (m *Manager) checkDiskSpace(task *Task, elems []*Elem) error {
+	free, ok := diskFree(task.Dir)
+	if !ok {
+		// 取不到可用空间就不拦，交给写入时的 ENOSPC 处理。
+		return nil
+	}
+
+	var required int64
+	for _, e := range elems {
+		remain := e.Media.Size - e.Start
+		if remain > 0 {
+			required += remain
+		}
+	}
+	return spaceError(required, free, task.Dir)
+}
+
+// spaceError 判断所需空间是否够用，留 64 MB 余量给文件系统与其他写入。
+//
+// 单独拆出来便于单测（真实磁盘可用空间不可控）。
+func spaceError(required, free int64, dir string) error {
+	if required <= 0 {
+		return nil
+	}
+	const margin = 64 << 20
+	if required+margin <= free {
+		return nil
+	}
+	return apperr.New(apperr.CodeIO, fmt.Sprintf(
+		"磁盘剩余空间不足：本次需要 %s，%s 只剩 %s",
+		DescribeSize(required), dir, DescribeSize(free)))
+}
+
+// RetryFailed 把任务里失败的条目重新入队，返回新任务 ID。
+//
+// 只重下失败项：已完成的文件不重复下载，也不会覆盖已落盘的成品。
+func (m *Manager) RetryFailed(ctx context.Context, taskID string) (string, error) {
+	m.mu.RLock()
+	task := m.tasks[taskID]
+	if task == nil {
+		m.mu.RUnlock()
+		return "", apperr.New(apperr.CodeNotFound, "任务不存在")
+	}
+	dir, status := task.Dir, task.Status
+	items := append([]ItemSpec(nil), task.Items...)
+	files := append([]FileProgress(nil), task.Files...)
+	m.mu.RUnlock()
+
+	if status == TaskRunning || status == TaskPending {
+		return "", apperr.New(apperr.CodeBusy, "任务还在进行中，请等待结束或先取消")
+	}
+
+	byKey := make(map[string]ItemSpec, len(items))
+	for _, it := range items {
+		byKey[progressKey(it.ChatID, it.MessageID)] = it
+	}
+	retry := failedItems(files, byKey)
+	if len(retry) == 0 {
+		return "", apperr.New(apperr.CodeInvalidArgument, "这个任务没有失败的条目")
+	}
+	return m.enqueue(dir, retry, nil), nil
+}
+
+// failedItems 从任务的条目里挑出状态为失败的那些。
+func failedItems(files []FileProgress, byKey map[string]ItemSpec) []ItemSpec {
+	retry := make([]ItemSpec, 0, len(files))
+	for _, f := range files {
+		if f.Status != StatusFailed {
+			continue
+		}
+		if it, ok := byKey[progressKey(f.ChatID, f.MessageID)]; ok {
+			retry = append(retry, it)
+		}
+	}
+	return retry
+}
+
 // finalize 关闭文件句柄，保留完整文件并删除不完整临时文件。
 func (m *Manager) finalize(taskID string, elems []*Elem, states []FileProgress, fallbackStatus, fallbackError string) {
 	m.mu.RLock()
@@ -979,6 +1089,10 @@ func (m *Manager) finalize(taskID string, elems []*Elem, states []FileProgress, 
 			if state.Error == "" && state.Status == StatusFailed {
 				state.Error = "下载未能完成"
 			}
+		}
+		if state.Status == StatusCanceled {
+			// 取消是用户主动行为，不是错误；界面按「已取消」展示即可。
+			state.Error = ""
 		}
 
 		closeErr := e.Close()

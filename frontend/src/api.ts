@@ -149,6 +149,8 @@ export const downloads = {
         unwrap(await DownloadService.ResumePartial(id), "续传失败"),
     discardPartial: async (id: number) =>
         unwrapVoid(await DownloadService.DiscardPartial(id)),
+    retryFailed: async (taskId: string) =>
+        unwrap(await DownloadService.RetryFailed(taskId), "重试失败项失败"),
 };
 
 // ---- 整会话批量下载 ----

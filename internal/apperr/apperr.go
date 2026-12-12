@@ -87,11 +87,15 @@ func CodeOf(err error) Code {
 
 // MessageOf 提取面向用户的中文提示。
 //
-// 非应用错误返回其原始文本，并附带「未知错误」前缀，避免把 Go 内部错误
-// 当成权威提示直接展示。
+// 已知的底层错误（取消、超时、磁盘满、限流、网络断开等）会被翻译成人话；
+// 仍然无法识别的错误才附带「未知错误」前缀，避免把 Go 内部错误当成权威提示。
 func MessageOf(err error) string {
 	if err == nil {
 		return ""
+	}
+	classified := Classify(err)
+	if classified.Code != CodeUnknown {
+		return classified.Message
 	}
 	var appErr *Error
 	if errors.As(err, &appErr) {

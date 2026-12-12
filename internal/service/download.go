@@ -73,6 +73,15 @@ func (s *DownloadService) Cancel(taskID string) *ErrorPayload {
 	return nil
 }
 
+// RetryFailed 把任务里失败的条目重新入队，返回新任务 ID。
+func (s *DownloadService) RetryFailed(taskID string) (string, *ErrorPayload) {
+	newID, err := s.manager.RetryFailed(context.Background(), taskID)
+	if err != nil {
+		return "", ptr(Failure(err))
+	}
+	return newID, nil
+}
+
 // Remove 移除一个已结束的任务。
 func (s *DownloadService) Remove(taskID string) *ErrorPayload {
 	if err := s.manager.Remove(taskID); err != nil {

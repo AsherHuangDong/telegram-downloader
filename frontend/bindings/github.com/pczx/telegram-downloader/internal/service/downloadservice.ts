@@ -68,6 +68,13 @@ export function ResumePartial(id: number): $CancellablePromise<[string, $models.
 }
 
 /**
+ * RetryFailed 把任务里失败的条目重新入队，返回新任务 ID。
+ */
+export function RetryFailed(taskID: string): $CancellablePromise<[string, $models.ErrorPayload | null]> {
+    return $Call.ByID(1734192289, taskID);
+}
+
+/**
  * Start 创建一个下载任务。
  */
 export function Start(dir: string, items: download$0.ItemSpec[] | null): $CancellablePromise<[string, $models.ErrorPayload | null]> {
