@@ -286,21 +286,31 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	media, rerr := s.resolver.ResolveMedia(ctx, chatID, messageID)
+	// 先看有没有指定清晰度：指定了就只解析那一版，不要再解析原文件。
+	var media *tmedia.Media
+	var rerr error
 	if altRaw := r.URL.Query().Get("alt"); altRaw != "" {
 		docID, perr := strconv.ParseInt(altRaw, 10, 64)
 		if perr != nil {
 			http.Error(w, "清晰度参数无效", http.StatusBadRequest)
 			return
 		}
-		if ar, ok := s.resolver.(AltResolver); ok {
-			if alt, aerr := ar.ResolveAltMedia(ctx, chatID, messageID, docID); aerr == nil && alt != nil {
-				media, rerr = alt, nil
-			} else if aerr != nil {
-				http.Error(w, "无法解析该清晰度（可能已失效）", http.StatusNotFound)
-				return
-			}
+		ar, ok := s.resolver.(AltResolver)
+		if !ok {
+			http.Error(w, "当前服务不支持清晰度切换", http.StatusNotImplemented)
+			return
 		}
+		alt, aerr := ar.ResolveAltMedia(ctx, chatID, messageID, docID)
+		if aerr != nil || alt == nil {
+			http.Error(w, "无法解析该清晰度（可能已失效）", http.StatusNotFound)
+			return
+		}
+		media = alt
+		// 用这一版自己的文件名：不同清晰度可能连容器都不同（mp4/mkv），
+		// Content-Type 必须跟着实际文件走，否则 <video> 会拒绝播放。
+		name = media.Name
+	} else {
+		media, rerr = s.resolver.ResolveMedia(ctx, chatID, messageID)
 	}
 	if rerr != nil || media == nil {
 		http.Error(w, "无法解析该消息的媒体（可能已失效或无权限）", http.StatusNotFound)

@@ -69,6 +69,10 @@ type ItemSpec struct {
 	OriginalName string `json:"originalName"`
 	// CustomName 用户自定义文件名（可为空）。
 	CustomName string `json:"customName"`
+	// TargetPath 用户在「另存为」对话框里选定的完整路径。
+	// 非空时直接写这个路径（目录不存在会创建、同名文件会被覆盖），
+	// 忽略任务目录、子目录和命名模板。
+	TargetPath string `json:"targetPath,omitempty"`
 	// Caption 消息文本，供文件名模板的 FileCaption 变量使用。
 	Caption string `json:"caption"`
 }
@@ -646,6 +650,11 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec) *El
 		}
 
 		saveName := m.saveNameFor(item, media)
+		explicit := strings.TrimSpace(item.TargetPath) != ""
+		if explicit {
+			// 用户已经用「另存为」定好目录和文件名，直接照这个路径写。
+			saveName = filepath.Base(item.TargetPath)
+		}
 
 		// 续传：复用已存在的临时文件，从已连续下载的位置继续。
 		if rec := task.resume; rec != nil &&
@@ -675,7 +684,23 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec) *El
 		var finalPath string
 		var f *os.File
 		targetDir := task.Dir
-		if m.subfolderByChat() {
+		if explicit {
+			targetDir = filepath.Dir(item.TargetPath)
+			if err := os.MkdirAll(targetDir, 0o755); err != nil {
+				reason := "无法创建目标目录：" + apperr.MessageOf(err)
+				m.onFileProgress(task.ID, FileProgress{
+					TaskID:    task.ID,
+					ChatID:    item.ChatID,
+					MessageID: item.MessageID,
+					Name:      saveName,
+					Status:    StatusFailed,
+					Error:     reason,
+				})
+				m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
+					media.Name, saveName, item.TargetPath, media.Size, StatusFailed, reason)
+				return nil
+			}
+		} else if m.subfolderByChat() {
 			targetDir = filepath.Join(task.Dir, SubfolderName(item.ChatName, item.ChatID))
 			if err := os.MkdirAll(targetDir, 0o755); err != nil {
 				reason := "无法创建会话目录：" + apperr.MessageOf(err)
@@ -693,7 +718,8 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec) *El
 			}
 		}
 		// --skip-same：同名（去扩展）+ 同大小的文件已经在目标目录时直接跳过。
-		if m.skipSameOn() {
+		// 用户明确用「另存为」指定了路径时不跳过，按他的选择覆盖。
+		if m.skipSameOn() && !explicit {
 			if existing, found := FindSameFile(targetDir, saveName, media.Size); found {
 				m.mu.Lock()
 				task.TotalBytes += media.Size
@@ -716,24 +742,30 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec) *El
 			}
 		}
 
-		for attempt := 0; attempt < 1000; attempt++ {
-			finalPath = UniquePath(targetDir, saveName)
-			tmpPath := finalPath + TempExt
-			f, err = os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-			if err == nil {
-				if _, statErr := os.Stat(finalPath); os.IsNotExist(statErr) {
+		if explicit {
+			// 目标路径是用户选的，重名视为同意覆盖：临时文件直接覆盖写，完成后 rename 覆盖目标。
+			finalPath = item.TargetPath
+			f, err = os.OpenFile(finalPath+TempExt, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+		} else {
+			for attempt := 0; attempt < 1000; attempt++ {
+				finalPath = UniquePath(targetDir, saveName)
+				tmpPath := finalPath + TempExt
+				f, err = os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+				if err == nil {
+					if _, statErr := os.Stat(finalPath); os.IsNotExist(statErr) {
+						break
+					}
+					_ = f.Close()
+					_ = os.Remove(tmpPath)
+					if _, statErr := os.Stat(finalPath); statErr == nil {
+						err = os.ErrExist
+					} else {
+						err = statErr
+					}
+				}
+				if !os.IsExist(err) {
 					break
 				}
-				_ = f.Close()
-				_ = os.Remove(tmpPath)
-				if _, statErr := os.Stat(finalPath); statErr == nil {
-					err = os.ErrExist
-				} else {
-					err = statErr
-				}
-			}
-			if !os.IsExist(err) {
-				break
 			}
 		}
 		if err != nil {

@@ -397,6 +397,8 @@ function MediaViewer({
 
                 {url && video && (
                     <video
+                        // key 绑定源地址：切换清晰度时重建元素，避免 WebView 复用旧缓冲。
+                        key={activeVariant || url}
                         className="viewer-video"
                         src={activeVariant || url}
                         controls
@@ -940,13 +942,7 @@ export function MessagePage({
         msgs: Message[];
         index: number;
     } | null>(null);
-    // 单文件下载弹窗：下载一个文件前先确认「存到哪个目录」和「叫什么名字」。
-    const [dlDialog, setDlDialog] = useState<{
-        msg: Message;
-        dir: string;
-        name: string;
-    } | null>(null);
-    const [dlBusy, setDlBusy] = useState(false);
+    // 单文件下载不再自建表单：直接弹系统「另存为」，目录与文件名都在系统窗口里定。
     const listRef = useRef<HTMLDivElement | null>(null);
 
     // 搜索状态：keyword 是输入框，activeKeyword 是已提交的查询；
@@ -1357,21 +1353,54 @@ export function MessagePage({
         }
     };
 
+    /** saveOne 下载单个文件：弹系统「另存为」对话框选目录和文件名，再按该路径下载。 */
+    const saveOne = async (msg: Message) => {
+        const media = msg.media;
+        if (!media) {
+            return;
+        }
+        setError("");
+        setQuickKey(String(msg.id));
+        try {
+            const target = await dialogs.saveFile("保存文件", dir || defaultDir, media.name);
+            if (!target) {
+                return; // 用户取消
+            }
+            const sep = target.includes("\\") ? "\\" : "/";
+            const at = target.lastIndexOf(sep);
+            const folder = at > 0 ? target.slice(0, at) : dir || defaultDir;
+            const fileName = at >= 0 ? target.slice(at + 1) : target;
+            await onStartDownload(folder, [
+                {
+                    chatId: chat.id,
+                    chatName: chat.title,
+                    messageId: msg.id,
+                    originalName: media.name,
+                    customName: "",
+                    caption: msg.text ?? "",
+                    targetPath: target,
+                } as ItemSpec,
+            ]);
+            setNote(`已加入下载队列：${fileName}`);
+            setSelection({});
+        } catch (err) {
+            setError(errorMessage(err));
+        } finally {
+            setQuickKey("");
+        }
+    };
+
     const start = async () => {
         if (selected.length === 0) {
             setError("请至少选择一个文件");
             return;
         }
-        // 只选了一个文件：走和单条下载一样的确认弹窗（选目录 + 定文件名）。
+        // 只选了一个文件：走和单条下载一样的系统「另存为」。
         if (selected.length === 1) {
             const one = selected[0];
             const msg = sourceMsgs.find((m) => m.id === one.messageId);
             if (msg && msg.media) {
-                setDlDialog({
-                    msg,
-                    dir: dir || defaultDir,
-                    name: one.customName || one.originalName,
-                });
+                await saveOne(msg);
                 return;
             }
         }
@@ -1403,18 +1432,14 @@ export function MessagePage({
     };
 
     /** quickDownload 只下这一行的内容（单条或整个相册），不用先勾选再点右下角。
-     *  单个文件：先弹窗让用户选目录、确认文件名；多个文件（相册）：默认目录 + 原始文件名。 */
+     *  单个文件：弹系统「另存为」；多个文件（相册）：默认目录 + 原始文件名。 */
     const quickDownload = async (msgs: Message[]) => {
         const items = msgs.filter((m) => m.media);
         if (items.length === 0) {
             return;
         }
         if (items.length === 1) {
-            setDlDialog({
-                msg: items[0],
-                dir: dir || defaultDir,
-                name: items[0].media!.name,
-            });
+            await saveOne(items[0]);
             return;
         }
         const targetDir = defaultDir || dir;
@@ -1441,61 +1466,6 @@ export function MessagePage({
             setError(errorMessage(err));
         } finally {
             setQuickKey("");
-        }
-    };
-
-    /** confirmSingleDownload 按弹窗里确认的目录与文件名下载这一个文件。 */
-    const confirmSingleDownload = async () => {
-        if (!dlDialog) {
-            return;
-        }
-        const targetDir = dlDialog.dir.trim();
-        const name = dlDialog.name.trim();
-        if (!targetDir) {
-            setError("请先选择保存目录");
-            return;
-        }
-        if (!name) {
-            setError("文件名不能为空");
-            return;
-        }
-        setDlBusy(true);
-        setError("");
-        try {
-            await onStartDownload(targetDir, [
-                {
-                    chatId: chat.id,
-                    chatName: chat.title,
-                    messageId: dlDialog.msg.id,
-                    originalName: dlDialog.msg.media!.name,
-                    customName: name === dlDialog.msg.media!.name ? "" : name,
-                    caption: dlDialog.msg.text ?? "",
-                },
-            ]);
-            setNote(`已加入下载队列：${name}`);
-            setDlDialog(null);
-        } catch (err) {
-            setError(errorMessage(err));
-        } finally {
-            setDlBusy(false);
-        }
-    };
-
-    /** pickDialogDir 在下载弹窗里选目录。 */
-    const pickDialogDir = async () => {
-        if (!dlDialog) {
-            return;
-        }
-        try {
-            const picked = await dialogs.chooseDirectory(
-                "选择保存目录",
-                dlDialog.dir || defaultDir
-            );
-            if (picked) {
-                setDlDialog({...dlDialog, dir: picked});
-            }
-        } catch (err) {
-            setError(errorMessage(err));
         }
     };
 
@@ -1719,82 +1689,6 @@ export function MessagePage({
             </div>
 
             {note && <div className="toast-inline">{note}</div>}
-
-            {dlDialog && (
-                <div
-                    className="modal-backdrop"
-                    onClick={() => setDlDialog(null)}
-                >
-                    <div
-                        className="modal-card"
-                        onClick={(e) => e.stopPropagation()}
-                    >
-                        <h3>下载文件</h3>
-                        <div className="muted modal-sub">
-                            {dlDialog.msg.media?.name}
-                            {dlDialog.msg.media
-                                ? ` · ${mediaMeta(dlDialog.msg.media)}`
-                                : ""}
-                        </div>
-                        <label className="form-row">
-                            <span>保存目录</span>
-                            <div className="input-with-button">
-                                <input
-                                    className="input"
-                                    value={dlDialog.dir}
-                                    placeholder="选择或输入保存目录"
-                                    onChange={(e) =>
-                                        setDlDialog({
-                                            ...dlDialog,
-                                            dir: e.target.value,
-                                        })
-                                    }
-                                />
-                                <button
-                                    className="btn btn-ghost"
-                                    onClick={pickDialogDir}
-                                >
-                                    选择…
-                                </button>
-                            </div>
-                        </label>
-                        <label className="form-row">
-                            <span>文件名</span>
-                            <input
-                                className="input"
-                                value={dlDialog.name}
-                                autoFocus
-                                onChange={(e) =>
-                                    setDlDialog({
-                                        ...dlDialog,
-                                        name: e.target.value,
-                                    })
-                                }
-                                onKeyDown={(e) => {
-                                    if (e.key === "Enter" && !dlBusy) {
-                                        void confirmSingleDownload();
-                                    }
-                                }}
-                            />
-                        </label>
-                        <div className="modal-actions">
-                            <button
-                                className="btn btn-ghost"
-                                onClick={() => setDlDialog(null)}
-                            >
-                                取消
-                            </button>
-                            <button
-                                className="btn btn-primary"
-                                disabled={dlBusy}
-                                onClick={confirmSingleDownload}
-                            >
-                                {dlBusy ? "加入中…" : "开始下载"}
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            )}
 
             {forwardMsgs.length > 0 && (
                 <div

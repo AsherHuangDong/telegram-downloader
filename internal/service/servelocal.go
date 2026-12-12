@@ -32,8 +32,18 @@ type mediaResolver struct {
 	client *telegram.Client
 }
 
+// 编译期断言：清晰度切换依赖这个接口，缺方法就会退化成永远返回原文件。
+var _ serve.AltResolver = mediaResolver{}
+
 func (r mediaResolver) ResolveMedia(ctx context.Context, chatID int64, messageID int) (*tmedia.Media, error) {
 	return r.client.ResolveMedia(ctx, chatID, messageID)
+}
+
+// ResolveAltMedia 让 mediaResolver 同时满足 serve.AltResolver。
+// 少了这个方法，播放器传 ?alt= 时类型断言会失败、静默回落到原文件，
+// 表现就是「切换清晰度画质没变化」。
+func (r mediaResolver) ResolveAltMedia(ctx context.Context, chatID int64, messageID int, docID int64) (*tmedia.Media, error) {
+	return r.client.ResolveAltMedia(ctx, chatID, messageID, docID)
 }
 
 // ServeRequest 是启动服务的参数：既可以直接给链接，也可以给会话 + 消息 ID。

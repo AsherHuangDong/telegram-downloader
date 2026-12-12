@@ -91,6 +91,13 @@ export interface ItemSpec {
     "customName": string;
 
     /**
+     * TargetPath 用户在「另存为」对话框里选定的完整路径。
+     * 非空时直接写这个路径（目录不存在会创建、同名文件会被覆盖），
+     * 忽略任务目录、子目录和命名模板。
+     */
+    "targetPath"?: string;
+
+    /**
      * Caption 消息文本，供文件名模板的 FileCaption 变量使用。
      */
     "caption": string;

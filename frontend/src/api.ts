@@ -324,6 +324,14 @@ export const settings = {
 // ---- 系统对话框 ----
 
 export const dialogs = {
+    /** 系统「另存为」对话框：目录和文件名都在系统窗口里选，取消返回空串。 */
+    saveFile: async (title: string, defaultDir: string, defaultName: string) => {
+        const [path, err] = await DialogService.SaveFile(title, defaultDir, defaultName);
+        if (err) {
+            throw new ApiError(err, "选择保存路径失败");
+        }
+        return path ?? "";
+    },
     chooseDirectory: async (title: string, defaultDir: string) => {
         // 用户取消时后端返回空串 + 无错误，这里直接取第一个元素。
         const [path, err] = await DialogService.ChooseDirectory(title, defaultDir);

@@ -1,0 +1,13 @@
+清晰度链路实测（2026-12-13 06:26，本机服务 127.0.0.1:3573，真实账号）
+
+1) 不带 alt，取原文件
+GET /dl/5805061762/4821/playtest.mp4?inline=1
+-> 200，bytes=346421，Content-Type=video/mp4
+
+2) 带一个不存在的 alt docID
+GET /dl/5805061762/4821/playtest.mp4?inline=1&alt=1
+-> 404，body=无法解析该清晰度（可能已失效）
+
+说明：修复前 serve.handleFile 里的 `s.resolver.(AltResolver)` 类型断言必然失败，
+?alt= 被静默忽略，上面第 2 条请求会返回 200 和原文件字节。现在能返回
+“无法解析该清晰度”，证明 alt 分支真的被执行、并按 docID 去解析指定版本。

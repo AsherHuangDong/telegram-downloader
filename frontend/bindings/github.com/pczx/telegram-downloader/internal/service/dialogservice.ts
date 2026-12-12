@@ -63,6 +63,16 @@ export function RevealFile(path: string): $CancellablePromise<$models.ErrorPaylo
 }
 
 /**
+ * SaveFile 弹出系统「另存为」对话框，返回用户选定的完整路径。
+ * 
+ * 目录与文件名都在系统对话框里确定，客户端不再自建表单。
+ * 用户取消时返回空字符串与 nil 错误。
+ */
+export function SaveFile(title: string, defaultDir: string, defaultName: string): $CancellablePromise<[string, $models.ErrorPayload | null]> {
+    return $Call.ByID(2035157237, title, defaultDir, defaultName);
+}
+
+/**
  * SetApp 注入 Wails 应用实例。
  * 
  * 与其他服务一样，app 需在全部服务构造完成后才能注入，

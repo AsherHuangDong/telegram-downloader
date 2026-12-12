@@ -299,6 +299,33 @@ func (s *DialogService) ChooseDirectory(title string, defaultDir string) (string
 	return path, nil
 }
 
+// SaveFile 弹出系统「另存为」对话框，返回用户选定的完整路径。
+//
+// 目录与文件名都在系统对话框里确定，客户端不再自建表单。
+// 用户取消时返回空字符串与 nil 错误。
+func (s *DialogService) SaveFile(title string, defaultDir string, defaultName string) (string, *ErrorPayload) {
+	if s.app == nil {
+		return "", ptr(Failuref(apperr.CodeUnknown, "应用尚未就绪"))
+	}
+
+	d := s.app.Dialog.SaveFile()
+	if title != "" {
+		d.SetMessage(title)
+	}
+	if defaultDir != "" {
+		d.SetDirectory(defaultDir)
+	}
+	if defaultName != "" {
+		d.SetFilename(defaultName)
+	}
+	path, err := d.CanCreateDirectories(true).PromptForSingleSelection()
+	if err != nil {
+		// 用户取消不算错误。
+		return "", nil
+	}
+	return path, nil
+}
+
 // OpenDirectory 在系统文件管理器中打开目录。
 func (s *DialogService) OpenDirectory(dir string) *ErrorPayload {
 	if dir == "" {
