@@ -279,36 +279,37 @@ function App() {
             )}
 
             <main className="content">
-                {menuOpen ? (
+                {/* 会话区常挂载，抽屉展开时只是隐藏：卸载再挂载会重新拉列表，出现「没有会话」闪一下 */}
+                <div className={menuOpen ? "chat-layout is-hidden" : "chat-layout"}>
+                    <div className="chat-col list">
+                        <ChatListPage
+                            activeId={chat?.id ?? 0}
+                            onSelect={(next, messageId) => {
+                                setChat(next);
+                                setJumpMessageId(messageId ?? 0);
+                            }}
+                        />
+                    </div>
+                    <div className="chat-col main">
+                        {chat ? (
+                            <MessagePage
+                                chat={chat}
+                                defaultDir={defaultDir}
+                                initialMessageId={jumpMessageId}
+                                onStartDownload={handleStartDownload}
+                                onStartChat={handleStartChat}
+                            />
+                        ) : (
+                            <div className="chat-empty">
+                                从左侧选择一个会话
+                            </div>
+                        )}
+                    </div>
+                </div>
+
+                {menuOpen && (
                     /* 抽屉作为左栏，选中的页面就地占满右栏，左右各自滚动 */
                     <div className="page-pane">{renderTab(tab)}</div>
-                ) : (
-                    <div className="chat-layout">
-                        <div className="chat-col list">
-                            <ChatListPage
-                                activeId={chat?.id ?? 0}
-                                onSelect={(next, messageId) => {
-                                    setChat(next);
-                                    setJumpMessageId(messageId ?? 0);
-                                }}
-                            />
-                        </div>
-                        <div className="chat-col main">
-                            {chat ? (
-                                <MessagePage
-                                    chat={chat}
-                                    defaultDir={defaultDir}
-                                    initialMessageId={jumpMessageId}
-                                    onStartDownload={handleStartDownload}
-                                    onStartChat={handleStartChat}
-                                />
-                            ) : (
-                                <div className="chat-empty">
-                                    从左侧选择一个会话
-                                </div>
-                            )}
-                        </div>
-                    </div>
                 )}
             </main>
 

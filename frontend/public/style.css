@@ -622,6 +622,11 @@ body {
     overflow: hidden;
 }
 
+/* 抽屉展开时把会话区藏起来（保留 DOM 与滚动位置，回来不重新加载） */
+.chat-layout.is-hidden {
+    display: none;
+}
+
 .chat-col {
     display: flex;
     flex-direction: column;
