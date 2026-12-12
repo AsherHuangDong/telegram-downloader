@@ -2,6 +2,7 @@
 import {useEffect, useRef, useState} from "react";
 import {chats, ChatType} from "../api";
 import type {Chat, SearchHit} from "../api";
+import {ChatAvatar} from "../ChatAvatar";
 import {errorMessage, formatTime, isNearBottom} from "../utils";
 
 const PAGE_SIZE = 50;
@@ -17,6 +18,7 @@ function stubChat(hit: SearchHit): Chat {
         lastDate: 0,
         unreadCount: 0,
         pinned: false,
+        hasAvatar: false,
     };
 }
 
@@ -194,18 +196,7 @@ export function ChatListPage({
                         }
                         onClick={() => onSelect(chat)}
                     >
-                        <div
-                            className={`avatar avatar-${chat.type}`}
-                            title={chat.type}
-                        >
-                            {chat.type === "channel"
-                                ? "📢"
-                                : chat.type === "group"
-                                  ? "👥"
-                                  : chat.type === "bot"
-                                    ? "🤖"
-                                    : "👤"}
-                        </div>
+                        <ChatAvatar chat={chat} />
                         <div className="chat-main">
                             <div className="chat-title-row">
                                 <span className="chat-title">{chat.title}</span>

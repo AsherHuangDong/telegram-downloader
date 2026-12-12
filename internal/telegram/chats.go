@@ -44,6 +44,8 @@ type Chat struct {
 	UnreadCount int `json:"unreadCount"`
 	// Pinned 是否置顶。
 	Pinned bool `json:"pinned"`
+	// HasAvatar 是否有真实头像（没有时前端显示默认图标，不发起取图请求）。
+	HasAvatar bool `json:"hasAvatar"`
 }
 
 // ChatQuery 是会话列表查询参数。
@@ -313,6 +315,7 @@ func buildChat(dialog *tg.Dialog, inputPeer tg.InputPeerClass, entities peer.Ent
 		if u, ok := entities.User(p.UserID); ok {
 			ch.Title = visibleName(u.FirstName, u.LastName)
 			ch.Username = u.Username
+			ch.HasAvatar = hasUserAvatar(u)
 			if u.Bot {
 				ch.Type = ChatBot
 			} else {
@@ -328,6 +331,7 @@ func buildChat(dialog *tg.Dialog, inputPeer tg.InputPeerClass, entities peer.Ent
 		if c, ok := entities.Channel(p.ChannelID); ok {
 			ch.Title = c.Title
 			ch.Username = c.Username
+			ch.HasAvatar = hasChatPhoto(c.Photo)
 			if c.Megagroup || c.Gigagroup {
 				ch.Type = ChatGroup
 			}
@@ -337,6 +341,7 @@ func buildChat(dialog *tg.Dialog, inputPeer tg.InputPeerClass, entities peer.Ent
 		ch.Type = ChatGroup
 		if c, ok := entities.Chat(p.ChatID); ok {
 			ch.Title = c.Title
+			ch.HasAvatar = hasChatPhoto(c.Photo)
 		}
 	}
 
@@ -344,6 +349,18 @@ func buildChat(dialog *tg.Dialog, inputPeer tg.InputPeerClass, entities peer.Ent
 		ch.Title = "会话 " + strconv.FormatInt(ch.ID, 10)
 	}
 	return ch
+}
+
+// hasUserAvatar 判断用户是否设置了头像。
+func hasUserAvatar(u *tg.User) bool {
+	photo, ok := u.Photo.(*tg.UserProfilePhoto)
+	return ok && photo.PhotoID != 0
+}
+
+// hasChatPhoto 判断群组 / 频道是否设置了头像（ChatPhotoEmpty 视为没有）。
+func hasChatPhoto(p tg.ChatPhotoClass) bool {
+	photo, ok := p.(*tg.ChatPhoto)
+	return ok && photo.PhotoID != 0
 }
 
 // visibleName 拼接用户的显示名。

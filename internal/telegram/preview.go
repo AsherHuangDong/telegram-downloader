@@ -84,20 +84,34 @@ func (c *Client) fetchThumb(ctx context.Context, chatID int64, messageID int) (s
 		return "", err
 	}
 
+	raw, err := fetchFileBytes(ctx, api, loc, thumbMaxBytes, "获取预览图失败")
+	if err != nil {
+		return "", err
+	}
+	if len(raw) == 0 {
+		return "", apperr.New(apperr.CodeNotFound, "这条消息没有可用预览图")
+	}
+	return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(raw), nil
+}
+
+// fetchFileBytes 按分片把一个文件位置读到内存里，最多 max 字节。
+//
+// 缩略图与头像共用：两者都是「小图、一次取完」，没必要走下载器的落盘链路。
+func fetchFileBytes(ctx context.Context, api *tg.Client, loc tg.InputFileLocationClass, max int, what string) ([]byte, error) {
 	var buf bytes.Buffer
 	offset := int64(0)
-	for buf.Len() < thumbMaxBytes {
-		result, ferr := api.UploadGetFile(ctx, &tg.UploadGetFileRequest{
+	for buf.Len() < max {
+		result, err := api.UploadGetFile(ctx, &tg.UploadGetFileRequest{
 			Location: loc,
 			Offset:   offset,
 			Limit:    thumbChunk,
 		})
-		if ferr != nil {
-			return "", apperr.Wrap(apperr.CodeNetwork, "获取预览图失败", ferr)
+		if err != nil {
+			return nil, apperr.Wrap(apperr.CodeNetwork, what, err)
 		}
 		file, ok := result.(*tg.UploadFile)
 		if !ok {
-			return "", apperr.New(apperr.CodeNetwork, "预览图返回了不支持的类型")
+			return nil, apperr.New(apperr.CodeNetwork, "服务器返回了不支持的文件类型")
 		}
 		buf.Write(file.Bytes)
 		offset += int64(len(file.Bytes))
@@ -106,11 +120,7 @@ func (c *Client) fetchThumb(ctx context.Context, chatID int64, messageID int) (s
 			break
 		}
 	}
-
-	if buf.Len() == 0 {
-		return "", apperr.New(apperr.CodeNotFound, "这条消息没有可用预览图")
-	}
-	return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(buf.Bytes()), nil
+	return buf.Bytes(), nil
 }
 
 // thumbLocation 从消息里挑一个缩略图尺寸，组装成 upload.getFile 的位置参数。

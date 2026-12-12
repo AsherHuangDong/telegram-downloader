@@ -44,6 +44,11 @@ export interface Chat {
      * Pinned 是否置顶。
      */
     "pinned": boolean;
+
+    /**
+     * HasAvatar 是否有真实头像（没有时前端显示默认图标，不发起取图请求）。
+     */
+    "hasAvatar": boolean;
 }
 
 /**

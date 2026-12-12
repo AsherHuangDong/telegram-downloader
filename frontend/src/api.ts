@@ -215,6 +215,9 @@ export const chats = {
             await ChatService.Thumb(chatId, messageId),
             "获取预览图失败"
         ),
+    /** avatar 取会话头像（data URI），频道 / 群组 / 用户通用。 */
+    avatar: async (chatId: number) =>
+        unwrap(await ChatService.Avatar(chatId), "获取会话头像失败"),
 };
 
 // ---- 下载 ----

@@ -50,6 +50,9 @@ type Client struct {
 	// 缩略图缓存：媒体预览体积小、重复打开会话时不该反复走 RPC。
 	thumbMu    sync.Mutex
 	thumbCache map[string]thumbEntry
+
+	// 头像缓存与缩略图分开存：会话列表一次翻 50 条，头像不该每条都走网络。
+	avatarCache map[string]thumbEntry
 }
 
 // connectAttempt lets concurrent callers share one handshake result.

@@ -787,6 +787,11 @@ body {
     gap: 9px;
 }
 
+/* 标题左侧的会话头像，和文字基线对齐 */
+.header-title .avatar {
+    align-self: center;
+}
+
 .header-actions {
     display: flex;
     gap: 6px;
@@ -1037,6 +1042,98 @@ body {
     display: flex;
     font-size: 12px;
     justify-content: center;
+}
+
+/* 真实头像：圆形裁切，撑满原尺寸 */
+.avatar-img {
+    object-fit: cover;
+}
+
+/* ---------- 相册：格子式预览（横向最多 3 个） ---------- */
+.media-grid {
+    display: grid;
+    gap: 6px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    margin-bottom: 6px;
+    max-width: 540px;
+}
+
+.media-cell {
+    align-items: center;
+    background: #0b0f16;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    cursor: pointer;
+    display: flex;
+    justify-content: center;
+    min-height: 90px;
+    overflow: hidden;
+    position: relative;
+}
+
+.media-cell:hover {
+    border-color: var(--accent);
+}
+
+.media-cell.is-selected {
+    border-color: var(--accent);
+    box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.media-cell img {
+    height: 100%;
+    object-fit: contain;
+    width: 100%;
+}
+
+.media-cell-icon {
+    font-size: 24px;
+}
+
+.media-cell-name {
+    background: linear-gradient(transparent, rgba(0, 0, 0, 0.82));
+    bottom: 0;
+    color: #dfe7ef;
+    font-size: 11px;
+    left: 0;
+    overflow: hidden;
+    padding: 10px 6px 3px;
+    position: absolute;
+    right: 0;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.media-cell-dl {
+    background: rgba(0, 0, 0, 0.55);
+    color: #dfe7ef;
+    opacity: 0;
+    position: absolute;
+    right: 4px;
+    top: 4px;
+    transition: opacity 0.12s ease;
+}
+
+.media-cell:hover .media-cell-dl {
+    opacity: 1;
+}
+
+.media-grid-meta {
+    color: var(--text-dim);
+    font-size: 11px;
+    margin-bottom: 6px;
+}
+
+/* 相册文案排在预览图下面 */
+.media-caption {
+    margin: 4px 0 0;
+}
+
+.group-selected {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 8px;
 }
 
 /* #标签：可点，点了就在当前会话里搜这个标签 */

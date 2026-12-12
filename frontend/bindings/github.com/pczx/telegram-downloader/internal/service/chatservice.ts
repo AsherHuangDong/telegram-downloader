@@ -19,6 +19,13 @@ import * as telegram$0 from "../telegram/models.js";
 import * as $models from "./models.js";
 
 /**
+ * Avatar 返回会话头像的 data URI（频道 / 群组 / 用户都支持）。
+ */
+export function Avatar(chatID: number): $CancellablePromise<[string, $models.ErrorPayload | null]> {
+    return $Call.ByID(2177976493, chatID);
+}
+
+/**
  * ListChats 分页返回会话列表。
  */
 export function ListChats(offset: number, limit: number, search: string): $CancellablePromise<[telegram$0.Chat[] | null, $models.ErrorPayload | null]> {

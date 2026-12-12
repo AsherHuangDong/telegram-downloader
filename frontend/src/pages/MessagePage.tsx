@@ -15,6 +15,7 @@ import {
     formatTime,
     isNearBottom,
 } from "../utils";
+import {ChatAvatar} from "../ChatAvatar";
 
 interface Selection {
     messageId: number;
@@ -130,15 +131,92 @@ function mediaMeta(media: Message["media"]) {
     return bits.join(" · ");
 }
 
-/** MessageRow 渲染一条消息（历史列表与搜索结果共用）。 */
-function MessageRow({
+/** MessageGroup 是一条「行」：普通消息只有一条，相册（同 groupedId）有多条。 */
+interface MessageGroup {
+    key: string;
+    msgs: Message[];
+}
+
+/** groupMessages 把同一相册的相邻消息合成一行，相册内按消息 ID 升序。 */
+function groupMessages(list: Message[]): MessageGroup[] {
+    const groups: MessageGroup[] = [];
+    for (const msg of list) {
+        const last = groups[groups.length - 1];
+        if (msg.groupedId && last && last.msgs[0].groupedId === msg.groupedId) {
+            last.msgs.push(msg);
+            continue;
+        }
+        groups.push({key: String(msg.id), msgs: [msg]});
+    }
+    groups.forEach((g) => {
+        if (g.msgs.length > 1) {
+            g.msgs.sort((a, b) => a.id - b.id);
+        }
+    });
+    return groups;
+}
+
+/** cellRatio 按原始宽高比定格子，过窄过宽的极端比例压一压，免得一行被撑太高。 */
+function cellRatio(media: Message["media"]) {
+    if (!media || media.width <= 0 || media.height <= 0) {
+        return 1;
+    }
+    const ratio = media.width / media.height;
+    return Math.min(2.4, Math.max(0.8, ratio));
+}
+
+/** MediaCell 是相册里的一个格子：预览图 + 文件名，点一下勾选，悬停可单独下载。 */
+function MediaCell({
     chatId,
     msg,
+    selected,
+    onToggle,
+    onDownload,
+}: {
+    chatId: number;
+    msg: Message;
+    selected: boolean;
+    onToggle: (msg: Message) => void;
+    onDownload: (msg: Message) => void;
+}) {
+    const media = msg.media!;
+    return (
+        <div
+            className={selected ? "media-cell is-selected" : "media-cell"}
+            style={{aspectRatio: String(cellRatio(media))}}
+            title={`${media.name}\n${mediaMeta(media)}`}
+            onClick={() => onToggle(msg)}
+        >
+            {media.hasThumb ? (
+                <MediaThumb chatId={chatId} messageId={msg.id} />
+            ) : (
+                <span className="media-cell-icon">{extIcon(media.ext)}</span>
+            )}
+            <button
+                className="btn btn-ghost btn-xs media-cell-dl"
+                title="只下载这一个文件"
+                onClick={(e) => {
+                    e.stopPropagation();
+                    onDownload(msg);
+                }}
+            >
+                下载
+            </button>
+            <span className="media-cell-name">{media.name}</span>
+        </div>
+    );
+}
+
+/** MessageRow 渲染一条消息（或一个相册），历史列表与搜索结果共用。 */
+function MessageRow({
+    chatId,
+    grp,
     sel,
     highlight,
     hint,
     downloading,
-    onToggle,
+    onToggleGroup,
+    onToggleOne,
     onRename,
     onLocate,
     onQuickDownload,
@@ -146,21 +224,36 @@ function MessageRow({
     onTag,
 }: {
     chatId: number;
-    msg: Message;
-    sel?: Selection;
+    grp: MessageGroup;
+    sel: Record<number, Selection>;
     highlight: boolean;
     hint?: string;
     downloading?: boolean;
-    onToggle: (msg: Message) => void;
+    onToggleGroup: (msgs: Message[]) => void;
+    onToggleOne: (msg: Message) => void;
     onRename: (messageId: number, name: string) => void;
     onLocate?: (msg: Message) => void;
-    onQuickDownload?: (msg: Message) => void;
-    onForward?: (msg: Message) => void;
+    onQuickDownload?: (msgs: Message[]) => void;
+    onForward?: (msgs: Message[]) => void;
     onTag?: (tag: string) => void;
 }) {
+    const msgs = grp.msgs;
+    const mediaMsgs = msgs.filter((m) => m.hasMedia && m.media);
+    const multi = mediaMsgs.length > 1;
+    const primary = msgs[0];
+    // 相册的文案通常只挂在其中一条上，取第一条有文字的。
+    const text = msgs.find((m) => m.text)?.text ?? "";
+    const allSelected =
+        mediaMsgs.length > 0 && mediaMsgs.every((m) => sel[m.id]);
+    const selectedItems = mediaMsgs.filter((m) => sel[m.id]);
+    const totalBytes = mediaMsgs.reduce(
+        (sum, m) => sum + (m.media?.size ?? 0),
+        0
+    );
+
     const className = [
         "message-item",
-        sel ? "selected" : "",
+        selectedItems.length > 0 ? "selected" : "",
         highlight ? "highlight" : "",
     ]
         .filter(Boolean)
@@ -171,70 +264,148 @@ function MessageRow({
             <label className="message-check">
                 <input
                     type="checkbox"
-                    checked={!!sel}
-                    disabled={!msg.hasMedia}
-                    onChange={() => onToggle(msg)}
+                    checked={allSelected}
+                    disabled={mediaMsgs.length === 0}
+                    title={
+                        multi
+                            ? `全选这条消息的 ${mediaMsgs.length} 个文件`
+                            : "选中这个文件"
+                    }
+                    onChange={() => onToggleGroup(msgs)}
                 />
             </label>
 
-            {msg.hasMedia && msg.media?.hasThumb && (
-                <MediaThumb chatId={chatId} messageId={msg.id} />
+            {!multi && mediaMsgs.length === 1 && (
+                <MediaThumb chatId={chatId} messageId={mediaMsgs[0].id} />
             )}
 
             <div
                 className="message-body"
-                onClick={() => onLocate?.(msg)}
+                onClick={() => onLocate?.(primary)}
                 title={hint}
             >
                 {hint && <div className="message-hint">{hint}</div>}
-                {msg.text && (
-                    <div className="message-text">
-                        {renderText(msg.text, onTag)}
-                    </div>
-                )}
 
-                {msg.hasMedia && msg.media && (
-                    <div className="media-row">
-                        <span className="media-icon">
-                            {extIcon(msg.media.ext)}
-                        </span>
-                        <div className="media-info">
-                            <div className="media-name">{msg.media.name}</div>
-                            <div className="media-meta">
-                                {mediaMeta(msg.media)}
-                            </div>
+                {multi ? (
+                    <>
+                        <div className="media-grid">
+                            {mediaMsgs.map((m) => (
+                                <MediaCell
+                                    key={m.id}
+                                    chatId={chatId}
+                                    msg={m}
+                                    selected={!!sel[m.id]}
+                                    onToggle={onToggleOne}
+                                    onDownload={(one) =>
+                                        onQuickDownload?.([one])
+                                    }
+                                />
+                            ))}
                         </div>
-
-                        {sel && (
-                            <input
-                                className="input input-rename"
-                                placeholder="自定义文件名（可留空）"
-                                value={sel.customName}
-                                onChange={(e) =>
-                                    onRename(msg.id, e.target.value)
-                                }
-                            />
+                        <div className="media-grid-meta">
+                            {mediaMsgs.length} 个文件 ·{" "}
+                            {formatSize(totalBytes)}
+                        </div>
+                        {text && (
+                            <div className="message-text media-caption">
+                                {renderText(text, onTag)}
+                            </div>
                         )}
-                    </div>
+                        {selectedItems.length > 0 && (
+                            <div className="group-selected">
+                                {selectedItems.map((m) => (
+                                    <div className="media-row" key={m.id}>
+                                        <span className="media-icon">
+                                            {extIcon(m.media!.ext)}
+                                        </span>
+                                        <div className="media-info">
+                                            <div className="media-name">
+                                                {m.media!.name}
+                                            </div>
+                                            <div className="media-meta">
+                                                {mediaMeta(m.media)}
+                                            </div>
+                                        </div>
+                                        <input
+                                            className="input input-rename"
+                                            placeholder="自定义文件名（可留空）"
+                                            value={sel[m.id]?.customName ?? ""}
+                                            onChange={(e) =>
+                                                onRename(m.id, e.target.value)
+                                            }
+                                        />
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </>
+                ) : (
+                    <>
+                        {text && (
+                            <div className="message-text">
+                                {renderText(text, onTag)}
+                            </div>
+                        )}
+
+                        {mediaMsgs.length === 1 && (
+                            <div className="media-row">
+                                <span className="media-icon">
+                                    {extIcon(mediaMsgs[0].media!.ext)}
+                                </span>
+                                <div className="media-info">
+                                    <div className="media-name">
+                                        {mediaMsgs[0].media!.name}
+                                    </div>
+                                    <div className="media-meta">
+                                        {mediaMeta(mediaMsgs[0].media)}
+                                    </div>
+                                </div>
+
+                                {sel[mediaMsgs[0].id] && (
+                                    <input
+                                        className="input input-rename"
+                                        placeholder="自定义文件名（可留空）"
+                                        value={
+                                            sel[mediaMsgs[0].id].customName
+                                        }
+                                        onChange={(e) =>
+                                            onRename(
+                                                mediaMsgs[0].id,
+                                                e.target.value
+                                            )
+                                        }
+                                    />
+                                )}
+                            </div>
+                        )}
+                    </>
                 )}
             </div>
 
             <div className="message-side">
-                <div className="message-time">{formatTime(msg.date)}</div>
-                {msg.hasMedia && (
+                <div className="message-time">{formatTime(primary.date)}</div>
+                {mediaMsgs.length > 0 && (
                     <div className="message-actions">
                         <button
                             className="btn btn-ghost btn-xs"
                             disabled={downloading}
-                            title="只下载这一个文件"
-                            onClick={() => onQuickDownload?.(msg)}
+                            title={
+                                multi
+                                    ? `下载这条消息的全部 ${mediaMsgs.length} 个文件`
+                                    : "只下载这一个文件"
+                            }
+                            onClick={() => onQuickDownload?.(mediaMsgs)}
                         >
-                            {downloading ? "…" : "下载"}
+                            {downloading ? "…" : multi ? "全部下载" : "下载"}
                         </button>
                         <button
                             className="btn btn-ghost btn-xs"
-                            title="转发这条消息"
-                            onClick={() => onForward?.(msg)}
+                            title={
+                                multi
+                                    ? `转发这条消息的全部 ${mediaMsgs.length} 个文件`
+                                    : "转发这条消息"
+                            }
+                            onClick={() => onForward?.(mediaMsgs)}
                         >
                             转发
                         </button>
@@ -281,9 +452,9 @@ export function MessagePage({
     // 当前高亮（从搜索结果跳转过来）的消息 ID。
     const [highlightId, setHighlightId] = useState(0);
 
-    // 单条下载 / 转发：quickId 是正在提交下载的消息，forwardMsg 是转发弹窗的目标消息。
-    const [quickId, setQuickId] = useState(0);
-    const [forwardMsg, setForwardMsg] = useState<Message | null>(null);
+    // 单条下载 / 转发：quickKey 是正在提交的那一行，forwardMsgs 是转发弹窗里的消息（相册可能多条）。
+    const [quickKey, setQuickKey] = useState("");
+    const [forwardMsgs, setForwardMsgs] = useState<Message[]>([]);
     const [forwardTo, setForwardTo] = useState("");
     const [forwardMode, setForwardMode] = useState("forward");
     const [forwarding, setForwarding] = useState(false);
@@ -553,6 +724,13 @@ export function MessagePage({
 
     const selected = useMemo(() => Object.values(selection), [selection]);
 
+    // 相册（同一 groupedId 的连续消息）合成一行显示。
+    const sourceMsgs = useMemo(
+        () => (searching ? hits.map((h) => h.message) : messages),
+        [hits, messages, searching]
+    );
+    const groups = useMemo(() => groupMessages(sourceMsgs), [sourceMsgs]);
+
     // 当前页里所有含媒体的消息，用于「本页全选」。
     const pageMediaIds = useMemo(() => {
         const source = searching ? hits.map((h) => h.message) : messages;
@@ -602,6 +780,33 @@ export function MessagePage({
                     caption: msg.text ?? "",
                 };
             }
+            return next;
+        });
+    };
+
+    /** toggleGroup 勾选/取消整行：一整条消息里的所有媒体一次选中。 */
+    const toggleGroup = (msgs: Message[]) => {
+        const mediaMsgs = msgs.filter((m) => m.hasMedia && m.media);
+        if (mediaMsgs.length === 0) {
+            return;
+        }
+        const allIn = mediaMsgs.every((m) => selection[m.id]);
+        setSelection((prev) => {
+            const next = {...prev};
+            mediaMsgs.forEach((msg) => {
+                if (allIn) {
+                    delete next[msg.id];
+                    return;
+                }
+                if (!next[msg.id]) {
+                    next[msg.id] = {
+                        messageId: msg.id,
+                        originalName: msg.media!.name,
+                        customName: "",
+                        caption: msg.text ?? "",
+                    };
+                }
+            });
             return next;
         });
     };
@@ -657,40 +862,46 @@ export function MessagePage({
         }
     };
 
-    /** quickDownload 只下这一条，不用先勾选再点右下角。 */
-    const quickDownload = async (msg: Message) => {
+    /** quickDownload 只下这一行的内容（单条或整个相册），不用先勾选再点右下角。 */
+    const quickDownload = async (msgs: Message[]) => {
         const targetDir = dir || defaultDir;
         if (!targetDir) {
             setError("请先选择下载目录");
             return;
         }
-        if (!msg.media) {
+        const items = msgs.filter((m) => m.media);
+        if (items.length === 0) {
             return;
         }
-        setQuickId(msg.id);
+        setQuickKey(String(msgs[0].id));
         setError("");
         try {
-            await onStartDownload(targetDir, [
-                {
+            await onStartDownload(
+                targetDir,
+                items.map((m) => ({
                     chatId: chat.id,
                     chatName: chat.title,
-                    messageId: msg.id,
-                    originalName: msg.media.name,
+                    messageId: m.id,
+                    originalName: m.media!.name,
                     customName: "",
-                    caption: msg.text ?? "",
-                },
-            ]);
-            setNote(`已加入下载队列：${msg.media.name}`);
+                    caption: m.text ?? "",
+                }))
+            );
+            setNote(
+                items.length > 1
+                    ? `已加入下载队列：${items.length} 个文件`
+                    : `已加入下载队列：${items[0].media!.name}`
+            );
         } catch (err) {
             setError(errorMessage(err));
         } finally {
-            setQuickId(0);
+            setQuickKey("");
         }
     };
 
-    /** submitForward 把弹窗里选中的那一条转出去（留空 = 收藏夹）。 */
+    /** submitForward 把弹窗里选中的那条（或整个相册）转出去（留空 = 收藏夹）。 */
     const submitForward = async () => {
-        if (!forwardMsg) {
+        if (forwardMsgs.length === 0) {
             return;
         }
         const target = forwardTo.trim();
@@ -698,7 +909,10 @@ export function MessagePage({
         setError("");
         try {
             const result = await send.forward({
-                from: [{chatId: chat.id, messageId: forwardMsg.id}],
+                from: forwardMsgs.map((m) => ({
+                    chatId: chat.id,
+                    messageId: m.id,
+                })),
                 toRef: target,
                 mode: forwardMode,
                 silent: false,
@@ -710,7 +924,7 @@ export function MessagePage({
                 return;
             }
             setNote(target ? `已转发到 ${target}` : "已转发到收藏夹");
-            setForwardMsg(null);
+            setForwardMsgs([]);
             setForwardTo("");
         } catch (err) {
             setError(errorMessage(err));
@@ -788,6 +1002,7 @@ export function MessagePage({
         <div className="page message-page">
             <div className="page-header">
                 <div className="header-title">
+                    <ChatAvatar chat={chat} size={34} />
                     <h2>{chat.title}</h2>
                     {chat.username && (
                         <span className="muted">@{chat.username}</span>
@@ -868,39 +1083,24 @@ export function MessagePage({
                     : messages.length === 0 &&
                       !loading && <div className="empty">没有消息</div>}
 
-                {searching
-                    ? hits.map((hit) => (
-                          <MessageRow
-                              key={hit.message.id}
-                              chatId={chat.id}
-                              msg={hit.message}
-                              sel={selection[hit.message.id]}
-                              highlight={false}
-                              hint="点击定位到这条消息"
-                              downloading={quickId === hit.message.id}
-                              onToggle={toggle}
-                              onRename={rename}
-                              onLocate={locate}
-                              onQuickDownload={quickDownload}
-                              onForward={setForwardMsg}
-                              onTag={(tag) => setKeyword(tag)}
-                          />
-                      ))
-                    : messages.map((msg) => (
-                          <MessageRow
-                              key={msg.id}
-                              chatId={chat.id}
-                              msg={msg}
-                              sel={selection[msg.id]}
-                              highlight={msg.id === highlightId}
-                              downloading={quickId === msg.id}
-                              onToggle={toggle}
-                              onRename={rename}
-                              onQuickDownload={quickDownload}
-                              onForward={setForwardMsg}
-                              onTag={(tag) => setKeyword(tag)}
-                          />
-                      ))}
+                {groups.map((grp) => (
+                    <MessageRow
+                        key={grp.key}
+                        chatId={chat.id}
+                        grp={grp}
+                        sel={selection}
+                        highlight={grp.msgs.some((m) => m.id === highlightId)}
+                        hint={searching ? "点击定位到这条消息" : undefined}
+                        downloading={quickKey === grp.key}
+                        onToggleGroup={toggleGroup}
+                        onToggleOne={toggle}
+                        onRename={rename}
+                        onLocate={searching ? locate : undefined}
+                        onQuickDownload={quickDownload}
+                        onForward={setForwardMsgs}
+                        onTag={(tag) => setKeyword(tag)}
+                    />
+                ))}
 
                 {footerText && (
                     <div className="list-footer muted">
@@ -913,10 +1113,10 @@ export function MessagePage({
 
             {note && <div className="toast-inline">{note}</div>}
 
-            {forwardMsg && (
+            {forwardMsgs.length > 0 && (
                 <div
                     className="modal-backdrop"
-                    onClick={() => setForwardMsg(null)}
+                    onClick={() => setForwardMsgs([])}
                 >
                     <div
                         className="modal-card"
@@ -924,9 +1124,12 @@ export function MessagePage({
                     >
                         <h3>转发消息</h3>
                         <div className="muted modal-sub">
-                            {chat.title} · 消息 {forwardMsg.id}
-                            {forwardMsg.media
-                                ? ` · ${forwardMsg.media.name}`
+                            {chat.title} ·{" "}
+                            {forwardMsgs.length > 1
+                                ? `相册 ${forwardMsgs.length} 个文件`
+                                : `消息 ${forwardMsgs[0].id}`}
+                            {forwardMsgs[0].media
+                                ? ` · ${forwardMsgs[0].media.name}`
                                 : ""}
                         </div>
                         <label className="form-row">
@@ -953,7 +1156,7 @@ export function MessagePage({
                         <div className="modal-actions">
                             <button
                                 className="btn btn-ghost"
-                                onClick={() => setForwardMsg(null)}
+                                onClick={() => setForwardMsgs([])}
                             >
                                 取消
                             </button>

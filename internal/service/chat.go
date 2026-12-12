@@ -50,6 +50,15 @@ func (s *ChatService) SearchMessages(chatID int64, query string, onlyMedia bool,
 	return page, nil
 }
 
+// Avatar 返回会话头像的 data URI（频道 / 群组 / 用户都支持）。
+func (s *ChatService) Avatar(chatID int64) (string, *ErrorPayload) {
+	data, err := s.client.ChatAvatar(context.Background(), chatID)
+	if err != nil {
+		return "", ptr(Failure(err))
+	}
+	return data, nil
+}
+
 // Thumb 返回一条消息媒体缩略图的 data URI，供列表里显示预览小图。
 func (s *ChatService) Thumb(chatID int64, messageID int) (string, *ErrorPayload) {
 	data, err := s.client.MediaThumb(context.Background(), chatID, messageID)
