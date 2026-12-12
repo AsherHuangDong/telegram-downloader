@@ -750,6 +750,56 @@ body {
 .content {
     flex: 1;
     overflow: hidden;
+    position: relative;
+}
+
+/* 抽屉里选中的页面盖在会话之上，会话仍然可见 */
+.overlay-scrim {
+    align-items: center;
+    background: rgba(0, 0, 0, 0.45);
+    display: flex;
+    inset: 0;
+    justify-content: center;
+    padding: 20px;
+    position: absolute;
+    transition: padding-left 0.12s ease;
+    z-index: 20;
+}
+
+/* 抽屉展开时给卡片让位，标题不被抽屉压住 */
+.overlay-scrim.with-drawer {
+    padding-left: 228px;
+}
+
+.overlay-card {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    max-width: 1000px;
+    overflow: hidden;
+    width: 100%;
+}
+
+.overlay-head {
+    align-items: center;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    padding: 8px 14px;
+}
+
+.overlay-head h3 {
+    font-size: 15px;
+    font-weight: 600;
+}
+
+.overlay-body {
+    flex: 1;
+    overflow: hidden;
 }
 
 /* ---------- 页面通用 ---------- */
