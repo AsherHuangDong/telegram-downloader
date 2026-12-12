@@ -204,7 +204,9 @@ function MediaViewer({
     const [url, setUrl] = useState("");
     const [error, setError] = useState("");
     // 视频的其它清晰度（Telegram alt_documents），有就给出切换按钮。
-    const [variants, setVariants] = useState<{label: string; url: string}[]>([]);
+    const [variants, setVariants] = useState<
+        {label: string; url: string; size: number}[]
+    >([]);
     const [activeVariant, setActiveVariant] = useState("");
     // 图片缩放：scale 是当前倍数，pos 是拖动偏移。
     const [scale, setScale] = useState(1);
@@ -237,6 +239,7 @@ function MediaViewer({
                 const list = (info?.variants ?? []).map((v) => ({
                     label: v.label,
                     url: v.url,
+                    size: v.size ?? 0,
                 }));
                 setVariants(list);
             } catch (err) {
@@ -276,12 +279,19 @@ function MediaViewer({
     const zoomBy = (factor: number) =>
         setScale((s) => Math.min(8, Math.max(1, s * factor)));
 
+    // 选了某个清晰度后，标题下面那行改成显示这一版的真实大小。
+    const activeInfo = variants.find((v) => v.url === activeVariant);
+
     return (
         <div className="viewer-backdrop" onClick={onClose}>
             <div className="viewer-head" onClick={(e) => e.stopPropagation()}>
                 <div className="viewer-title">
                     <strong>{msg.media?.name}</strong>
-                    <span className="muted">{mediaMeta(msg.media)}</span>
+                    <span className="muted">
+                        {activeInfo
+                            ? `${activeInfo.label} · ${formatSize(activeInfo.size)}`
+                            : mediaMeta(msg.media)}
+                    </span>
                 </div>
                 <div className="viewer-actions">
                     {index > 0 && (
@@ -339,18 +349,20 @@ function MediaViewer({
                                         ? "btn btn-xs btn-primary"
                                         : "btn btn-xs btn-ghost"
                                 }
+                                title="原始文件"
                                 onClick={() => setActiveVariant("")}
                             >
                                 原画
                             </button>
                             {variants.map((v) => (
                                 <button
-                                    key={v.label + v.url}
+                                    key={v.url}
                                     className={
                                         activeVariant === v.url
                                             ? "btn btn-xs btn-primary"
                                             : "btn btn-xs btn-ghost"
                                     }
+                                    title={`${v.label} · ${formatSize(v.size)}`}
                                     onClick={() => setActiveVariant(v.url)}
                                 >
                                     {v.label}

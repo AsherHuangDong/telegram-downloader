@@ -1987,7 +1987,11 @@ body {
 .viewer-qualities {
     align-items: center;
     display: flex;
+    flex-wrap: wrap;
     gap: 6px;
+    justify-content: flex-end;
+    max-width: 46vw;
+    row-gap: 4px;
 }
 /* Phase13：左栏搜索框固定 300px 宽，保证清空按钮落在左栏可点击区域内 */
 .chat-page .page-header .search-wrap {

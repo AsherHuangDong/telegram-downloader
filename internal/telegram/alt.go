@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/gotd/td/tg"
@@ -45,25 +46,69 @@ func (c *Client) AltDocs(ctx context.Context, chatID int64, messageID int) ([]Al
 		return nil, nil
 	}
 	mediaDoc, ok := raw.(*tg.MessageMediaDocument)
-	if !ok || len(mediaDoc.AltDocuments) == 0 {
+	if !ok {
 		return nil, nil
 	}
-	out := make([]AltDoc, 0, len(mediaDoc.AltDocuments))
-	for _, item := range mediaDoc.AltDocuments {
+	return collectAltDocs(mediaDoc.Document, mediaDoc.AltDocuments), nil
+}
+
+// collectAltDocs 把 alt_documents 整理成界面上能直接用的清晰度列表：
+// 去掉原画自己、按「宽×高」去重、按像素数从大到小排。
+func collectAltDocs(main tg.DocumentClass, alts []tg.DocumentClass) []AltDoc {
+	if len(alts) == 0 {
+		return nil
+	}
+	var mainID int64
+	var mainW, mainH int
+	if doc, ok := main.(*tg.Document); ok {
+		mainID = doc.ID
+		mainW, mainH = docDims(doc)
+	}
+
+	// Telegram 的 alt_documents 会把同一分辨率的不同封装/编码各列一条，
+	// 界面上就会出现 1080p、1080p、720p、720p……所以按「宽×高」归并，
+	// 同一分辨率只保留体积最小的那个（同等画质下更快出图）；和原画同分辨率
+	// 的版本也没必要重复出现。
+	type key struct{ w, h int }
+	picked := make(map[key]*tg.Document)
+	order := make([]key, 0, len(alts))
+	for _, item := range alts {
 		doc, ok := item.(*tg.Document)
-		if !ok {
+		if !ok || doc.ID == mainID {
 			continue
 		}
 		w, h := docDims(doc)
+		if mainW > 0 && w == mainW && h == mainH {
+			continue
+		}
+		k := key{w, h}
+		cur, ok := picked[k]
+		if !ok {
+			picked[k] = doc
+			order = append(order, k)
+			continue
+		}
+		if doc.Size > 0 && (cur.Size == 0 || doc.Size < cur.Size) {
+			picked[k] = doc
+		}
+	}
+
+	out := make([]AltDoc, 0, len(order))
+	for _, k := range order {
+		doc := picked[k]
 		out = append(out, AltDoc{
 			ID:     doc.ID,
-			Label:  qualityLabel(w, h),
+			Label:  qualityLabel(k.w, k.h, doc.Size),
 			Size:   doc.Size,
-			Width:  w,
-			Height: h,
+			Width:  k.w,
+			Height: k.h,
 		})
 	}
-	return out, nil
+	// 分辨率从大到小排，原画之外的第一个通常就是最接近原画的。
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Width*out[i].Height > out[j].Width*out[j].Height
+	})
+	return out
 }
 
 // ResolveAltMedia 把某个清晰度版本解析成可下载的媒体位置。
@@ -132,16 +177,16 @@ func docDims(doc *tg.Document) (int, int) {
 	return 0, 0
 }
 
-// qualityLabel 按短边给一个习惯的清晰度标签（360p / 720p / 1080p…）。
-func qualityLabel(w, h int) string {
-	short := w
-	if h < w {
-		short = h
+// qualityLabel 给出「真实的」分辨率标签：有宽高就显示 1920×1080，
+// 拿不到尺寸时退回体积，避免出现一堆没有信息量的「其它」。
+func qualityLabel(w, h int, size int64) string {
+	if w > 0 && h > 0 {
+		return fmt.Sprintf("%d×%d", w, h)
 	}
-	if short <= 0 {
-		return "其它"
+	if size > 0 {
+		return fmt.Sprintf("%.1fMB", float64(size)/(1024*1024))
 	}
-	return fmt.Sprintf("%dp", short)
+	return "未知清晰度"
 }
 
 // docFileName 取文档属性里的原始文件名。
