@@ -26,7 +26,6 @@ export function ChatListPage({
     onSelect: (chat: Chat, messageId?: number) => void;
 }) {
     const [keyword, setKeyword] = useState("");
-    const [onlyMedia, setOnlyMedia] = useState(false);
 
     // ---- 会话（名称匹配 / 普通列表） ----
     const [items, setItems] = useState<Chat[]>([]);
@@ -84,7 +83,7 @@ export function ChatListPage({
         hitsBusy.current = true;
         setHitsLoading(true);
         try {
-            const page = await chats.searchGlobal(query, onlyMedia, PAGE_SIZE, next);
+            const page = await chats.searchGlobal(query, false, PAGE_SIZE, next);
             const list = page?.hits ?? [];
             setHits((prev) => (append ? [...prev, ...list] : list));
             setCursor({
@@ -130,22 +129,6 @@ export function ChatListPage({
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [keyword]);
 
-    // 「仅看媒体」只影响消息命中，换过滤条件就重搜一次首页。
-    const firstMediaRun = useRef(true);
-    useEffect(() => {
-        if (firstMediaRun.current) {
-            firstMediaRun.current = false;
-            return;
-        }
-        if (activeKeyword) {
-            setHits([]);
-            setHitsHasMore(false);
-            setScanned(0);
-            runSearch(activeKeyword, {offsetRate: 0, offsetPeerId: 0, offsetId: 0}, false);
-        }
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [onlyMedia]);
-
     // 滚到底：优先续消息命中，其次续会话。
     const onScroll = (e: React.UIEvent<HTMLDivElement>) => {
         if (!isNearBottom(e.currentTarget)) {
@@ -188,14 +171,6 @@ export function ChatListPage({
                         </button>
                     )}
                 </div>
-                <label className="checkbox" title="消息命中里只看带附件的消息">
-                    <input
-                        type="checkbox"
-                        checked={onlyMedia}
-                        onChange={(e) => setOnlyMedia(e.target.checked)}
-                    />
-                    仅看媒体
-                </label>
             </div>
 
             {error && <div className="alert alert-error">{error}</div>}

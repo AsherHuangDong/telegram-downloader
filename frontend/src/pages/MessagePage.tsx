@@ -125,11 +125,15 @@ export function MessagePage({
     const [hasMore, setHasMore] = useState(true);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState("");
-    const [onlyMedia, setOnlyMedia] = useState(true);
+    // filter 同时决定列表显示哪些消息和「整会话下载」的类型：
+    // all=全部消息、media=全部媒体、document=视频/文件、photo=图片。
+    const [filter, setFilter] = useState("media");
+    const onlyMedia = filter !== "all";
+    // 整会话下载只认 all / document / photo，「全部媒体」等价于 all。
+    const batchKind = filter === "media" ? "all" : filter;
     const [selection, setSelection] = useState<Record<number, Selection>>({});
     const [dir, setDir] = useState(defaultDir);
     const [starting, setStarting] = useState(false);
-    const [kind, setKind] = useState("all");
     const [bulkLoading, setBulkLoading] = useState(false);
     // limit 0 = 全部；100 / 500 = 只取最近若干条
     const [bulkLimit, setBulkLimit] = useState(0);
@@ -155,6 +159,14 @@ export function MessagePage({
 
     const searching = activeKeyword !== "";
 
+    /** matchKind 判断一条消息是否属于当前筛选类型。 */
+    const matchKind = (kind: string, msg: Message) => {
+        if (kind === "photo" || kind === "document") {
+            return msg.media?.kind === kind;
+        }
+        return true;
+    };
+
     const load = async (
         nextOffset: number,
         append: boolean,
@@ -168,17 +180,28 @@ export function MessagePage({
         setLoading(true);
         setError("");
         try {
-            const page = await chats.messages(
+            let page = await chats.messages(
                 chat.id,
                 nextOffset,
                 PAGE_SIZE,
                 media,
                 anchorId
             );
-            const list = page?.messages ?? [];
+            let list = (page?.messages ?? []).filter((m) => matchKind(filter, m));
+            let oldest = page?.oldestId ?? 0;
+            let more = page?.hasMore ?? false;
+            // 按「视频/文件」「图片」筛选时，一页里可能一条都不匹配，继续往后翻几页。
+            let rounds = 0;
+            while (list.length === 0 && more && rounds < 3) {
+                page = await chats.messages(chat.id, oldest, PAGE_SIZE, media, 0);
+                list = (page?.messages ?? []).filter((m) => matchKind(filter, m));
+                oldest = page?.oldestId ?? 0;
+                more = page?.hasMore ?? false;
+                rounds++;
+            }
             setMessages((prev) => (append ? [...prev, ...list] : list));
-            setOffsetId(page?.oldestId ?? 0);
-            setHasMore(page?.hasMore ?? false);
+            setOffsetId(oldest);
+            setHasMore(more);
             if (anchorId > 0) {
                 setHighlightId(anchorId);
             }
@@ -207,19 +230,41 @@ export function MessagePage({
         setSearchLoading(true);
         setError("");
         try {
-            const page = await chats.search(
+            let page = await chats.search(
                 chat.id,
                 query,
                 onlyMedia,
                 PAGE_SIZE,
                 offset
             );
-            const list = page?.hits ?? [];
+            let list = (page?.hits ?? []).filter((h) =>
+                matchKind(filter, h.message)
+            );
+            let oldest = page?.oldestId ?? 0;
+            let more = page?.hasMore ?? false;
+            let scanned = page?.scanned ?? 0;
+            let rounds = 0;
+            while (list.length === 0 && more && rounds < 3) {
+                page = await chats.search(
+                    chat.id,
+                    query,
+                    onlyMedia,
+                    PAGE_SIZE,
+                    oldest
+                );
+                list = (page?.hits ?? []).filter((h) =>
+                    matchKind(filter, h.message)
+                );
+                oldest = page?.oldestId ?? 0;
+                more = page?.hasMore ?? false;
+                scanned += page?.scanned ?? 0;
+                rounds++;
+            }
             setHits((prev) => (append ? [...prev, ...list] : list));
-            setSearchOffset(page?.oldestId ?? 0);
-            setSearchHasMore(page?.hasMore ?? false);
+            setSearchOffset(oldest);
+            setSearchHasMore(more);
             setSearchScanned((prev) =>
-                append ? prev + (page?.scanned ?? 0) : (page?.scanned ?? 0)
+                append ? prev + scanned : scanned
             );
         } catch (err) {
             setError(errorMessage(err));
@@ -237,11 +282,11 @@ export function MessagePage({
         setActiveKeyword("");
         setHits([]);
         setSearchHasMore(false);
-        // 跳转到某条消息时，如果它没有媒体，「仅看媒体」会把它过滤掉，
-        // 所以先自动关掉筛选，保证定位到的消息一定在列表里。
+        // 跳转到某条消息时，如果它没有媒体，「全部媒体」会把它过滤掉，
+        // 所以先自动切到「全部消息」，保证定位到的消息一定在列表里。
         if (initialMessageId > 0 && onlyMedia) {
             skipMediaReload.current = true;
-            setOnlyMedia(false);
+            setFilter("all");
             load(0, false, initialMessageId, false);
             return;
         }
@@ -249,7 +294,7 @@ export function MessagePage({
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [chat.id, initialMessageId]);
 
-    // 「仅看媒体」变化时重载列表；正在搜索就保留关键词重搜一次首页。
+    // 下拉筛选变化时重载列表；正在搜索就保留关键词重搜一次首页。
     // 首次挂载由上面的 effect 负责，这里跳过，避免重复请求。
     const firstMediaRun = useRef(true);
     useEffect(() => {
@@ -272,7 +317,7 @@ export function MessagePage({
         setOffsetId(0);
         load(0, false);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [onlyMedia]);
+    }, [filter]);
 
     // 高亮 3 秒后自动淡出。
     useEffect(() => {
@@ -333,10 +378,10 @@ export function MessagePage({
         setSelection({});
         setMessages([]);
         exitSearch();
-        // 纯文本消息在「仅看媒体」下会被过滤，关掉筛选才能看到它。
+        // 纯文本消息在「全部媒体」下会被过滤，切到「全部消息」才能看到它。
         if (!msg.hasMedia && onlyMedia) {
             skipMediaReload.current = true;
-            setOnlyMedia(false);
+            setFilter("all");
             load(0, false, msg.id, false);
             return;
         }
@@ -473,7 +518,7 @@ export function MessagePage({
         setBulkLoading(true);
         setError("");
         try {
-            const result = await batch.preview(chat.id, kind, nextLimit);
+            const result = await batch.preview(chat.id, batchKind, nextLimit);
             setPreview(result);
         } catch (err) {
             setError(errorMessage(err));
@@ -499,7 +544,7 @@ export function MessagePage({
         setBulkLoading(true);
         setError("");
         try {
-            await onStartChat(chat.title, dir, kind, bulkLimit);
+            await onStartChat(chat.title, dir, batchKind, bulkLimit);
             setPreview(null);
         } catch (err) {
             setError(errorMessage(err));
@@ -535,11 +580,12 @@ export function MessagePage({
                 <div className="batch-controls">
                     <select
                         className="input input-sm"
-                        value={kind}
-                        onChange={(e) => setKind(e.target.value)}
-                        title="整会话下载的类型范围"
+                        value={filter}
+                        onChange={(e) => setFilter(e.target.value)}
+                        title="列表显示范围，同时决定「整会话下载」的类型"
                     >
-                        <option value="all">全部媒体</option>
+                        <option value="all">全部消息</option>
+                        <option value="media">全部媒体</option>
                         <option value="document">视频 / 文件</option>
                         <option value="photo">图片</option>
                     </select>
@@ -552,14 +598,6 @@ export function MessagePage({
                         {bulkLoading ? "统计中…" : "整会话下载"}
                     </button>
                 </div>
-                <label className="checkbox">
-                    <input
-                        type="checkbox"
-                        checked={onlyMedia}
-                        onChange={(e) => setOnlyMedia(e.target.checked)}
-                    />
-                    仅看媒体
-                </label>
             </div>
 
             <div className="search-bar">
@@ -607,7 +645,7 @@ export function MessagePage({
                       !searchLoading && (
                           <div className="empty">
                               {onlyMedia && searchScanned > 0
-                                  ? "没有匹配的媒体消息；当前只搜媒体，取消勾选「仅看媒体」可搜文本"
+                                  ? "没有匹配的媒体消息；把右上角切到「全部消息」可搜文本"
                                   : "没有匹配的消息"}
                           </div>
                       )
