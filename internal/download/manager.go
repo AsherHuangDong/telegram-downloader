@@ -1,0 +1,816 @@
+package download
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-faster/errors"
+	"github.com/gotd/td/tg"
+
+	"github.com/iyear/tdl/core/dcpool"
+	"github.com/iyear/tdl/core/downloader"
+	"github.com/iyear/tdl/core/tmedia"
+
+	"github.com/pczx/telegram-downloader/internal/apperr"
+)
+
+// ItemSpec 描述一个待下载的文件。
+type ItemSpec struct {
+	// ChatID 所属会话 ID。
+	ChatID int64 `json:"chatId"`
+	// ChatName 会话名称（用于历史记录展示）。
+	ChatName string `json:"chatName"`
+	// MessageID 消息 ID。
+	MessageID int `json:"messageId"`
+	// OriginalName 原始文件名。
+	OriginalName string `json:"originalName"`
+	// CustomName 用户自定义文件名（可为空）。
+	CustomName string `json:"customName"`
+}
+
+// TaskStatus 是下载任务的状态。
+type TaskStatus string
+
+const (
+	// TaskPending 排队中。
+	TaskPending TaskStatus = "pending"
+	// TaskRunning 下载中。
+	TaskRunning TaskStatus = "running"
+	// TaskCompleted 全部完成。
+	TaskCompleted TaskStatus = "completed"
+	// TaskFailed 失败。
+	TaskFailed TaskStatus = "failed"
+	// TaskCanceled 已取消。
+	TaskCanceled TaskStatus = "canceled"
+)
+
+// Task 是一个下载任务。
+type Task struct {
+	// ID 任务 ID。
+	ID string `json:"id"`
+	// Status 任务状态。
+	Status TaskStatus `json:"status"`
+	// Dir 下载目录。
+	Dir string `json:"dir"`
+	// Items 任务包含的文件。
+	Items []ItemSpec `json:"items"`
+	// Files 是每个文件的当前状态，供任务页逐文件展示真实下载进度。
+	Files []FileProgress `json:"files"`
+	// Total 文件总数。
+	Total int `json:"total"`
+	// Completed 已完成数。
+	Completed int `json:"completed"`
+	// Failed 失败数。
+	Failed int `json:"failed"`
+	// TotalBytes 总字节数。
+	TotalBytes int64 `json:"totalBytes"`
+	// DownloadedBytes 已下载字节数。
+	DownloadedBytes int64 `json:"downloadedBytes"`
+	// Speed 汇总速度（字节/秒）。
+	Speed float64 `json:"speed"`
+	// ETA 汇总剩余秒数，-1 表示未知。
+	ETA float64 `json:"eta"`
+	// Error 任务级错误信息。
+	Error string `json:"error"`
+	// CreatedAt 创建时间。
+	CreatedAt time.Time `json:"createdAt"`
+	// StartedAt 开始时间。
+	StartedAt time.Time `json:"startedAt"`
+	// FinishedAt 完成时间。
+	FinishedAt time.Time `json:"finishedAt"`
+
+	cancel context.CancelFunc
+}
+
+// Resolver 解析消息中的媒体信息。
+//
+// 由 telegram 层注入，使 download 包不直接依赖 Telegram 客户端。
+type Resolver interface {
+	// ResolveMedia 返回指定消息的媒体信息，无媒体时返回 nil。
+	ResolveMedia(ctx context.Context, chatID int64, messageID int) (*tmedia.Media, error)
+}
+
+// HistoryWriter 写入下载历史。
+type HistoryWriter interface {
+	// Append 写入一条历史记录。
+	Append(ctx context.Context, taskID string, chatID int64, chatName string,
+		messageID int, fileName, savedAs, path string, size int64, status, errMsg string) error
+}
+
+// Manager 管理下载任务。
+type Manager struct {
+	mu sync.RWMutex
+
+	tasks        map[string]*Task
+	order        []string
+	resolver     Resolver
+	history      HistoryWriter
+	pool         dcpool.Pool
+	poolProvider func() dcpool.Pool
+	threads      int
+	limit        int
+	seq          int64
+	notify       func(Task, *FileProgress)
+
+	// snapshotDownloaded 记录每个任务每个文件上次上报的已下载字节，
+	// 用于增量累加任务总进度（Progress 回调给的是累计值，不是增量）。
+	snapshotDownloaded map[string]map[string]int64
+	// fileSpeed 记录每个任务每个文件的瞬时速度，用于汇总任务速度。
+	fileSpeed map[string]map[string]float64
+}
+
+// Options 是 Manager 的构造参数。
+type Options struct {
+	// Resolver 媒体解析器。
+	Resolver Resolver
+	// History 历史写入器（可为 nil）。
+	History HistoryWriter
+	// Pool DC 连接池。
+	Pool dcpool.Pool
+	// PoolProvider 在 Telegram 会话连接后获取连接池。
+	PoolProvider func() dcpool.Pool
+	// Threads 单文件分片并发数。
+	Threads int
+	// Limit 同时进行的文件数上限。
+	Limit int
+	// Notify 进度回调（可为 nil）。第二个参数为 nil 表示这是任务级事件。
+	Notify func(Task, *FileProgress)
+}
+
+// NewManager 创建任务管理器。
+func NewManager(opts Options) *Manager {
+	if opts.Threads <= 0 {
+		opts.Threads = 4
+	}
+	if opts.Limit <= 0 {
+		opts.Limit = 3
+	}
+	return &Manager{
+		tasks:              make(map[string]*Task),
+		resolver:           opts.Resolver,
+		history:            opts.History,
+		pool:               opts.Pool,
+		poolProvider:       opts.PoolProvider,
+		threads:            opts.Threads,
+		limit:              opts.Limit,
+		notify:             opts.Notify,
+		snapshotDownloaded: make(map[string]map[string]int64),
+		fileSpeed:          make(map[string]map[string]float64),
+	}
+}
+
+// SetPool 更新连接池（登录后池才可用）。
+func (m *Manager) SetPool(pool dcpool.Pool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pool = pool
+}
+
+// SetNotifier 设置进度回调。
+//
+// 之所以是「后置注入」而不是构造参数：回调需要 Wails 的 app.Event，
+// 而 app 要等服务全部构造完才能拿到。
+func (m *Manager) SetNotifier(fn func(Task, *FileProgress)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.notify = fn
+}
+
+// Start 创建一个下载任务并开始下载。
+//
+// dir 是下载目录，items 是用户勾选的文件列表。
+// 返回任务 ID。
+func (m *Manager) Start(ctx context.Context, dir string, items []ItemSpec) (string, error) {
+	if len(items) == 0 {
+		return "", apperr.New(apperr.CodeInvalidArgument, "请至少选择一个文件")
+	}
+	if dir == "" {
+		return "", apperr.New(apperr.CodeInvalidArgument, "下载目录不能为空")
+	}
+	seen := make(map[[2]int64]struct{}, len(items))
+	for _, item := range items {
+		if item.MessageID <= 0 {
+			return "", apperr.New(apperr.CodeInvalidArgument, "消息 ID 无效")
+		}
+		key := [2]int64{item.ChatID, int64(item.MessageID)}
+		if _, ok := seen[key]; ok {
+			return "", apperr.New(apperr.CodeInvalidArgument, "任务中包含重复的消息")
+		}
+		seen[key] = struct{}{}
+	}
+
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", apperr.Wrap(apperr.CodeIO, "创建下载目录失败："+dir, err)
+	}
+
+	m.mu.Lock()
+	m.seq++
+	taskID := "task-" + strconv.FormatInt(m.seq, 10) + "-" + strconv.FormatInt(time.Now().UnixNano()%100000, 10)
+	items = append([]ItemSpec(nil), items...)
+	runCtx, cancel := context.WithCancel(context.Background())
+
+	task := &Task{
+		ID:        taskID,
+		Status:    TaskPending,
+		Dir:       dir,
+		Items:     items,
+		Files:     make([]FileProgress, len(items)),
+		Total:     len(items),
+		CreatedAt: time.Now(),
+		cancel:    cancel,
+	}
+	for i, item := range items {
+		task.Files[i] = FileProgress{
+			TaskID:    taskID,
+			ChatID:    item.ChatID,
+			MessageID: item.MessageID,
+			Name:      item.OriginalName,
+			Status:    StatusPending,
+			ETA:       -1,
+		}
+	}
+	m.tasks[taskID] = task
+	m.order = append(m.order, taskID)
+	m.snapshotDownloaded[taskID] = make(map[string]int64)
+	m.fileSpeed[taskID] = make(map[string]float64)
+	m.mu.Unlock()
+
+	// 下载在后台进行，不阻塞调用方。
+	go m.run(taskID, runCtx)
+
+	return taskID, nil
+}
+
+// run 执行下载任务的完整流程。
+func (m *Manager) run(taskID string, runCtx context.Context) {
+	m.mu.Lock()
+	task := m.tasks[taskID]
+	if task == nil {
+		m.mu.Unlock()
+		return
+	}
+
+	cancel := task.cancel
+	if runCtx.Err() != nil {
+		m.mu.Unlock()
+		m.settlePending(taskID, StatusCanceled, "下载已取消")
+		m.finish(taskID, TaskCanceled, "下载已取消")
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
+	task.Status = TaskRunning
+	task.StartedAt = time.Now()
+	m.mu.Unlock()
+
+	if cancel != nil {
+		defer cancel()
+	}
+
+	pool := m.downloadPool()
+	if pool == nil {
+		m.failPending(taskID, "Telegram 下载连接未就绪，请重新登录后重试")
+		m.finish(taskID, TaskFailed, "Telegram 下载连接未就绪")
+		return
+	}
+
+	// 阶段一：解析每个消息的媒体信息。
+	elems, err := m.prepare(runCtx, task)
+	if err != nil {
+		status := StatusFailed
+		if runCtx.Err() != nil {
+			status = StatusCanceled
+		}
+		m.finalize(taskID, elems, nil, status, apperr.MessageOf(err))
+		if runCtx.Err() != nil {
+			m.settlePending(taskID, StatusCanceled, "下载已取消")
+			m.finish(taskID, TaskCanceled, "下载已取消")
+		} else {
+			m.finish(taskID, TaskFailed, apperr.MessageOf(err))
+		}
+		return
+	}
+	if len(elems) == 0 {
+		m.finish(taskID, TaskFailed, "没有可下载的文件")
+		return
+	}
+
+	// 阶段二：执行下载。
+	progress := NewProgress(func(fp FileProgress) {
+		m.onFileProgress(taskID, fp)
+	})
+
+	dl := downloader.New(downloader.Options{
+		Pool:     pool,
+		Threads:  m.threads,
+		Iter:     NewIter(elems),
+		Progress: progress,
+	})
+
+	if err = dl.Download(runCtx, m.limit); err != nil {
+		status := StatusFailed
+		if runCtx.Err() != nil {
+			status = StatusCanceled
+		}
+		m.finalize(taskID, elems, progress.Snapshot(), status, apperr.MessageOf(err))
+		if runCtx.Err() != nil {
+			m.settlePending(taskID, StatusCanceled, "下载已取消")
+			m.finish(taskID, TaskCanceled, "下载已取消")
+			return
+		}
+		m.finish(taskID, TaskFailed, "下载失败："+apperr.MessageOf(err))
+		return
+	}
+
+	// 阶段三：收尾——关闭文件、改名、落历史。
+	m.finalize(taskID, elems, progress.Snapshot(), StatusFailed, "")
+	m.mu.RLock()
+	failed := m.tasks[taskID].Failed
+	m.mu.RUnlock()
+	if failed > 0 {
+		m.finish(taskID, TaskFailed, fmt.Sprintf("%d 个文件未能下载", failed))
+		return
+	}
+	m.finish(taskID, TaskCompleted, "")
+}
+
+func (m *Manager) downloadPool() dcpool.Pool {
+	m.mu.RLock()
+	pool := m.pool
+	provider := m.poolProvider
+	m.mu.RUnlock()
+	if pool == nil && provider != nil {
+		pool = provider()
+	}
+	return pool
+}
+
+func (m *Manager) failPending(taskID, message string) {
+	m.settlePending(taskID, StatusFailed, message)
+}
+
+func (m *Manager) settlePending(taskID string, status, message string) {
+	m.mu.RLock()
+	task := m.tasks[taskID]
+	if task == nil {
+		m.mu.RUnlock()
+		return
+	}
+	files := append([]FileProgress(nil), task.Files...)
+	items := append([]ItemSpec(nil), task.Items...)
+	m.mu.RUnlock()
+	for i := range files {
+		if files[i].Status != StatusPending {
+			continue
+		}
+		files[i].Status = status
+		files[i].Error = message
+		m.onFileProgress(taskID, files[i])
+		if i >= len(items) {
+			continue
+		}
+		item := items[i]
+		m.appendHistory(taskID, item.ChatID, item.ChatName, item.MessageID,
+			item.OriginalName, item.OriginalName, "", 0, status, message)
+	}
+}
+
+// prepare 解析媒体信息并创建 .tmp 文件。
+func (m *Manager) prepare(ctx context.Context, task *Task) ([]*Elem, error) {
+	elems := make([]*Elem, 0, len(task.Items))
+
+	for _, item := range task.Items {
+		select {
+		case <-ctx.Done():
+			return elems, ctx.Err()
+		default:
+		}
+
+		media, err := m.resolver.ResolveMedia(ctx, item.ChatID, item.MessageID)
+		if err != nil {
+			// 单个消息解析失败不应中断整个任务。
+			m.onFileProgress(task.ID, FileProgress{
+				TaskID:    task.ID,
+				ChatID:    item.ChatID,
+				MessageID: item.MessageID,
+				Name:      item.OriginalName,
+				Status:    StatusFailed,
+				Error:     apperr.MessageOf(err),
+			})
+			m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
+				item.OriginalName, item.OriginalName, "", 0, StatusFailed, apperr.MessageOf(err))
+			continue
+		}
+		if media == nil {
+			m.onFileProgress(task.ID, FileProgress{
+				TaskID:    task.ID,
+				ChatID:    item.ChatID,
+				MessageID: item.MessageID,
+				Name:      item.OriginalName,
+				Status:    StatusFailed,
+				Error:     "该消息没有可下载的媒体",
+			})
+			m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
+				item.OriginalName, item.OriginalName, "", 0, StatusFailed, "该消息没有可下载的媒体")
+			continue
+		}
+
+		saveName := ResolveSaveName(media.Name, item.CustomName, item.MessageID)
+		var finalPath string
+		var f *os.File
+		for attempt := 0; attempt < 1000; attempt++ {
+			finalPath = UniquePath(task.Dir, saveName)
+			tmpPath := finalPath + TempExt
+			f, err = os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+			if err == nil {
+				if _, statErr := os.Stat(finalPath); os.IsNotExist(statErr) {
+					break
+				}
+				_ = f.Close()
+				_ = os.Remove(tmpPath)
+				if _, statErr := os.Stat(finalPath); statErr == nil {
+					err = os.ErrExist
+				} else {
+					err = statErr
+				}
+			}
+			if !os.IsExist(err) {
+				break
+			}
+		}
+		if err != nil {
+			m.onFileProgress(task.ID, FileProgress{
+				TaskID:    task.ID,
+				ChatID:    item.ChatID,
+				MessageID: item.MessageID,
+				Name:      saveName,
+				Status:    StatusFailed,
+				Error:     "创建临时文件失败：" + err.Error(),
+			})
+			m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
+				media.Name, saveName, finalPath, media.Size, StatusFailed, "创建临时文件失败："+err.Error())
+			continue
+		}
+		// UniquePath may append a suffix when a same-named file is already being downloaded.
+		saveName = filepath.Base(finalPath)
+
+		elems = append(elems, &Elem{
+			Media:     media,
+			SaveName:  saveName,
+			Handle:    f,
+			TaskID:    task.ID,
+			ChatID:    item.ChatID,
+			ChatName:  item.ChatName,
+			MessageID: item.MessageID,
+		})
+
+		m.mu.Lock()
+		task.TotalBytes += media.Size
+		m.mu.Unlock()
+	}
+
+	return elems, nil
+}
+
+// finalize 关闭文件句柄，保留完整文件并删除不完整临时文件。
+func (m *Manager) finalize(taskID string, elems []*Elem, states []FileProgress, fallbackStatus, fallbackError string) {
+	m.mu.RLock()
+	task := m.tasks[taskID]
+	m.mu.RUnlock()
+	if task == nil {
+		return
+	}
+
+	stateByID := make(map[string]FileProgress, len(states))
+	for _, state := range states {
+		stateByID[progressKey(state.ChatID, state.MessageID)] = state
+	}
+	for _, e := range elems {
+		tmpPath := e.Path()
+		finalPath := e.FinalPath()
+
+		state, ok := stateByID[progressKey(e.ChatID, e.MessageID)]
+		if !ok || state.Status == StatusPending || state.Status == StatusDownloading {
+			state = FileProgress{
+				TaskID: taskID, ChatID: e.ChatID, MessageID: e.MessageID, Name: e.SaveName,
+				Path: finalPath, Total: e.Media.Size, Status: fallbackStatus,
+				Error: fallbackError,
+			}
+			if state.Status == "" {
+				state.Status = StatusFailed
+			}
+			if state.Error == "" && state.Status == StatusFailed {
+				state.Error = "下载未能完成"
+			}
+		}
+
+		closeErr := e.Close()
+		if closeErr != nil && state.Status == StatusCompleted {
+			state.Status, state.Error = StatusFailed, "关闭临时文件失败："+closeErr.Error()
+		}
+		if state.Status == StatusCompleted && closeErr == nil {
+			info, statErr := os.Stat(tmpPath)
+			if statErr != nil {
+				state.Status, state.Error = StatusFailed, "下载文件不存在："+statErr.Error()
+			} else if e.Media.Size > 0 && info.Size() != e.Media.Size {
+				state.Status, state.Error = StatusFailed, "文件大小校验失败"
+			} else if renameErr := os.Rename(tmpPath, finalPath); renameErr != nil {
+				state.Status, state.Error = StatusFailed, "保存文件失败："+renameErr.Error()
+			} else {
+				state.Path = finalPath
+				if e.Media.Date > 0 {
+					t := time.Unix(e.Media.Date, 0)
+					_ = os.Chtimes(finalPath, t, t)
+				}
+			}
+		}
+		if state.Status != StatusCompleted {
+			if closeErr != nil && state.Error == "" {
+				state.Error = "关闭临时文件失败：" + closeErr.Error()
+			}
+			_ = os.Remove(tmpPath)
+		}
+		state.Name = e.SaveName
+		m.onFileProgress(taskID, state)
+		m.appendHistory(task.ID, e.ChatID, e.ChatName, e.MessageID,
+			e.Media.Name, e.SaveName, finalPath, e.Media.Size,
+			state.Status, state.Error)
+	}
+}
+
+func (m *Manager) appendHistory(taskID string, chatID int64, chatName string,
+	messageID int, fileName, savedAs, path string, size int64, status, errMsg string) {
+	if m.history != nil {
+		_ = m.history.Append(context.Background(), taskID, chatID, chatName,
+			messageID, fileName, savedAs, path, size, status, errMsg)
+	}
+}
+
+// onFileProgress 处理单个文件的进度更新。
+func (m *Manager) onFileProgress(taskID string, fp FileProgress) {
+	m.mu.Lock()
+	task := m.tasks[taskID]
+	if task == nil {
+		m.mu.Unlock()
+		return
+	}
+	if fp.TaskID == "" {
+		fp.TaskID = taskID
+	}
+	key := progressKey(fp.ChatID, fp.MessageID)
+	if fp.Speed < 0 {
+		fp.Speed = 0
+	}
+	if fp.Status == StatusCompleted || fp.Status == StatusFailed || fp.Status == StatusCanceled {
+		fp.Speed = 0
+	}
+	oldStatus := StatusPending
+	found := false
+	for i := range task.Files {
+		if task.Files[i].ChatID == fp.ChatID && task.Files[i].MessageID == fp.MessageID {
+			oldStatus = task.Files[i].Status
+			task.Files[i] = fp
+			found = true
+			break
+		}
+	}
+	if !found {
+		task.Files = append(task.Files, fp)
+	}
+
+	switch fp.Status {
+	case StatusCompleted:
+		if oldStatus != StatusCompleted {
+			task.Completed++
+			if oldStatus == StatusFailed && task.Failed > 0 {
+				task.Failed--
+			}
+		}
+	case StatusFailed:
+		if oldStatus != StatusFailed {
+			task.Failed++
+			if oldStatus == StatusCompleted && task.Completed > 0 {
+				task.Completed--
+			}
+		}
+	}
+
+	// 汇总已下载字节与速度。
+	previous := m.snapshotDownloaded[taskID][key]
+	if fp.Downloaded < previous {
+		fp.Downloaded = previous
+		for i := range task.Files {
+			if task.Files[i].ChatID == fp.ChatID && task.Files[i].MessageID == fp.MessageID {
+				task.Files[i].Downloaded = previous
+				task.Files[i].Speed = fp.Speed
+				break
+			}
+		}
+	} else {
+		task.DownloadedBytes += fp.Downloaded - previous
+		m.snapshotDownloaded[taskID][key] = fp.Downloaded
+	}
+
+	// 汇总速度：各文件速度之和。
+	m.fileSpeed[taskID][key] = fp.Speed
+	task.Speed = 0
+	for _, s := range m.fileSpeed[taskID] {
+		task.Speed += s
+	}
+
+	// 汇总 ETA：剩余字节 / 汇总速度。
+	if task.Speed > 0 && task.TotalBytes > task.DownloadedBytes {
+		task.ETA = float64(task.TotalBytes-task.DownloadedBytes) / task.Speed
+	} else if task.TotalBytes > 0 && task.DownloadedBytes >= task.TotalBytes {
+		task.ETA = 0
+	} else {
+		task.ETA = -1
+	}
+
+	snapshot := cloneTask(task)
+	m.mu.Unlock()
+
+	m.notifyWithFile(snapshot, &fp)
+}
+
+// notifyTask 汇总任务状态并通知上层。
+func (m *Manager) notifyTask(taskID string) {
+	m.mu.RLock()
+	task := m.tasks[taskID]
+	if task == nil {
+		m.mu.RUnlock()
+		return
+	}
+	snapshot := cloneTask(task)
+	m.mu.RUnlock()
+
+	m.notifyWithFile(snapshot, nil)
+}
+
+// notifyWithFile 把任务快照（可选带单文件进度）推给上层。
+func (m *Manager) notifyWithFile(task Task, file *FileProgress) {
+	m.mu.RLock()
+	notify := m.notify
+	m.mu.RUnlock()
+	if notify == nil {
+		return
+	}
+	notify(task, file)
+}
+
+// finish 结束任务。
+func (m *Manager) finish(taskID string, status TaskStatus, errMsg string) {
+	m.mu.Lock()
+	task := m.tasks[taskID]
+	if task == nil {
+		m.mu.Unlock()
+		return
+	}
+	task.Status = status
+	task.Error = errMsg
+	task.FinishedAt = time.Now()
+	task.Speed = 0
+	task.ETA = 0
+	task.cancel = nil
+	snapshot := cloneTask(task)
+	m.mu.Unlock()
+
+	m.notifyWithFile(snapshot, nil)
+}
+
+// Cancel 取消一个任务。
+func (m *Manager) Cancel(taskID string) error {
+	m.mu.Lock()
+	task := m.tasks[taskID]
+	if task == nil {
+		m.mu.Unlock()
+		return apperr.New(apperr.CodeNotFound, "任务不存在")
+	}
+	if task.Status != TaskRunning && task.Status != TaskPending {
+		m.mu.Unlock()
+		return apperr.New(apperr.CodeInvalidArgument, "任务已结束，无法取消")
+	}
+	cancel := task.cancel
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	return nil
+}
+
+// Get 返回任务快照。
+func (m *Manager) Get(taskID string) (Task, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	task, ok := m.tasks[taskID]
+	if !ok {
+		return Task{}, false
+	}
+	return cloneTask(task), true
+}
+
+// List 返回全部任务（按创建顺序）。
+func (m *Manager) List() []Task {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	res := make([]Task, 0, len(m.order))
+	for _, id := range m.order {
+		if task, ok := m.tasks[id]; ok {
+			res = append(res, cloneTask(task))
+		}
+	}
+	return res
+}
+
+// Remove 移除一个已结束的任务。
+func (m *Manager) Remove(taskID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	task, ok := m.tasks[taskID]
+	if !ok {
+		return apperr.New(apperr.CodeNotFound, "任务不存在")
+	}
+	if task.Status == TaskRunning || task.Status == TaskPending {
+		return apperr.New(apperr.CodeBusy, "任务仍在运行，无法移除")
+	}
+	delete(m.tasks, taskID)
+	delete(m.snapshotDownloaded, taskID)
+	delete(m.fileSpeed, taskID)
+	for i, id := range m.order {
+		if id == taskID {
+			m.order = append(m.order[:i], m.order[i+1:]...)
+			break
+		}
+	}
+	return nil
+}
+
+func cloneTask(task *Task) Task {
+	copy := *task
+	copy.Items = append([]ItemSpec(nil), task.Items...)
+	copy.Files = append([]FileProgress(nil), task.Files...)
+	copy.cancel = nil
+	return copy
+}
+
+// MediaResolver 是基于 Telegram 客户端的媒体解析器实现。
+//
+// 放在 download 包里是为了让 download 只依赖 Resolver 接口，
+// 而实际的 Telegram 调用由 telegram 层通过回调注入。
+type MediaResolver struct {
+	// Resolve 是实际的解析函数。
+	Resolve func(ctx context.Context, chatID int64, messageID int) (*tmedia.Media, error)
+}
+
+// ResolveMedia 实现 Resolver 接口。
+func (r *MediaResolver) ResolveMedia(ctx context.Context, chatID int64, messageID int) (*tmedia.Media, error) {
+	if r == nil || r.Resolve == nil {
+		return nil, apperr.New(apperr.CodeUnknown, "媒体解析器未配置")
+	}
+	return r.Resolve(ctx, chatID, messageID)
+}
+
+// 编译期断言。
+var _ Resolver = (*MediaResolver)(nil)
+
+// ExtractMediaFromMessage 从消息中提取媒体信息。
+//
+// 直接使用 tdl core/tmedia 的解析逻辑，保证与 tdl 的文件名/大小判定完全一致。
+func ExtractMediaFromMessage(m *tg.Message) (*tmedia.Media, bool) {
+	return tmedia.GetMedia(m)
+}
+
+// DescribeSize 把字节数格式化为可读文本。
+func DescribeSize(size int64) string {
+	const unit = 1024
+	if size < unit {
+		return fmt.Sprintf("%d B", size)
+	}
+	div, exp := int64(unit), 0
+	for n := size / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %cB", float64(size)/float64(div), "KMGTPE"[exp])
+}
+
+// TrimTmpExt 去掉 .tmp 扩展名。
+func TrimTmpExt(name string) string {
+	return strings.TrimSuffix(name, TempExt)
+}
+
+// 编译期断言：确保依赖的 tdl 接口未漂移。
+var (
+	_ = errors.Is
+	_ = downloader.MaxPartSize
+)

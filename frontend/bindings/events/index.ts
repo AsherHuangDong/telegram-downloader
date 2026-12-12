@@ -9,9 +9,9 @@ import type {} from "../github.com/wailsapp/wails/v3/internal/eventdata.js";
 import "../github.com/wailsapp/wails/v3/internal/eventcreate.js";
 
 /**
- * Name of the custom event "dev:probe".
+ * Name of the custom event "dl:progress".
  */
-export const DevProbe = "dev:probe";
+export const DlProgress = "dl:progress";
 
 /**
  * Name of the custom event "time".

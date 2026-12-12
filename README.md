@@ -1,59 +1,68 @@
-# Welcome to Your New Wails3 Project!
+# Telegram 下载器
 
-Congratulations on generating your Wails3 application! This README will guide you through the next steps to get your project up and running.
+基于 Wails v3、React/TypeScript、Go 和 `github.com/iyear/tdl/core` 的 Windows 桌面应用。界面浏览 Telegram 会话与媒体消息，用户选择文件后由 tdl 核心执行下载；进度来自真实的下载器回调。
 
-## Getting Started
+## 当前功能
 
-1. Navigate to your project directory in the terminal.
+- 从 Telegram Desktop 导入现有会话，或使用手机号、验证码和两步验证登录。
+- 浏览会话、搜索已加载会话，并分页查看消息和媒体。
+- 使用 Telegram 中的原始文件名下载；也可为单个文件指定名称。
+- 查看任务汇总和逐文件进度、速度、剩余时间；完成后打开下载目录。
+- 在 SQLite 历史记录中查看结果并打开文件目录。
 
-2. To run your application in development mode, use the following command:
+## 开发
 
-   ```
-   wails3 dev
-   ```
+Windows 上推荐使用项目脚本。它会配置本项目使用的 Go 工具链和开发环境：
 
-   This will start your application and enable hot-reloading for both frontend and backend changes.
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\tools\telegram-downloader\scripts\dev.ps1 -Check
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\tools\telegram-downloader\scripts\dev.ps1
+```
 
-3. To build your application for production, use:
+前端入口是 `frontend/src/main.tsx`，Go/Wails 入口是 `main.go`。前端开发服务器使用 `http://localhost:9245`。
 
-   ```
-   wails3 build
-   ```
+常用验证命令：
 
-   This will create a production-ready executable in the `build` directory.
+```powershell
+$env:GOROOT = 'D:\tools\_toolchain\go-1.26.12'
+$env:PATH = "$env:GOROOT\bin;$env:USERPROFILE\go\bin;$env:PATH"
+$env:GOPROXY = 'https://goproxy.cn,direct'
+$env:GOTOOLCHAIN = 'local'
+go test ./...
+go vet ./...
+Push-Location frontend
+npm run build
+Pop-Location
+```
 
-## Exploring Wails3 Features
+修改 Go 服务或模型后，重新生成 Wails TypeScript 绑定：
 
-Now that you have your project set up, it's time to explore the features that Wails3 offers:
+```powershell
+& "$env:USERPROFILE\go\bin\wails3.exe" generate bindings -clean=true -ts -i
+```
 
-1. **Check out the examples**: The best way to learn is by example. Visit the `examples` directory in the `v3/examples` directory to see various sample applications.
+## 本地数据和配置
 
-2. **Run an example**: To run any of the examples, navigate to the example's directory and use:
+默认数据目录位于系统用户配置目录下的 `TelegramDownloader`。bbolt 保存 tdl session 和 peer 缓存，SQLite 保存下载历史。默认下载目录配置为用户 `Downloads\Telegram`；下载页面也允许为每次任务选择目录。
 
-   ```
-   go run .
-   ```
+可用环境变量：
 
-   Note: Some examples may be under development during the alpha phase.
+| 变量 | 用途 |
+| --- | --- |
+| `TD_GUI_DATA_DIR` | 覆盖应用数据目录 |
+| `TD_GUI_DOWNLOAD_DIR` | 覆盖默认下载目录 |
+| `TD_GUI_PROXY` | Telegram 代理，例如 `socks5://127.0.0.1:1080` |
+| `TD_GUI_THREADS` | 单文件分片并发数，范围 1–32 |
+| `TD_GUI_POOL_SIZE` | DC 连接池大小，范围 1–64 |
+| `TD_GUI_LIMIT` | 同时下载文件数，范围 1–32 |
+| `TD_GUI_APP_ID` / `TD_GUI_APP_HASH` | 可选的 Telegram API 凭据覆盖 |
 
-3. **Explore the documentation**: Visit the [Wails3 documentation](https://v3.wails.io/) for in-depth guides and API references.
+登录凭据、验证码和密码不会写入 Git。不要将本地 bbolt session、`.env` 或其他认证数据提交到版本库。
 
-4. **Join the community**: Have questions or want to share your progress? Join the [Wails Discord](https://discord.gg/JDdSxwjhGf) or visit the [Wails discussions on GitHub](https://github.com/wailsapp/wails/discussions).
+## 下载行为
 
-## Project Structure
+下载过程中写入 `.tmp` 文件，完整且大小校验通过后才改为最终文件名。取消或失败会删除未完成的临时文件。当前没有暂停功能，也没有字节级断点续传；重新开始时，未完成文件会重新下载。
 
-Take a moment to familiarize yourself with your project structure:
+## 许可
 
-- `frontend/`: Contains your frontend code (HTML, CSS, JavaScript/TypeScript)
-- `main.go`: The entry point of your Go backend
-- `app.go`: Define your application structure and methods here
-- `wails.json`: Configuration file for your Wails project
-
-## Next Steps
-
-1. Modify the frontend in the `frontend/` directory to create your desired UI.
-2. Add backend functionality in `main.go`.
-3. Use `wails3 dev` to see your changes in real-time.
-4. When ready, build your application with `wails3 build`.
-
-Happy coding with Wails3! If you encounter any issues or have questions, don't hesitate to consult the documentation or reach out to the Wails community.
+本项目采用 AGPL-3.0，第三方依赖和许可信息见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

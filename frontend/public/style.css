@@ -1,466 +1,954 @@
+/* ============================================================
+   Telegram 下载管理器 — 全局样式
+   深色主题，对齐 Telegram Desktop 的视觉语言。
+   ============================================================ */
+
 :root {
-    /* Neon-night design tokens. */
-    --ink: #06070f;            /* darkest base behind the image */
-    --text: #f4f6fb;
-    --muted: #9aa6c0;
-    --accent: #ff4d4d;         /* Wails red */
-    --accent-2: #ff2d72;       /* pink, used in gradients */
-    --glass: rgba(255, 255, 255, 0.05);
-    --glass-strong: rgba(255, 255, 255, 0.08);
-    --glass-border: rgba(255, 255, 255, 0.12);
-    --radius: 11px;
-    --grad: linear-gradient(135deg, #ff5a4d 0%, #ff2d72 100%);
+    --bg: #0e1117;
+    --bg-elevated: #161b22;
+    --bg-hover: #1c2230;
+    --bg-input: #0d1117;
+    --border: #262d38;
+    --border-strong: #313a48;
 
-    /* Golden-ratio spacing scale (φ ≈ 1.618), used for the vertical rhythm. */
-    --s-1: 0.618rem;   /* φ⁻¹ */
-    --s-2: 1rem;
-    --s-3: 1.618rem;   /* φ   */
-    --s-4: 2.618rem;   /* φ²  */
-    --s-5: 4.236rem;   /* φ³  */
+    --text: #e6edf3;
+    --text-muted: #8b949e;
+    --text-dim: #6e7681;
 
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial,
-        sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
-    color-scheme: dark;
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-    -webkit-text-size-adjust: 100%;
+    --accent: #3390ec;
+    --accent-hover: #4a9ff0;
+    --accent-dim: rgba(51, 144, 236, 0.14);
+
+    --success: #3fb950;
+    --warning: #d29922;
+    --danger: #f85149;
+
+    --radius: 8px;
+    --radius-sm: 5px;
+
+    --font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 
-* { box-sizing: border-box; }
-
-html {
-    background: var(--ink);
-}
-html, body {
+* {
+    box-sizing: border-box;
     margin: 0;
-    color: var(--text);
-}
-body {
-    overflow-x: hidden;
-    /* Nothing in the chrome is selectable (it's an app, not a document); the
-       text input opts back in below. */
-    -webkit-user-select: none;
-    user-select: none;
-    /* Drag the window by its background. Interactive controls opt out with
-       --wails-draggable: no-drag (the property inherits). */
-    --wails-draggable: drag;
+    padding: 0;
 }
 
-/* Framework mount nodes (#app / #root) shouldn't affect layout, so the
-   body flex centering applies directly to .container. */
-#app, #root { display: contents; }
-
-/* Interactive elements: clickable (not draggable) and, for the input, selectable. */
-.brand-mark, .brand-badge, .input-box, .btn, .footer-docs, .toast {
-    --wails-draggable: no-drag;
-}
-.input, input[type="text"] {
-    -webkit-user-select: text;
-    user-select: text;
-}
-
-/* ----- Background layer ----------------------------------------------------
-   A fixed, full-viewport layer rather than `background-attachment: fixed`
-   (which iOS WKWebView ignores / renders janky). A dark gradient is layered
-   over the photo so foreground text stays legible. On desktop the gradient is
-   weighted to the left, where the content sits. */
-.bg {
-    position: fixed;
-    inset: 0;
-    z-index: -1;
-    background:
-        linear-gradient(90deg, rgba(6, 7, 15, 0.94) 0%, rgba(6, 7, 15, 0.78) 32%,
-            rgba(6, 7, 15, 0.42) 64%, rgba(6, 7, 15, 0.30) 100%),
-        linear-gradient(0deg, rgba(6, 7, 15, 0.70) 0%, rgba(6, 7, 15, 0.10) 45%),
-        url("/bg-desktop.jpg") center / cover no-repeat;
+html,
+body,
+#root {
+    height: 100%;
+    width: 100%;
 }
 
 body {
-    min-height: 100vh;
-    min-height: 100dvh;
-    display: flex;
-    flex-direction: column;             /* content area + footer pinned to the bottom */
-    /* Respect mobile safe areas (notch / home indicator). No bottom padding:
-       the footer sits flush at the bottom edge. */
-    /* Wider outer margins on the golden scale (φ² top/right, φ³ left). */
-    padding: max(var(--s-4), env(safe-area-inset-top)) max(var(--s-4), env(safe-area-inset-right))
-             0 max(var(--s-5), env(safe-area-inset-left));
-}
-
-.container {
-    flex: 1 0 auto;                     /* fill the space above the footer */
-    width: 100%;
-    max-width: 540px;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;            /* vertically centre the content */
-    align-items: flex-start;
-    text-align: left;
-}
-
-/* ----- Brand row ----------------------------------------------------------- */
-.brand {
-    display: flex;
-    align-items: center;
-    gap: var(--s-2);
-    /* No top margin — the content block is vertically centred, so an extra top
-       margin would push everything (incl. the input) down. φ² gap below. */
-    margin-bottom: var(--s-4);
-}
-.brand-mark, .brand-badge {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    transition: transform 0.2s ease, filter 0.2s ease;
-}
-.brand-mark:hover, .brand-badge:hover {
-    transform: translateY(-2px);
-    filter: drop-shadow(0 0 1em rgba(255, 77, 77, 0.45));
-}
-/* Logo heights sit on the golden scale (φ³ = 4.236rem). The Wails mark carries
-   its wordmark, so the badge is one golden step smaller (φ³ ÷ √φ) to keep the
-   pair visually balanced. */
-.brand-logo { height: var(--s-5); width: auto; display: block; object-fit: contain; }
-.brand-badge img { height: calc(var(--s-5) / 1.272); width: auto; display: block; object-fit: contain; }
-
-/* ----- Version badge ------------------------------------------------------- */
-.badge {
-    display: inline-block;
-    padding: 4px 12px;
-    margin-bottom: 1.1rem;
-    font-size: 12px;
-    font-weight: 700;
-    letter-spacing: 0.02em;
-    color: #ff7a8f;
-    background: rgba(255, 45, 114, 0.14);
-    border: 1px solid rgba(255, 45, 114, 0.32);
-    border-radius: 999px;
-}
-
-/* ----- Heading ------------------------------------------------------------- */
-.title {
-    margin: 0 0 var(--s-2);
-    max-width: 100%;
-    font-size: clamp(2.5rem, 7.5vw, 3.7rem);
-    line-height: 1.05;
-    font-weight: 800;
-    letter-spacing: -0.02em;
+    background: var(--bg);
     color: var(--text);
-    overflow-wrap: break-word;
-}
-.title-accent {
-    background: var(--grad);
-    -webkit-background-clip: text;
-    background-clip: text;
-    -webkit-text-fill-color: transparent;
-    color: transparent;
+    font-family: var(--font);
+    font-size: 14px;
+    line-height: 1.5;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
 }
 
-/* The framework word ("JavaScript") crossfades to the entered name on Greet:
-   the outgoing word is taken out of flow and fades out while the incoming word
-   fades in over the same spot. */
-.title-name { position: relative; display: inline-block; }
-.title-name-text {
-    display: inline-block;
-    transition: opacity 0.6s ease, transform 0.6s cubic-bezier(0.22, 0.68, 0.2, 1);
-}
-.title-name-text.is-outgoing { position: absolute; left: 0; top: 0; }
-.title-name-text.is-entering { opacity: 0; transform: translateY(0.3em); }   /* rises in from below */
-.title-name-text.is-leaving { opacity: 0; transform: translateY(-0.3em); }   /* lifts out upward */
-
-.subtitle {
-    margin: 0 0 var(--s-5);
-    max-width: 32rem;
-    color: var(--muted);
-    font-size: clamp(1.05rem, 2.9vw, 1.2rem);
-    line-height: 1.55;
-}
-
-/* ----- Greet input + button ------------------------------------------------ */
-/* Input row and the card below it are sized down so they sit more compact
-   under the heading. */
-.greet { width: 62%; }
-
-/* Input font is pinned at 16px: iOS Safari/WKWebView zooms the page when an
-   input under 16px gains focus, so the whole control is sized around that.
-   Tight vertical padding keeps it ~36px tall, icon : control ≈ 1 : φ. */
-.input-box {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    width: 100%;
-    padding: 4px 5px 4px 11px;
-    background: var(--glass);
-    border: 1px solid var(--glass-border);
-    border-radius: var(--radius);
-    -webkit-backdrop-filter: blur(12px);
-    backdrop-filter: blur(12px);
-    transition: border-color 0.2s ease;
-}
-.input-box:focus-within { border-color: rgba(255, 77, 77, 0.55); }
-
-.input-icon {
-    width: 23px;
-    height: 23px;
-    flex: 0 0 auto;
-    color: var(--muted);
-}
-
-.input,
-input[type="text"] {
-    flex: 1;
-    min-width: 0;
-    background: transparent;
-    border: none;
-    color: var(--text);
-    font-size: 16px;
-    padding: 5px 2px;
-    outline: none;
-}
-.input::placeholder { color: rgba(154, 166, 192, 0.7); }
+/* ---------- 通用控件 ---------- */
 
 .btn {
-    flex: 0 0 auto;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    border: none;
-    background: var(--grad);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    color: var(--text);
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 13px;
+    padding: 7px 14px;
+    transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--accent);
+}
+
+.btn:disabled {
+    cursor: not-allowed;
+    opacity: 0.45;
+}
+
+.btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
     color: #fff;
-    padding: 6px 15px;
-    border-radius: 8px;
+    font-weight: 500;
+}
+
+.btn-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+}
+
+.btn-ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--text-muted);
+}
+
+.btn-ghost:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border);
+    color: var(--text);
+}
+
+.btn-sm {
+    font-size: 12px;
+    padding: 4px 9px;
+}
+
+.input {
+    background: var(--bg-input);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 13px;
+    padding: 8px 11px;
+    transition: border-color 0.12s ease;
+    width: 100%;
+}
+
+.input:focus {
+    border-color: var(--accent);
+    outline: none;
+}
+
+.input::placeholder {
+    color: var(--text-dim);
+}
+
+.checkbox {
+    align-items: center;
+    color: var(--text-muted);
+    cursor: pointer;
+    display: inline-flex;
+    font-size: 13px;
+    gap: 6px;
+    user-select: none;
+}
+
+.alert {
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+    margin: 10px 0;
+    padding: 9px 12px;
+}
+
+.alert-info {
+    background: var(--accent-dim);
+    border: 1px solid rgba(51, 144, 236, 0.35);
+    color: #9fc9f5;
+}
+
+.alert-error {
+    background: rgba(248, 81, 73, 0.1);
+    border: 1px solid rgba(248, 81, 73, 0.35);
+    color: #ff9c96;
+}
+
+.empty {
+    color: var(--text-dim);
+    padding: 48px 0;
+    text-align: center;
+}
+
+.muted {
+    color: var(--text-muted);
+}
+
+.hint {
+    color: var(--text-muted);
+    font-size: 12px;
+    margin: -4px 0 10px;
+}
+
+.badge {
+    background: var(--bg-hover);
+    border-radius: 10px;
+    color: var(--text-muted);
+    font-size: 11px;
+    padding: 1px 7px;
+}
+
+.badge-accent {
+    background: var(--accent);
+    color: #fff;
+}
+
+.load-more {
+    display: block;
+    margin: 14px auto;
+}
+
+/* ---------- 启动态 ---------- */
+
+.boot {
+    align-items: center;
+    color: var(--text-muted);
+    display: flex;
+    height: 100%;
+    justify-content: center;
+}
+
+/* ---------- 登录页 ---------- */
+
+.login-page {
+    align-items: center;
+    background:
+        radial-gradient(
+            circle at 20% 20%,
+            rgba(51, 144, 236, 0.12),
+            transparent 45%
+        ),
+        radial-gradient(
+            circle at 80% 80%,
+            rgba(88, 166, 255, 0.08),
+            transparent 45%
+        );
+    display: flex;
+    height: 100%;
+    justify-content: center;
+    overflow-y: auto;
+    padding: 24px;
+}
+
+.login-card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
+    max-width: 460px;
+    padding: 32px;
+    width: 100%;
+}
+
+.login-header {
+    margin-bottom: 22px;
+    text-align: center;
+}
+
+.login-logo {
+    align-items: center;
+    background: linear-gradient(135deg, var(--accent), #58a6ff);
+    border-radius: 14px;
+    display: inline-flex;
+    font-size: 26px;
+    height: 56px;
+    justify-content: center;
+    margin-bottom: 14px;
+    width: 56px;
+}
+
+.login-header h1 {
+    font-size: 20px;
+    font-weight: 600;
+}
+
+.login-sub {
+    color: var(--text-muted);
+    font-size: 13px;
+    margin-top: 6px;
+}
+
+.login-methods {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.method-card {
+    background: var(--bg);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    color: var(--text);
+    cursor: pointer;
+    display: grid;
+    gap: 3px 12px;
+    grid-template-columns: 34px 1fr;
+    padding: 14px;
+    text-align: left;
+    transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.method-card:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--accent);
+}
+
+.method-icon {
+    font-size: 24px;
+    grid-row: span 2;
+    line-height: 34px;
+    text-align: center;
+}
+
+.method-title {
+    font-size: 14px;
+    font-weight: 500;
+}
+
+.method-desc {
+    color: var(--text-muted);
+    font-size: 12px;
+}
+
+.login-form {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.field-label {
+    color: var(--text-muted);
+    font-size: 12px;
+}
+
+.dir-picker {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.dir-chip {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 11px;
+    max-width: 100%;
+    overflow: hidden;
+    padding: 3px 10px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.dir-chip.active {
+    background: var(--accent-dim);
+    border-color: var(--accent);
+    color: #9fc9f5;
+}
+
+.account-list {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+}
+
+.account-list-title {
+    background: var(--bg);
+    color: var(--text-muted);
+    font-size: 12px;
+    padding: 7px 11px;
+}
+
+.account-item {
+    background: transparent;
+    border: none;
+    border-top: 1px solid var(--border);
+    color: var(--text);
+    cursor: pointer;
+    display: flex;
+    font-family: inherit;
+    font-size: 13px;
+    justify-content: space-between;
+    padding: 9px 11px;
+    text-align: left;
+    width: 100%;
+}
+
+.account-item:hover:not(:disabled) {
+    background: var(--bg-hover);
+}
+
+.account-dc {
+    color: var(--text-dim);
+    font-size: 12px;
+}
+
+/* ---------- 应用骨架 ---------- */
+
+.app-shell {
+    display: flex;
+    height: 100%;
+}
+
+.sidebar {
+    background: var(--bg-elevated);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    padding: 16px 12px;
+    width: 208px;
+}
+
+.sidebar-brand {
+    align-items: center;
+    display: flex;
+    gap: 9px;
+    padding: 0 8px 18px;
+}
+
+.brand-mark {
+    align-items: center;
+    background: linear-gradient(135deg, var(--accent), #58a6ff);
+    border-radius: 7px;
+    display: inline-flex;
+    font-size: 15px;
+    height: 28px;
+    justify-content: center;
+    width: 28px;
+}
+
+.brand-text {
     font-size: 14px;
     font-weight: 600;
-    cursor: pointer;
-    box-shadow: 0 6px 18px rgba(255, 45, 114, 0.35);
-    transition: transform 0.1s ease, box-shadow 0.2s ease, opacity 0.2s ease;
 }
-.btn svg { width: 17px; height: 17px; }
-.btn:hover { box-shadow: 0 8px 24px rgba(255, 45, 114, 0.5); }
-.btn:active { transform: scale(0.97); }
 
-/* ----- Toast (the reply from Go) ------------------------------------------- */
-/* Fixed overlay near the bottom, so showing the greeting never reflows the page.
-   The Go-blue badge makes it obvious the string was produced by the Go backend. */
-.toast {
-    position: fixed;
-    /* Top-right with an equal golden-ratio inset (φ = 1.618rem) on both edges,
-       clear of the macOS traffic lights (which are on the left). Falls back to
-       the notch / safe area when larger. Drops in from just above. */
-    top: max(var(--s-3), env(safe-area-inset-top));
-    right: max(var(--s-3), env(safe-area-inset-right));
-    z-index: 20;
-    display: inline-flex;
+.sidebar-nav {
+    display: flex;
     flex-direction: column;
-    align-items: flex-start;
     gap: 3px;
-    max-width: min(86vw, 420px);
-    padding: 11px 16px;
-    background: rgba(13, 17, 28, 0.72);
-    border: 1px solid var(--glass-border);
-    border-radius: 14px;
-    -webkit-backdrop-filter: blur(16px);
-    backdrop-filter: blur(16px);
-    box-shadow: 0 16px 44px rgba(0, 0, 0, 0.45);
-    color: var(--text);
-    font-size: 15px;
-    line-height: 1.45;
-    opacity: 0;
-    pointer-events: none;
-    transform: translateY(-16px);
-    transition: opacity 0.3s ease, transform 0.35s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
-.toast.is-visible {
-    opacity: 1;
-    transform: translateY(0);
-}
-/* Muted, on-palette label so it's clear the string came from the Go backend. */
-.toast-label {
-    font-size: 10.5px;
-    font-weight: 700;
-    letter-spacing: 0.09em;
-    text-transform: uppercase;
-    color: var(--muted);
-}
-.toast-msg { min-width: 0; }
 
-/* ----- Footer -------------------------------------------------------------- */
-/* Thin bar pinned to the bottom: version far-left, live clock centered. */
-.footer-divider {
-    width: 100%;
-    height: 0;
+.nav-item {
+    align-items: center;
+    background: transparent;
     border: none;
-    border-top: 1px solid rgba(255, 255, 255, 0.1);
-    margin: 0;
-}
-.footer {
-    display: grid;
-    grid-template-columns: 1fr auto 1fr;   /* version | clock | spacer */
-    align-items: center;
-    width: 100%;
-    /* keep the bar off the very edge and clear of the home indicator */
-    padding: 11px max(0.5rem, env(safe-area-inset-right))
-             max(11px, env(safe-area-inset-bottom)) 0;
-    color: var(--muted);
-    font-size: 12.5px;
-}
-.footer-version {
-    justify-self: start;
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    white-space: nowrap;
-}
-.footer-time {
-    justify-self: center;
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-}
-.footer-time svg { width: 19px; height: 19px; opacity: 0.85; }
-.footer-docs {
-    justify-self: end;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    color: var(--muted);
-    text-decoration: none;
+    border-radius: var(--radius-sm);
+    color: var(--text-muted);
     cursor: pointer;
-    white-space: nowrap;
-    transition: color 0.2s ease;
-}
-.footer-docs:hover { color: var(--text); }
-.footer-docs svg { width: 17px; height: 17px; }
-.dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--accent);
-    box-shadow: 0 0 8px var(--accent);
-}
-
-/* ----- Mobile -------------------------------------------------------------- */
-@media (max-width: 640px) {
-    .bg {
-        background:
-            linear-gradient(0deg, rgba(6, 7, 15, 0.92) 0%, rgba(6, 7, 15, 0.55) 40%,
-                rgba(6, 7, 15, 0.45) 100%),
-            url("/bg-mobile.jpg") center / cover no-repeat;
-    }
-    .container { align-items: center; text-align: center; margin: 0 auto; }
-    /* Stack the title onto two lines ("Wails +" / "Javascript") like the target. */
-    .title-accent { display: block; }
-    .subtitle { margin-left: auto; margin-right: auto; }
-    /* A touch more width back on small screens so the input stays usable. */
-    .greet { width: 86%; }
-    /* Trim the surround on a phone, but keep the input at 16px (iOS focus-zoom
-       guard) — only the padding/button/icon shrink, not the field's text. */
-    .input-box { padding: 3px 4px 3px 10px; gap: 6px; }
-    .input-icon { width: 21px; height: 21px; }
-    .input { font-size: 16px; padding: 4px 2px; }
-    .btn { padding: 5px 13px; font-size: 14px; gap: 5px; }
-    .btn svg { width: 16px; height: 16px; }
-    /* Three items (version / clock / docs) share a narrow row — shrink to fit. */
-    .footer { font-size: 11px; gap: 4px; }
-    .footer-time { gap: 5px; }
-    .footer-time svg { width: 13px; height: 13px; }
-}
-
-/* ----- Phase 2 dev-probe panel --------------------------------------------
-   A temporary runtime-verification panel. Deliberately self-contained and
-   prefixed with "devprobe"/"probe-" so it can be deleted in one go once the
-   real UI replaces the template scaffold. */
-.devprobe {
-    --wails-draggable: no-drag;
-    width: min(720px, 100%);
-    margin: var(--s-3) auto 0;
-    padding: var(--s-2) var(--s-3);
-    border: 1px solid var(--glass-border);
-    border-radius: var(--radius);
-    background: var(--glass);
+    display: flex;
+    font-family: inherit;
+    font-size: 13px;
+    gap: 9px;
+    padding: 8px 10px;
     text-align: left;
+    transition: background 0.12s ease, color 0.12s ease;
 }
-.devprobe-head {
+
+.nav-item:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+}
+
+.nav-item.active {
+    background: var(--accent-dim);
+    color: #9fc9f5;
+}
+
+.nav-badge {
+    background: var(--accent);
+    border-radius: 9px;
+    color: #fff;
+    font-size: 10px;
+    margin-left: auto;
+    padding: 1px 6px;
+}
+
+.sidebar-footer {
+    align-items: center;
+    border-top: 1px solid var(--border);
     display: flex;
-    align-items: baseline;
-    gap: var(--s-1);
-    margin-bottom: var(--s-2);
+    flex-direction: column;
+    gap: 6px;
+    margin-top: auto;
+    padding-top: 12px;
 }
-.devprobe-head h2 {
-    margin: 0;
-    font-size: 15px;
-    font-weight: 600;
-    letter-spacing: 0.01em;
-}
-.devprobe-tag {
+
+.clock {
+    color: var(--text-dim);
     font-size: 11px;
-    color: var(--muted);
-    border: 1px solid var(--glass-border);
-    border-radius: 999px;
-    padding: 1px 8px;
 }
-.devprobe-row {
-    display: flex;
-    align-items: flex-start;
-    gap: var(--s-2);
-    padding: var(--s-1) 0;
-    border-top: 1px solid var(--glass-border);
+
+.content {
+    flex: 1;
+    overflow: hidden;
 }
-.devprobe-row:first-of-type { border-top: none; }
-.devprobe-key {
+
+/* ---------- 页面通用 ---------- */
+
+.page {
     display: flex;
+    flex-direction: column;
+    height: 100%;
+    overflow: hidden;
+    padding: 18px 22px;
+}
+
+.page-header {
     align-items: center;
-    gap: 7px;
-    min-width: 132px;
+    display: flex;
+    gap: 12px;
+    margin-bottom: 14px;
 }
-.devprobe-key code {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 12.5px;
+
+.page-header h2 {
+    font-size: 17px;
+    font-weight: 600;
+}
+
+.header-title {
+    align-items: baseline;
+    display: flex;
+    flex: 1;
+    gap: 9px;
+}
+
+.header-actions {
+    display: flex;
+    gap: 6px;
+}
+
+.search-input {
+    margin-left: auto;
+    max-width: 300px;
+}
+
+/* ---------- 会话列表 ---------- */
+
+.chat-list {
+    flex: 1;
+    overflow-y: auto;
+}
+
+.chat-item {
+    align-items: center;
+    background: transparent;
+    border: none;
+    border-radius: var(--radius);
     color: var(--text);
+    cursor: pointer;
+    display: flex;
+    font-family: inherit;
+    gap: 11px;
+    padding: 9px 11px;
+    text-align: left;
+    transition: background 0.12s ease;
+    width: 100%;
 }
-.probe-dot {
-    width: 8px;
-    height: 8px;
+
+.chat-item:hover {
+    background: var(--bg-hover);
+}
+
+.avatar {
+    align-items: center;
     border-radius: 50%;
-    flex: 0 0 auto;
-}
-.probe-dot-ok {
-    background: #35d07f;
-    box-shadow: 0 0 8px rgba(53, 208, 127, 0.8);
-}
-.probe-dot-wait {
-    background: var(--muted);
-    box-shadow: none;
-}
-.devprobe-val { display: flex; flex-direction: column; gap: 2px; }
-.devprobe-val span { font-size: 12px; color: var(--muted); }
-.devprobe-val strong { font-size: 13px; font-weight: 600; }
-.devprobe-actions {
     display: flex;
+    flex-shrink: 0;
+    font-size: 17px;
+    height: 38px;
+    justify-content: center;
+    width: 38px;
+}
+
+.avatar-private {
+    background: rgba(88, 166, 255, 0.16);
+}
+
+.avatar-group {
+    background: rgba(210, 153, 34, 0.16);
+}
+
+.avatar-channel {
+    background: rgba(63, 185, 80, 0.16);
+}
+
+.avatar-bot {
+    background: rgba(163, 113, 247, 0.16);
+}
+
+.chat-main {
+    flex: 1;
+    min-width: 0;
+}
+
+.chat-title-row {
     align-items: center;
-    gap: var(--s-1);
-    margin-top: var(--s-2);
+    display: flex;
+    gap: 7px;
 }
-.devprobe-btn { cursor: pointer; }
-.devprobe-btn:disabled { opacity: 0.6; cursor: progress; }
-.devprobe-err {
+
+.chat-title {
+    font-size: 14px;
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.chat-sub {
+    color: var(--text-dim);
+    display: flex;
     font-size: 12px;
-    color: #ff6b6b;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    gap: 10px;
+    margin-top: 1px;
 }
-.devprobe-hint {
-    margin: var(--s-1) 0 0;
-    font-size: 12px;
-    line-height: 1.6;
-    color: var(--muted);
+
+/* ---------- 消息页 ---------- */
+
+.message-list {
+    flex: 1;
+    overflow-y: auto;
 }
-.devprobe-hint code {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+.message-item {
+    align-items: flex-start;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    gap: 11px;
+    padding: 11px 6px;
+}
+
+.message-item.selected {
+    background: var(--accent-dim);
+}
+
+.message-check {
+    padding-top: 2px;
+}
+
+.message-body {
+    flex: 1;
+    min-width: 0;
+}
+
+.message-text {
     color: var(--text);
+    font-size: 13px;
+    margin-bottom: 7px;
+    overflow-wrap: anywhere;
 }
-@media (max-width: 640px) {
-    .devprobe { padding: var(--s-1) var(--s-2); }
-    .devprobe-row { flex-direction: column; gap: 4px; }
-    .devprobe-key { min-width: 0; }
+
+.media-row {
+    align-items: center;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    display: flex;
+    gap: 10px;
+    padding: 8px 10px;
+}
+
+.media-icon {
+    font-size: 19px;
+}
+
+.media-info {
+    flex: 1;
+    min-width: 0;
+}
+
+.media-name {
+    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.media-meta {
+    color: var(--text-dim);
+    font-size: 11px;
+    margin-top: 1px;
+}
+
+.input-rename {
+    font-size: 12px;
+    max-width: 260px;
+    padding: 5px 8px;
+}
+
+.message-time {
+    color: var(--text-dim);
+    flex-shrink: 0;
+    font-size: 11px;
+    padding-top: 2px;
+}
+
+.download-bar {
+    align-items: center;
+    background: var(--bg-elevated);
+    border-top: 1px solid var(--border);
+    display: flex;
+    gap: 12px;
+    justify-content: space-between;
+    margin: 0 -22px -18px;
+    padding: 12px 22px;
+}
+
+.download-bar-left {
+    align-items: center;
+    display: flex;
+    gap: 10px;
+    min-width: 0;
+}
+
+.selected-count {
+    color: var(--text-muted);
+    font-size: 13px;
+    white-space: nowrap;
+}
+
+.dir-path {
+    color: var(--text-dim);
+    font-size: 11px;
+    max-width: 380px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* ---------- 任务页 ---------- */
+
+.task-list {
+    flex: 1;
+    overflow-y: auto;
+}
+
+.task-card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    margin-bottom: 11px;
+    padding: 13px 15px;
+}
+
+.task-head {
+    align-items: center;
+    display: flex;
+    justify-content: space-between;
+    margin-bottom: 9px;
+}
+
+.task-title {
+    align-items: center;
+    display: flex;
+    gap: 9px;
+    min-width: 0;
+}
+
+.status {
+    border-radius: 10px;
+    font-size: 11px;
+    padding: 2px 9px;
+    white-space: nowrap;
+}
+
+.status-running,
+.status-downloading {
+    background: rgba(51, 144, 236, 0.16);
+    color: #79b8ff;
+}
+
+.status-pending {
+    background: rgba(210, 153, 34, 0.16);
+    color: #e3b341;
+}
+
+.status-completed {
+    background: rgba(63, 185, 80, 0.16);
+    color: #56d364;
+}
+
+.status-failed {
+    background: rgba(248, 81, 73, 0.16);
+    color: #ff7b72;
+}
+
+.status-canceled {
+    background: rgba(139, 148, 158, 0.16);
+    color: var(--text-muted);
+}
+
+.task-dir {
+    color: var(--text-dim);
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.progress-bar {
+    background: var(--bg);
+    border-radius: 3px;
+    height: 5px;
+    overflow: hidden;
+}
+
+.progress-fill {
+    background: linear-gradient(90deg, var(--accent), #58a6ff);
+    height: 100%;
+    transition: width 0.25s ease;
+}
+
+.task-stats {
+    color: var(--text-muted);
+    display: flex;
+    flex-wrap: wrap;
+    font-size: 12px;
+    gap: 16px;
+    margin-top: 8px;
+}
+
+.task-error {
+    margin-bottom: 0;
+    margin-top: 9px;
+}
+
+.task-files {
+    border-top: 1px solid var(--border);
+    margin-top: 12px;
+}
+
+.file-progress {
+    border-bottom: 1px solid var(--border);
+    padding: 10px 0;
+}
+
+.file-progress:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
+}
+
+.file-progress-head,
+.file-progress-name {
+    align-items: center;
+    display: flex;
+    gap: 8px;
+    min-width: 0;
+}
+
+.file-progress-head {
+    justify-content: space-between;
+}
+
+.file-progress-name > span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.progress-bar-file {
+    height: 4px;
+    margin-top: 7px;
+}
+
+.file-progress-stats {
+    color: var(--text-dim);
+    display: flex;
+    flex-wrap: wrap;
+    font-size: 11px;
+    gap: 13px;
+    margin-top: 5px;
+}
+
+.file-progress-error {
+    color: #ff9c96;
+    font-size: 11px;
+    margin-top: 4px;
+}
+
+/* ---------- 历史页 ---------- */
+
+.history-list {
+    flex: 1;
+    overflow-y: auto;
+}
+
+.history-item {
+    align-items: center;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    gap: 12px;
+    padding: 10px 4px;
+}
+
+.history-main {
+    flex: 1;
+    min-width: 0;
+}
+
+.history-name {
+    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.history-meta {
+    color: var(--text-dim);
+    display: flex;
+    flex-wrap: wrap;
+    font-size: 11px;
+    gap: 10px;
+    margin-top: 2px;
+}
+
+.history-error {
+    color: #ff9c96;
+    font-size: 11px;
+    margin-top: 3px;
+}
+
+.history-actions {
+    display: flex;
+    flex-shrink: 0;
+    gap: 4px;
+}
+
+/* ---------- Toast ---------- */
+
+.toast {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    bottom: 22px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    color: var(--text);
+    cursor: pointer;
+    font-size: 13px;
+    max-width: 420px;
+    padding: 10px 15px;
+    position: fixed;
+    right: 22px;
+    z-index: 100;
+}
+
+/* ---------- 滚动条 ---------- */
+
+::-webkit-scrollbar {
+    height: 9px;
+    width: 9px;
+}
+
+::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 5px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: #3d4757;
 }

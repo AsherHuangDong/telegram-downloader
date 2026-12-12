@@ -1,0 +1,246 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+
+	"github.com/go-faster/errors"
+	_ "modernc.org/sqlite"
+)
+
+// HistoryRecord 是一条下载历史。
+type HistoryRecord struct {
+	// ID 自增主键。
+	ID int64 `json:"id"`
+	// ChatID 所属聊天 ID。
+	ChatID int64 `json:"chatId"`
+	// ChatName 所属聊天名称（用于历史列表直接展示）。
+	ChatName string `json:"chatName"`
+	// MessageID 源消息 ID。
+	MessageID int `json:"messageId"`
+	// FileName 原始文件名。
+	FileName string `json:"fileName"`
+	// SavedAs 实际落盘的文件名（可能被用户改过）。
+	SavedAs string `json:"savedAs"`
+	// Path 文件绝对路径。
+	Path string `json:"path"`
+	// Size 文件字节数。
+	Size int64 `json:"size"`
+	// Status 下载结果：completed / failed / canceled。
+	Status string `json:"status"`
+	// Error 失败原因（Status 为 failed 时有值）。
+	Error string `json:"error"`
+	// CreatedAt 记录创建时间。
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+// 下载结果状态常量。
+const (
+	StatusCompleted = "completed"
+	StatusFailed    = "failed"
+	StatusCanceled  = "canceled"
+)
+
+// History 是下载历史仓储。
+type History struct {
+	db *sql.DB
+}
+
+// OpenHistory 打开历史数据库并执行迁移。
+//
+// 采用 modernc.org/sqlite（纯 Go，无需 CGO），与 Wails v3 自带方案一致，
+// 保证 Windows 上交叉编译无阻碍。
+func OpenHistory(path string) (*History, error) {
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", path)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, errors.Wrap(err, "open sqlite")
+	}
+
+	// SQLite 单写者模型，限制连接数避免写冲突（database/sql 默认池会并发开连接）。
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	if err = db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, errors.Wrap(err, "ping sqlite")
+	}
+
+	h := &History{db: db}
+	if err = h.migrate(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return h, nil
+}
+
+// migrate 执行数据库迁移。
+//
+// 迁移策略：可回滚的增量迁移。每一步都是「建表 / 加列」这类幂等操作，
+// 记录已执行的版本号到 schema_migrations 表，未来演进时按版本递进。
+func (h *History) migrate(ctx context.Context) error {
+	const createMigrations = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version    INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+)`
+	if _, err := h.db.ExecContext(ctx, createMigrations); err != nil {
+		return errors.Wrap(err, "create schema_migrations")
+	}
+
+	const createHistory = `
+CREATE TABLE IF NOT EXISTS download_history (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id    INTEGER NOT NULL,
+    chat_name  TEXT    NOT NULL DEFAULT '',
+    message_id INTEGER NOT NULL,
+    file_name  TEXT    NOT NULL,
+    saved_as   TEXT    NOT NULL,
+    path       TEXT    NOT NULL,
+    size       INTEGER NOT NULL DEFAULT 0,
+    status     TEXT    NOT NULL,
+    error      TEXT    NOT NULL DEFAULT '',
+    created_at TEXT    NOT NULL
+)`
+	if _, err := h.db.ExecContext(ctx, createHistory); err != nil {
+		return errors.Wrap(err, "create download_history")
+	}
+
+	const createIndex = `
+CREATE INDEX IF NOT EXISTS idx_history_created_at ON download_history (created_at DESC)`
+	if _, err := h.db.ExecContext(ctx, createIndex); err != nil {
+		return errors.Wrap(err, "create index")
+	}
+
+	// 记录迁移版本（幂等：主键冲突即视为已执行）。
+	const version = 1
+	if _, err := h.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+		version, time.Now().UTC().Format(time.RFC3339),
+	); err != nil {
+		return errors.Wrap(err, "record migration version")
+	}
+
+	return nil
+}
+
+// Append 写入一条下载历史。
+func (h *History) Append(ctx context.Context, rec HistoryRecord) (int64, error) {
+	if rec.Status == "" {
+		rec.Status = StatusCompleted
+	}
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = time.Now()
+	}
+
+	res, err := h.db.ExecContext(ctx, `
+INSERT INTO download_history
+    (chat_id, chat_name, message_id, file_name, saved_as, path, size, status, error, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ChatID, rec.ChatName, rec.MessageID, rec.FileName, rec.SavedAs,
+		rec.Path, rec.Size, rec.Status, rec.Error,
+		rec.CreatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return 0, errors.Wrap(err, "insert history")
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, errors.Wrap(err, "last insert id")
+	}
+	return id, nil
+}
+
+// HistoryQuery 是历史记录查询条件。
+type HistoryQuery struct {
+	// Limit 返回条数上限，<=0 时使用默认值。
+	Limit int
+	// Offset 跳过条数。
+	Offset int
+	// Status 按状态过滤，空表示不过滤。
+	Status string
+}
+
+// List 按时间倒序返回历史记录。
+func (h *History) List(ctx context.Context, q HistoryQuery) ([]HistoryRecord, error) {
+	limit := q.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+
+	query := `
+SELECT id, chat_id, chat_name, message_id, file_name, saved_as, path, size, status, error, created_at
+FROM download_history`
+	args := make([]any, 0, 3)
+	if q.Status != "" {
+		query += ` WHERE status = ?`
+		args = append(args, q.Status)
+	}
+	query += ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+	args = append(args, limit, q.Offset)
+
+	rows, err := h.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, errors.Wrap(err, "query history")
+	}
+	defer rows.Close()
+
+	recs := make([]HistoryRecord, 0, limit)
+	for rows.Next() {
+		var (
+			rec       HistoryRecord
+			createdAt string
+		)
+		if err = rows.Scan(&rec.ID, &rec.ChatID, &rec.ChatName, &rec.MessageID,
+			&rec.FileName, &rec.SavedAs, &rec.Path, &rec.Size,
+			&rec.Status, &rec.Error, &createdAt); err != nil {
+			return nil, errors.Wrap(err, "scan history")
+		}
+		if rec.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAt); err != nil {
+			return nil, errors.Wrap(err, "parse created_at")
+		}
+		recs = append(recs, rec)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, errors.Wrap(err, "iterate history")
+	}
+	return recs, nil
+}
+
+// Count 返回历史记录总数。
+func (h *History) Count(ctx context.Context) (int64, error) {
+	var n int64
+	if err := h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM download_history`).Scan(&n); err != nil {
+		return 0, errors.Wrap(err, "count history")
+	}
+	return n, nil
+}
+
+// Delete 按 ID 删除一条历史。
+func (h *History) Delete(ctx context.Context, id int64) error {
+	if _, err := h.db.ExecContext(ctx, `DELETE FROM download_history WHERE id = ?`, id); err != nil {
+		return errors.Wrap(err, "delete history")
+	}
+	return nil
+}
+
+// Clear 清空全部历史。
+func (h *History) Clear(ctx context.Context) error {
+	if _, err := h.db.ExecContext(ctx, `DELETE FROM download_history`); err != nil {
+		return errors.Wrap(err, "clear history")
+	}
+	return nil
+}
+
+// Close 关闭数据库。
+func (h *History) Close() error {
+	if h.db == nil {
+		return nil
+	}
+	return h.db.Close()
+}

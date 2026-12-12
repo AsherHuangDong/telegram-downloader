@@ -17,6 +17,7 @@ package tgauth
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/go-faster/errors"
@@ -28,6 +29,20 @@ import (
 //
 // 三个 channel 由调用方（GUI 应用层）注入，负责把前端的用户输入送进认证流。
 // channel 为 nil 时对应步骤会立即返回明确错误，而不是死等。
+// Stage 表示认证流程当前等待用户输入的种类。
+type Stage string
+
+const (
+	// StageCode 等待验证码。
+	StageCode Stage = "code"
+	// StagePassword 等待两步验证密码。
+	StagePassword Stage = "password"
+)
+
+// Authenticator 实现 gotd 的 auth.UserAuthenticator。
+//
+// 三个 channel 由调用方（GUI 应用层）注入，负责把前端的用户输入送进认证流程。
+// channel 为 nil 时对应步骤会立即返回明确错误，而不是死等。
 type Authenticator struct {
 	// PhoneCh 传递手机号，建议带国家码，例如 "+8613800000000"。
 	PhoneCh <-chan string
@@ -35,6 +50,13 @@ type Authenticator struct {
 	CodeCh <-chan string
 	// PasswordCh 传递开启了两步验证账号的二次验证密码。
 	PasswordCh <-chan string
+
+	// OnStage 在进入某个等待输入的阶段之前被调用。
+	//
+	// 用途：GUI 需要据此把界面切换到「输入验证码」或「输入密码」，
+	// 并展示附加提示（例如验证码来自哪台已登录设备）。
+	// 为 nil 时不影响认证流程本身。
+	OnStage func(stage Stage, hint string)
 }
 
 // Compile-time 断言：确保本实现始终满足 gotd 的接口契约。
@@ -54,17 +76,53 @@ func (a *Authenticator) Phone(ctx context.Context) (string, error) {
 //
 // 字段依据 gotd/td v0.140.0 源码 tg/tl_auth_sent_code_gen.go:38-63。
 func (a *Authenticator) Code(ctx context.Context, sentCode *tg.AuthSentCode) (string, error) {
-	if sentCode != nil {
-		_ = sentCode.Type
-		_ = sentCode.NextType
-		_ = sentCode.Timeout
+	hint := DescribeSentCode(sentCode)
+	if a.OnStage != nil {
+		a.OnStage(StageCode, hint)
 	}
 	return receive(ctx, a.CodeCh, "login code")
 }
 
 // Password 返回两步验证密码。
 func (a *Authenticator) Password(ctx context.Context) (string, error) {
+	if a.OnStage != nil {
+		a.OnStage(StagePassword, "")
+	}
 	return receive(ctx, a.PasswordCh, "2FA password")
+}
+
+// DescribeSentCode 把验证码上下文转成一句人类可读的提示。
+//
+// 导出供上层复用，避免同一逻辑在两处维护。
+//
+// AuthSentCode.Type 是接口 tg.AuthSentCodeTypeClass（TL 层是 auth.sentCodeTypeApp /
+// Sms / Call 三种构造），不是枚举，故用类型断言分派。
+func DescribeSentCode(sentCode *tg.AuthSentCode) string {
+	if sentCode == nil {
+		return ""
+	}
+
+	var parts []string
+	switch sentCode.Type.(type) {
+	case *tg.AuthSentCodeTypeApp:
+		parts = append(parts, "验证码已推送到你已登录的其他设备")
+	case *tg.AuthSentCodeTypeSMS:
+		parts = append(parts, "验证码已通过短信发送")
+	case *tg.AuthSentCodeTypeCall:
+		parts = append(parts, "验证码将通过电话呼叫告知")
+	}
+	if sentCode.Timeout > 0 {
+		parts = append(parts, fmt.Sprintf("有效期 %d 秒", sentCode.Timeout))
+	}
+
+	out := ""
+	for i, p := range parts {
+		if i > 0 {
+			out += "，"
+		}
+		out += p
+	}
+	return out
 }
 
 // SignUp 不支持注册新账号。

@@ -7,12 +7,12 @@ import type { Events } from "@wailsio/runtime";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
-import type * as eventprobe$0 from "../../../../pczx/telegram-downloader/internal/eventprobe/models.js";
+import type * as service$0 from "../../../../pczx/telegram-downloader/internal/service/models.js";
 
 declare module "@wailsio/runtime" {
     namespace Events {
         interface CustomEvents {
-            "dev:probe": eventprobe$0.Payload;
+            "dl:progress": service$0.DownloadPayload;
             "time": string;
         }
     }

@@ -1,124 +1,225 @@
-import { useState, useEffect, useRef } from 'react'
-import {Events, WML} from "@wailsio/runtime";
-import {GreetService} from "../bindings/github.com/pczx/telegram-downloader";
-import {DevProbePanel} from "./DevProbePanel";
+import {useCallback, useEffect, useState} from "react";
+import {Events} from "@wailsio/runtime";
+import {DlProgress} from "../bindings/events";
+import {auth, downloads} from "./api";
+import type {Chat, ItemSpec, Task} from "./api";
+import {LoginPage} from "./pages/LoginPage";
+import {ChatListPage} from "./pages/ChatListPage";
+import {MessagePage} from "./pages/MessagePage";
+import {TasksPage} from "./pages/TasksPage";
+import {HistoryPage} from "./pages/HistoryPage";
+import {errorMessage} from "./utils";
 
-// Show the actual Wails version this project was generated against.
-const wailsVersion = "v3.1.0";
+type Tab = "chats" | "tasks" | "history";
 
-function App() {
-  const [name, setName] = useState<string>('');
-  const [time, setTime] = useState<string>('Listening for Time event...');
-
-  const titleNameRef = useRef<HTMLSpanElement | null>(null);
-  const toastRef = useRef<HTMLDivElement | null>(null);
-  const resultRef = useRef<HTMLSpanElement | null>(null);
-  const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-
-  // Crossfade the framework word in the heading ("Wails + React") to the name
-  // the user entered ("Wails + <name>"): the old word fades out while the new one
-  // fades in over the same spot.
-  const swapTitleName = (name: string) => {
-    const titleNameElement = titleNameRef.current;
-    if (!titleNameElement) {
-      return;
-    }
-    const current = titleNameElement.querySelector('.title-name-text:not(.is-outgoing)');
-    if (!current || current.textContent === name) {
-      return;
-    }
-    const incoming = document.createElement('span');
-    incoming.className = 'title-name-text is-entering';
-    incoming.textContent = name;
-    current.classList.add('is-outgoing');
-    titleNameElement.appendChild(incoming);
-    // Force a reflow so the transitions run from the starting state.
-    void incoming.offsetWidth;
-    incoming.classList.remove('is-entering');
-    current.classList.add('is-leaving');
-    current.addEventListener('transitionend', () => current.remove(), {once: true});
-  };
-
-  // Pop the toast with the message Go returned, then auto-dismiss it.
-  const showToast = (message: string) => {
-    if (resultRef.current) {
-      resultRef.current.innerText = message;
-    }
-    if (toastRef.current) {
-      toastRef.current.classList.add('is-visible');
-    }
-    clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => {
-      if (toastRef.current) {
-        toastRef.current.classList.remove('is-visible');
-      }
-    }, 4000);
-  };
-
-  const doGreet = () => {
-    let n = name || 'anonymous';
-    swapTitleName(n);
-    GreetService.Greet(n).then(showToast).catch(console.error);
-  };
-
-  useEffect(() => {
-    Events.On('time', (timeValue: any) => {
-      // On a narrow screen the full RFC1123 stamp is too wide for the footer, so
-      // show just the clock time there (matching the CSS breakpoint).
-      const full = timeValue.data;
-      const compact = (full.match(/\d{1,2}:\d{2}:\d{2}/) || [full])[0];
-      setTime(window.matchMedia('(max-width: 640px)').matches ? compact : full);
-    });
-    // Reload WML so it picks up the wml tags
-    WML.Reload();
-  }, []);
-
-  return (
-    <>
-      <main className="container">
-        <header className="brand">
-          <a className="brand-mark" data-wml-openURL="https://v3.wails.io" aria-label="Wails website">
-            <img src="/wails.png" className="brand-logo" alt="Wails logo"/>
-          </a>
-          <a className="brand-badge" data-wml-openURL="https://reactjs.org" aria-label="React">
-            <img src="/react.svg" alt="React logo"/>
-          </a>
-        </header>
-
-        <h1 className="title"><span className="title-accent">Wails +</span> <span className="title-name" ref={titleNameRef}><span className="title-name-text">React</span></span></h1>
-        <p className="subtitle">Build beautiful cross-platform apps with Go and React.</p>
-
-        <div className="greet">
-          <div className="input-box">
-            <svg className="input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-            <input aria-label="input" className="input" value={name} onChange={(e) => setName(e.target.value)} type="text" placeholder="Your name" autoComplete="off"/>
-            <button aria-label="greet-btn" className="btn" onClick={doGreet}>Greet
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
-            </button>
-          </div>
-        </div>
-
-        <DevProbePanel />
-      </main>
-
-      <hr className="footer-divider"/>
-      <footer className="footer">
-        <span className="footer-version"><span>{wailsVersion}</span></span>
-        <span className="footer-time">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-          <span>{time}</span>
-        </span>
-        <a className="footer-docs" data-wml-openURL="https://v3.wails.io" aria-label="Wails documentation">Docs
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg>
-        </a>
-      </footer>
-
-      <div className="toast" ref={toastRef} role="status" aria-live="polite">
-        <span className="toast-label">From Go</span>
-        <span aria-label="result" className="toast-msg" ref={resultRef}></span>
-      </div>
-    </>
-  )
+interface DownloadPayload {
+    task: Task;
+    file?: {
+        taskId: string;
+        messageId: number;
+        name: string;
+        path: string;
+        downloaded: number;
+        total: number;
+        speed: number;
+        eta: number;
+        status: string;
+        error: string;
+    };
 }
 
-export default App
+function App() {
+    const [loggedIn, setLoggedIn] = useState(false);
+    const [checking, setChecking] = useState(true);
+    const [tab, setTab] = useState<Tab>("chats");
+    const [chat, setChat] = useState<Chat | null>(null);
+    const [tasks, setTasks] = useState<Task[]>([]);
+    const [toast, setToast] = useState("");
+    const [clock, setClock] = useState("");
+
+    // 启动时检查登录状态。
+    useEffect(() => {
+        auth.status()
+            .then((s) => {
+                setLoggedIn(s.authorized);
+            })
+            .catch(() => {
+                setLoggedIn(false);
+            })
+            .finally(() => setChecking(false));
+    }, []);
+
+    // 订阅下载进度事件。
+    useEffect(() => {
+        const cancel = Events.On(DlProgress, (event: any) => {
+            const payload = event.data as DownloadPayload;
+            if (!payload?.task) {
+                return;
+            }
+            setTasks((prev) => {
+                const idx = prev.findIndex((t) => t.id === payload.task.id);
+                if (idx === -1) {
+                    return [...prev, payload.task];
+                }
+                const next = [...prev];
+                next[idx] = payload.task;
+                return next;
+            });
+
+            if (payload.task.status === "completed") {
+                setToast(
+                    `下载完成：${payload.task.completed} 个文件 → ${payload.task.dir}`
+                );
+            } else if (payload.task.status === "failed") {
+                setToast(`下载失败：${payload.task.error}`);
+            }
+        });
+        return () => {
+            cancel();
+        };
+    }, []);
+
+    // 订阅时钟事件。
+    useEffect(() => {
+        const cancel = Events.On("time", (event: any) => {
+            setClock(event.data ?? "");
+        });
+        return () => {
+            cancel();
+        };
+    }, []);
+
+    // 切到任务页时拉一次全量，补齐漏掉的事件。
+    useEffect(() => {
+        if (tab === "tasks") {
+            downloads.list()
+                .then(setTasks)
+                .catch(() => undefined);
+        }
+    }, [tab]);
+
+    const refreshTasks = useCallback(() => {
+        downloads.list()
+            .then(setTasks)
+            .catch((err) => setToast(errorMessage(err)));
+    }, []);
+
+    const handleLoggedIn = useCallback(() => {
+        setLoggedIn(true);
+        refreshTasks();
+    }, [refreshTasks]);
+
+    const handleStartDownload = useCallback(
+        async (dir: string, items: ItemSpec[]) => {
+            const taskId = await downloads.start(dir, items);
+            setTab("tasks");
+            setToast(`已创建下载任务 ${taskId}`);
+            refreshTasks();
+        },
+        [refreshTasks]
+    );
+
+    const handleLogout = async () => {
+        try {
+            await auth.logout();
+            setLoggedIn(false);
+            setChat(null);
+        } catch (err) {
+            setToast(errorMessage(err));
+        }
+    };
+
+    if (checking) {
+        return <div className="boot">正在启动…</div>;
+    }
+
+    if (!loggedIn) {
+        return (
+            <LoginPage onLoggedIn={handleLoggedIn} />
+        );
+    }
+
+    return (
+        <div className="app-shell">
+            <aside className="sidebar">
+                <div className="sidebar-brand">
+                    <span className="brand-mark">⬇</span>
+                    <span className="brand-text">Telegram 下载器</span>
+                </div>
+
+                <nav className="sidebar-nav">
+                    <button
+                        className={
+                            tab === "chats" ? "nav-item active" : "nav-item"
+                        }
+                        onClick={() => {
+                            setTab("chats");
+                            setChat(null);
+                        }}
+                    >
+                        💬 会话
+                    </button>
+                    <button
+                        className={
+                            tab === "tasks" ? "nav-item active" : "nav-item"
+                        }
+                        onClick={() => setTab("tasks")}
+                    >
+                        📥 下载任务
+                        {tasks.length > 0 && (
+                            <span className="nav-badge">{tasks.length}</span>
+                        )}
+                    </button>
+                    <button
+                        className={
+                            tab === "history"
+                                ? "nav-item active"
+                                : "nav-item"
+                        }
+                        onClick={() => setTab("history")}
+                    >
+                        🕘 历史记录
+                    </button>
+                </nav>
+
+                <div className="sidebar-footer">
+                    <span className="clock">{clock}</span>
+                    <button className="btn btn-ghost btn-sm" onClick={handleLogout}>
+                        退出登录
+                    </button>
+                </div>
+            </aside>
+
+            <main className="content">
+                {tab === "chats" &&
+                    (chat ? (
+                        <MessagePage
+                            chat={chat}
+                            onBack={() => setChat(null)}
+                            onStartDownload={handleStartDownload}
+                        />
+                    ) : (
+                        <ChatListPage onSelect={setChat} />
+                    ))}
+
+                {tab === "tasks" && (
+                    <TasksPage tasks={tasks} onRefresh={refreshTasks} />
+                )}
+
+                {tab === "history" && <HistoryPage />}
+            </main>
+
+            {toast && (
+                <div
+                    className="toast"
+                    onClick={() => setToast("")}
+                    role="status"
+                >
+                    {toast}
+                </div>
+            )}
+        </div>
+    );
+}
+
+export default App;
