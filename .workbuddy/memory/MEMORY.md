@@ -66,12 +66,41 @@ build/ios/go.mod            嵌套模块，用于隔离 Wails 模板 iOS 桩（�
 | 阶段 | 状态 |
 |---|---|
 | Phase 1 源码研究 | ✅ 完成（`tdl-gui/docs/Phase1-技术方案.md`） |
-| Phase 2 步骤 1 桌面运行时验证 | ✅ 本机工具链全绿；**待用户本机确认窗口渲染与事件动态推送** |
-| Phase 2 步骤 2 Desktop Session 导入 E2E | ⏸ 未开始（用户已选此方式优先） |
+| Phase 2 步骤 1 桌面运行时验证 | ✅ **已实测通过**（截图证据在 `telegram-downloader/docs/evidence/`） |
+| Phase 2 步骤 2 Desktop Session 导入 E2E | ⏸ 下一步（用户已选此方式优先，需用户提供 Telegram Desktop 数据目录与测试账号） |
 | Phase 2 步骤 3 聊天/消息/下载/进度/中断 | ⏸ 未开始 |
+
+## 步骤 1 实测结论（2026-12-12 08:29–08:31）
+
+- 桌面窗口正常创建并**完整渲染** Wails+React 界面。
+- **后端→前端事件推送成立**：`time` 事件面板计数实测到 **27 次**。
+- **前端→后端→前端完整往返成立**：`dev:probe` 实测 `已接收 1 次 · last=seq=1 @ 时间戳`。
+- 仍待用户本机确认：前端 HMR、Go 热重载。
+
+### 踩坑：WebView2 渲染进程不启动 → 窗口全白
+
+- 现象：进程正常、窗口标题正常（`tasklist /v` 显示 `Window 1`），但内容全白。
+- 证据：Chromium 日志只有 `gpu-process` / `utility`，**从无 `renderer`**；
+  导航停在 about:blank；Wails 报 `webview2: no navigation available for renderer recovery`
+  （= `RENDER_PROCESS_EXITED`，源码 `webview_window_windows.go:3351-3375`）。
+- 已排除：前端代码（静态托管 + 无头 Edge 渲染完全正常）、本项目代码（官方原始模板同样复现）、
+  dev/production 两种资源来源、6 种 Chromium 开关组合、`UseVisualHosting`、
+  启动上下文（explorer.exe 启动仍复现）。
+- **根因**：WebView2 profile 目录（`%APPDATA%\<exe>.exe`）在进程被强杀后损坏/被占用，
+  导致浏览器进程起来但**不创建渲染进程**。换文件名（即换 profile 目录）后立即正常。
+- 处置：**正常关窗，不要强杀**；已白屏则删 `%APPDATA%\telegram-downloader.exe` 后重启
+  （该目录只是 WebView2 缓存，不含业务数据）。
+
+### 踩坑：截图方式会误判
+
+`ffmpeg gdigrab -i title="窗口标题"` 用 GDI/BitBlt 抓窗口，**抓不到 WebView2 的
+DirectComposition 合成层**，会一律显示全白——曾据此误判「应用完全没渲染」。
+必须用 `-i desktop` 抓**整屏**才能看到真实内容。
 
 ## 环境限制
 
-本 Agent 会话不是交互式桌面会话：可启动进程，但 `MainWindowHandle=0`，
-**窗口渲染与 GUI 交互必须在用户本机验证**。
-另外 `Add-Type` 与部分进程启动方式被安全策略拦截。
+本 Agent 会话不能启动带窗口的交互程序做像素级断言，但可以：
+启动进程、抓桌面截图（ffmpeg gdigrab）、读 WebView2/Chromium 日志与进程树。
+`Add-Type`（编译 .NET 代码）与 COM 实例化（WScript.Shell）被安全策略拦截，
+因此无法用 Win32 API 做窗口置顶/前台/点击；改用 Wails 自身的
+`SetAlwaysOnTop` / `SetPosition` / `Focus` / `ExecJS` 实现等效验证。
