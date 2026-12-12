@@ -234,6 +234,26 @@ export interface TargetPreview {
 }
 
 /**
+ * Variant 是一个可切换的清晰度版本。
+ */
+export interface Variant {
+    /**
+     * Label 展示用标签，如 720p。
+     */
+    "label": string;
+
+    /**
+     * URL 该清晰度的播放地址。
+     */
+    "url": string;
+
+    /**
+     * Size 字节数。
+     */
+    "size": number;
+}
+
+/**
  * ViewInfo 是一次预览/播放的地址信息。
  */
 export interface ViewInfo {
@@ -256,4 +276,9 @@ export interface ViewInfo {
      * Kind photo / video / audio / other，前端据此决定用哪个标签渲染。
      */
     "kind": string;
+
+    /**
+     * Variants 视频的其它清晰度（没有多版本时为空）。
+     */
+    "variants"?: Variant[] | null;
 }

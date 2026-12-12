@@ -36,6 +36,13 @@ export function Stop(): $CancellablePromise<void> {
 }
 
 /**
+ * Thumb 返回一条消息的预览图地址（列表滚动用，只取服务器生成的尺寸）。
+ */
+export function Thumb(chatID: number, messageID: number, maxW: number): $CancellablePromise<[string, $models.ErrorPayload | null]> {
+    return $Call.ByID(2464422521, chatID, messageID, maxW);
+}
+
+/**
  * URL 返回一条媒体的原图/原视频地址（列表预览用，不解析媒体本身）。
  * 
  * 名字只影响 Content-Type（按扩展名给）与 <img> 的 alt，因此传界面上的

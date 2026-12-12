@@ -39,5 +39,6 @@ export type {
     MessageExportRequest,
     ServeRequest,
     TargetPreview,
+    Variant,
     ViewInfo
 } from "./models.js";

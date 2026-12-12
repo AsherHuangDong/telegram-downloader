@@ -28,8 +28,42 @@ const PAGE_SIZE = 50;
 
 // 预览地址缓存：同一个本地服务端口下地址是稳定的，翻回来不重复问后台。
 const previewUrlCache = new Map<string, string>();
+// 缩略图地址缓存：与上面的原图地址分开存，滚动时直接复用。
+const thumbUrlCache = new Map<string, string>();
 
-/** MediaPreview 显示消息里的真实媒体：图片用原图，视频显示首帧，不用 Telegram 缩略图。 */
+/** useInView 返回元素是否在视口附近，以及是否曾经进入过（用于懒加载 + 离开视口后卸载图片）。
+ *  离开后卸载是关键：一屏几十张图全留在 DOM 里会把内存吃满，滑动就卡。 */
+function useInView() {
+    const ref = useRef<HTMLDivElement | null>(null);
+    const [visible, setVisible] = useState(false);
+    const [seen, setSeen] = useState(false);
+    useEffect(() => {
+        const el = ref.current;
+        if (!el) {
+            return;
+        }
+        if (typeof IntersectionObserver === "undefined") {
+            setVisible(true);
+            setSeen(true);
+            return;
+        }
+        const io = new IntersectionObserver(
+            (entries) => {
+                const on = entries.some((e) => e.isIntersecting);
+                setVisible(on);
+                if (on) {
+                    setSeen(true);
+                }
+            },
+            {rootMargin: "800px 0px"}
+        );
+        io.observe(el);
+        return () => io.disconnect();
+    }, []);
+    return {ref, visible, seen};
+}
+
+/** MediaPreview 显示消息里的媒体：先出服务器缩略图（快），失败再退回原图/原视频首帧。 */
 function MediaPreview({
     chatId,
     msg,
@@ -42,21 +76,24 @@ function MediaPreview({
     const media = msg.media!;
     const video = media.kind === "document" && isVideoExt(media.ext);
     const key = `${chatId}:${msg.id}`;
-    const [src, setSrc] = useState(previewUrlCache.get(key) ?? "");
+    const thumbKey = `t:${key}`;
+    const {ref, visible, seen} = useInView();
+    const [src, setSrc] = useState(thumbUrlCache.get(thumbKey) ?? "");
+    const [fallback, setFallback] = useState(previewUrlCache.get(key) ?? "");
     const [failed, setFailed] = useState(false);
 
     useEffect(() => {
-        if (src) {
+        if (!seen || src) {
             return;
         }
         let alive = true;
         void (async () => {
             try {
-                const url = await player.url(chatId, msg.id, media.name);
+                const url = await player.thumb(chatId, msg.id, 640);
                 if (!alive) {
                     return;
                 }
-                previewUrlCache.set(key, url);
+                thumbUrlCache.set(thumbKey, url);
                 setSrc(url);
             } catch {
                 if (alive) {
@@ -68,37 +105,66 @@ function MediaPreview({
             alive = false;
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [chatId, msg.id]);
+    }, [seen, chatId, msg.id]);
 
-    if (failed) {
-        return (
-            <span className="media-cell-icon" title="原有的预览取不到">
-                {extIcon(media.ext)}
-            </span>
-        );
-    }
-    if (!src) {
-        return <div className="media-preview-loading">…</div>;
-    }
-    if (video) {
-        return (
-            <video
-                className={className ? `media-preview ${className}` : "media-preview"}
-                src={`${src}#t=0.1`}
-                preload="metadata"
-                muted
-                playsInline
-            />
-        );
-    }
+    // 缩略图取不到（有些视频没有服务端缩略图）时，退回原文件首帧。
+    useEffect(() => {
+        if (!failed || fallback || !seen) {
+            return;
+        }
+        let alive = true;
+        void (async () => {
+            try {
+                const url = await player.url(chatId, msg.id, media.name);
+                if (!alive) {
+                    return;
+                }
+                previewUrlCache.set(key, url);
+                setFallback(url);
+            } catch {
+                /* 保持占位图标 */
+            }
+        })();
+        return () => {
+            alive = false;
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [failed, seen, chatId, msg.id]);
+
+    const imgClass = className ? `media-preview ${className}` : "media-preview";
+
     return (
-        <img
-            className={className ? `media-preview ${className}` : "media-preview"}
-            src={src}
-            alt={media.name}
-            loading="lazy"
-            draggable={false}
-        />
+        <div className="media-frame" ref={ref}>
+            {!visible ? null : failed && !fallback ? (
+                <span className="media-cell-icon" title="取不到预览图">
+                    {extIcon(media.ext)}
+                </span>
+            ) : fallback && video ? (
+                <video
+                    className={imgClass}
+                    src={`${fallback}#t=0.1`}
+                    preload="metadata"
+                    muted
+                    playsInline
+                />
+            ) : src || fallback ? (
+                <img
+                    className={imgClass}
+                    src={src || fallback}
+                    alt={media.name}
+                    decoding="async"
+                    draggable={false}
+                    onError={() => {
+                        if (src) {
+                            setSrc("");
+                            setFailed(true);
+                        }
+                    }}
+                />
+            ) : (
+                <div className="media-preview-loading">…</div>
+            )}
+        </div>
     );
 }
 
@@ -137,6 +203,9 @@ function MediaViewer({
     const msg = msgs[index];
     const [url, setUrl] = useState("");
     const [error, setError] = useState("");
+    // 视频的其它清晰度（Telegram alt_documents），有就给出切换按钮。
+    const [variants, setVariants] = useState<{label: string; url: string}[]>([]);
+    const [activeVariant, setActiveVariant] = useState("");
     // 图片缩放：scale 是当前倍数，pos 是拖动偏移。
     const [scale, setScale] = useState(1);
     const [pos, setPos] = useState({x: 0, y: 0});
@@ -154,14 +223,22 @@ function MediaViewer({
         let alive = true;
         setUrl("");
         setError("");
+        setVariants([]);
+        setActiveVariant("");
         setScale(1);
         setPos({x: 0, y: 0});
         void (async () => {
             try {
                 const info = await player.open(chatId, msg.id);
-                if (alive) {
-                    setUrl(info?.url ?? "");
+                if (!alive) {
+                    return;
                 }
+                setUrl(info?.url ?? "");
+                const list = (info?.variants ?? []).map((v) => ({
+                    label: v.label,
+                    url: v.url,
+                }));
+                setVariants(list);
             } catch (err) {
                 if (alive) {
                     setError(errorMessage(err));
@@ -253,6 +330,34 @@ function MediaViewer({
                             </button>
                         </>
                     )}
+                    {video && variants.length > 0 && (
+                        <span className="viewer-qualities">
+                            <span className="muted">清晰度</span>
+                            <button
+                                className={
+                                    activeVariant === ""
+                                        ? "btn btn-xs btn-primary"
+                                        : "btn btn-xs btn-ghost"
+                                }
+                                onClick={() => setActiveVariant("")}
+                            >
+                                原画
+                            </button>
+                            {variants.map((v) => (
+                                <button
+                                    key={v.label + v.url}
+                                    className={
+                                        activeVariant === v.url
+                                            ? "btn btn-xs btn-primary"
+                                            : "btn btn-xs btn-ghost"
+                                    }
+                                    onClick={() => setActiveVariant(v.url)}
+                                >
+                                    {v.label}
+                                </button>
+                            ))}
+                        </span>
+                    )}
                     <button
                         className="btn btn-ghost btn-xs"
                         onClick={() => onDownload(msg)}
@@ -281,7 +386,7 @@ function MediaViewer({
                 {url && video && (
                     <video
                         className="viewer-video"
-                        src={url}
+                        src={activeVariant || url}
                         controls
                         autoPlay
                         onError={() =>
@@ -669,6 +774,14 @@ function MessageRow({
                                     {isVideoExt(mediaMsgs[0].media!.ext) && (
                                         <span className="thumb-play">▶</span>
                                     )}
+                                    <span className="media-overlay">
+                                        <span className="media-overlay-name">
+                                            {mediaMsgs[0].media!.name}
+                                        </span>
+                                        <span className="media-overlay-meta">
+                                            {mediaMeta(mediaMsgs[0].media)}
+                                        </span>
+                                    </span>
                                 </button>
                             )}
 
@@ -678,7 +791,7 @@ function MessageRow({
                             </div>
                         )}
 
-                        {mediaMsgs.length === 1 && (
+                        {mediaMsgs.length === 1 && !isVisual(mediaMsgs[0].media!) && (
                             <div className="media-row">
                                 <span className="media-icon">
                                     {extIcon(mediaMsgs[0].media!.ext)}
@@ -709,6 +822,26 @@ function MessageRow({
                                 )}
                             </div>
                         )}
+
+                        {mediaMsgs.length === 1 &&
+                            isVisual(mediaMsgs[0].media!) &&
+                            sel[mediaMsgs[0].id] && (
+                                <div className="media-rename-row">
+                                    <input
+                                        className="input input-rename"
+                                        placeholder="自定义文件名（可留空，默认用原名）"
+                                        value={
+                                            sel[mediaMsgs[0].id].customName
+                                        }
+                                        onChange={(e) =>
+                                            onRename(
+                                                mediaMsgs[0].id,
+                                                e.target.value
+                                            )
+                                        }
+                                    />
+                                </div>
+                            )}
                     </>
                 )}
             </div>

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -33,7 +34,20 @@ func NewPlayerService(client *telegram.Client) *PlayerService {
 	p.server = serve.New(mediaResolver{client: client}, func() dcpool.Pool {
 		return client.Pool(context.Background())
 	})
+	p.server.SetThumbs(func(ctx context.Context, chatID int64, messageID, maxW int) ([]byte, error) {
+		return client.MediaThumbBytes(ctx, chatID, messageID, maxW)
+	})
 	return p
+}
+
+// Variant 是一个可切换的清晰度版本。
+type Variant struct {
+	// Label 展示用标签，如 720p。
+	Label string `json:"label"`
+	// URL 该清晰度的播放地址。
+	URL string `json:"url"`
+	// Size 字节数。
+	Size int64 `json:"size"`
 }
 
 // ViewInfo 是一次预览/播放的地址信息。
@@ -46,6 +60,8 @@ type ViewInfo struct {
 	Size int64 `json:"size"`
 	// Kind photo / video / audio / other，前端据此决定用哪个标签渲染。
 	Kind string `json:"kind"`
+	// Variants 视频的其它清晰度（没有多版本时为空）。
+	Variants []Variant `json:"variants,omitempty"`
 }
 
 // ensure 确保本地服务在跑，返回根地址（形如 http://127.0.0.1:51234）。
@@ -77,6 +93,18 @@ func (p *PlayerService) URL(chatID int64, messageID int, name string) (string, *
 	return serve.URLFor(base, chatID, messageID, name) + "?inline=1", nil
 }
 
+// Thumb 返回一条消息的预览图地址（列表滚动用，只取服务器生成的尺寸）。
+func (p *PlayerService) Thumb(chatID int64, messageID int, maxW int) (string, *ErrorPayload) {
+	base, err := p.ensure()
+	if err != nil {
+		return "", ptr(Failure(err))
+	}
+	if maxW <= 0 {
+		maxW = 640
+	}
+	return serve.ThumbURL(base, chatID, messageID, maxW), nil
+}
+
 // Open 为一条消息解析媒体并返回可播放地址（预览窗口用，需要精确的名字与大小）。
 func (p *PlayerService) Open(chatID int64, messageID int) (ViewInfo, *ErrorPayload) {
 	ctx := context.Background()
@@ -98,12 +126,26 @@ func (p *PlayerService) Open(chatID int64, messageID int) (ViewInfo, *ErrorPaylo
 		name = "file_" + itoa(messageID)
 	}
 
-	return ViewInfo{
+	kind := mediaKind(name)
+	info := ViewInfo{
 		URL:  serve.URLFor(base, chatID, messageID, name) + "?inline=1",
 		Name: name,
 		Size: media.Size,
-		Kind: mediaKind(name),
-	}, nil
+		Kind: kind,
+	}
+	if kind == "video" {
+		if alts, aerr := p.client.AltDocs(ctx, chatID, messageID); aerr == nil {
+			for _, alt := range alts {
+				info.Variants = append(info.Variants, Variant{
+					Label: alt.Label,
+					URL: serve.URLFor(base, chatID, messageID, name) +
+						"?inline=1&alt=" + strconv.FormatInt(alt.ID, 10),
+					Size: alt.Size,
+				})
+			}
+		}
+	}
+	return info, nil
 }
 
 // Stop 关闭本地预览服务（退出应用时调用，释放端口）。

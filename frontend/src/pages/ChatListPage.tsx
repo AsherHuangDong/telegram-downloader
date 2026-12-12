@@ -1,7 +1,7 @@
 // 会话列表页：一个搜索框同时匹配会话名称与消息内容，输入即搜。
 import {useEffect, useRef, useState} from "react";
-import {chats, ChatType, player} from "../api";
-import type {Chat, Message, SearchHit} from "../api";
+import {chats, ChatType} from "../api";
+import type {Chat, SearchHit} from "../api";
 import {ChatAvatar} from "../ChatAvatar";
 import {
     errorMessage,
@@ -13,31 +13,12 @@ import {
 
 const PAGE_SIZE = 50;
 
-/** isVideoExt 按扩展名判断是不是视频（决定用 <video> 还是 <img> 渲染预览）。 */
-function isVideoExt(ext: string) {
-    switch ((ext || "").toLowerCase().replace(/^\./, "")) {
-        case "mp4":
-        case "m4v":
-        case "mov":
-        case "webm":
-        case "mkv":
-        case "avi":
-        case "ts":
-            return true;
-        default:
-            return false;
-    }
-}
+// 命中卡的头像缓存：同一会话只取一次。
+const hitAvatarCache = new Map<number, string>();
 
-// 预览地址缓存：同一进程内端口稳定，同一条消息只问一次后台。
-const hitUrlCache = new Map<string, string>();
-
-/** HitPreview 用真实媒体（原图 / 视频首帧）做搜索结果里的预览。 */
-function HitPreview({chatId, msg}: {chatId: number; msg: Message}) {
-    const media = msg.media!;
-    const key = `${chatId}:${msg.id}`;
-    const [src, setSrc] = useState(hitUrlCache.get(key) ?? "");
-    const [failed, setFailed] = useState(false);
+/** HitAvatar 给搜索结果里的会话显示真实头像（频道/群聊/用户），失败时退回图标。 */
+function HitAvatar({chatId}: {chatId: number}) {
+    const [src, setSrc] = useState(hitAvatarCache.get(chatId) ?? "");
 
     useEffect(() => {
         if (src) {
@@ -46,50 +27,24 @@ function HitPreview({chatId, msg}: {chatId: number; msg: Message}) {
         let alive = true;
         void (async () => {
             try {
-                const url = await player.url(chatId, msg.id, media.name);
-                if (!alive) {
-                    return;
+                const data = await chats.avatar(chatId);
+                hitAvatarCache.set(chatId, data);
+                if (alive && data) {
+                    setSrc(data);
                 }
-                hitUrlCache.set(key, url);
-                setSrc(url);
             } catch {
-                if (alive) {
-                    setFailed(true);
-                }
+                /* 没头像就用图标 */
             }
         })();
         return () => {
             alive = false;
         };
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [chatId, msg.id]);
+    }, [chatId, src]);
 
-    if (failed) {
-        return <span className="hit-preview-icon">{extIcon(media.ext)}</span>;
+    if (src) {
+        return <img className="hit-avatar avatar-img" src={src} alt="" />;
     }
-    if (!src) {
-        return <span className="hit-preview-icon">…</span>;
-    }
-    if (isVideoExt(media.ext)) {
-        return (
-            <video
-                className="hit-preview"
-                src={`${src}#t=0.1`}
-                preload="metadata"
-                muted
-                playsInline
-            />
-        );
-    }
-    return (
-        <img
-            className="hit-preview"
-            src={src}
-            alt={media.name}
-            loading="lazy"
-            draggable={false}
-        />
-    );
+    return <div className="hit-avatar avatar avatar-channel">📢</div>;
 }
 
 /** stubChat 把一条全局搜索命中还原成可打开的会话。 */
@@ -321,22 +276,7 @@ export function ChatListPage({
                         onClick={() => onSelect(stubChat(hit), hit.message.id)}
                         title="在会话里定位这条消息"
                     >
-                        {hit.message.media ? (
-                            <div className="hit-preview-box">
-                                <HitPreview
-                                    chatId={hit.chatId}
-                                    msg={hit.message}
-                                />
-                                {hit.message.media.kind === "document" &&
-                                    isVideoExt(hit.message.media.ext) && (
-                                        <span className="hit-play">▶</span>
-                                    )}
-                            </div>
-                        ) : (
-                            <div className="hit-preview-box hit-preview-empty">
-                                💬
-                            </div>
-                        )}
+                        <HitAvatar chatId={hit.chatId} />
                         <div className="hit-main">
                             <div className="hit-head">
                                 <span className="hit-chat">{hit.chatName}</span>

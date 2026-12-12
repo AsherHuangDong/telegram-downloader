@@ -439,7 +439,10 @@ export const serveHttp = {
 // ---- 应用内预览 / 播放 ----
 
 export const player = {
-    /** url 拿到一条媒体的原图 / 原视频地址（本地 HTTP，列表预览用）。 */
+    /** thumb 拿到一条媒体的缩略图地址（列表滚动用，几十 KB 秒出）。 */
+    thumb: async (chatId: number, messageId: number, maxW = 640) =>
+        unwrap(await PlayerService.Thumb(chatId, messageId, maxW), "取缩略图地址失败"),
+    /** url 拿到一条媒体的原图 / 原视频地址（本地 HTTP，点开大图用）。 */
     url: async (chatId: number, messageId: number, name: string) =>
         unwrap(await PlayerService.URL(chatId, messageId, name), "取媒体地址失败"),
     /** open 拿到当前这条媒体的信息与地址（预览窗口用，带准确的文件名与大小）。 */

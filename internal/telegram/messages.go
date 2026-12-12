@@ -158,6 +158,8 @@ func (c *Client) ListMessages(ctx context.Context, q MessageQuery) (MessagePage,
 		if !ok {
 			continue
 		}
+		// 顺手缓存原始消息：后面要缩略图 / 清晰度时就不用再走一次 RPC。
+		c.cacheMessage(q.ChatID, m)
 
 		view, ok := messageView(m)
 		if !ok {
