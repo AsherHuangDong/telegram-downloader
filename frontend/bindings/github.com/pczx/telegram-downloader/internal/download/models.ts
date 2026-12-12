@@ -89,6 +89,11 @@ export interface ItemSpec {
      * CustomName 用户自定义文件名（可为空）。
      */
     "customName": string;
+
+    /**
+     * Caption 消息文本，供文件名模板的 FileCaption 变量使用。
+     */
+    "caption": string;
 }
 
 /**

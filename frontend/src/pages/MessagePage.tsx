@@ -8,6 +8,7 @@ interface Selection {
     messageId: number;
     originalName: string;
     customName: string;
+    caption: string;
 }
 
 export function MessagePage({
@@ -98,6 +99,7 @@ export function MessagePage({
                     messageId: msg.id,
                     originalName: msg.media.name,
                     customName: "",
+                    caption: msg.text ?? "",
                 };
             });
             return next;
@@ -117,6 +119,7 @@ export function MessagePage({
                     messageId: msg.id,
                     originalName: msg.media!.name,
                     customName: "",
+                    caption: msg.text ?? "",
                 };
             }
             return next;
@@ -163,6 +166,7 @@ export function MessagePage({
                 messageId: s.messageId,
                 originalName: s.originalName,
                 customName: s.customName,
+                caption: s.caption,
             }));
             await onStartDownload(dir, items);
             setSelection({});

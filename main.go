@@ -82,6 +82,12 @@ func main() {
 	// 对话框服务需要 Wails 应用实例，构造后再注入。
 	dialogService := service.NewDialogService(nil)
 
+	// tdl 对齐新增的功能域：链接/JSON 下载、消息导出、转发上传、本地 HTTP 服务。
+	sourceService := service.NewSourceService(tgClient, dlManager)
+	exportService := service.NewExportService(tgClient)
+	sendService := service.NewSendService(tgClient)
+	serveService := service.NewServeService(tgClient)
+
 	app := application.New(application.Options{
 		Name:        "telegram-downloader",
 		Description: "Telegram 文件下载管理器",
@@ -93,6 +99,10 @@ func main() {
 			application.NewService(service.NewHistoryService(history)),
 			application.NewService(settingsService),
 			application.NewService(dialogService),
+			application.NewService(sourceService),
+			application.NewService(exportService),
+			application.NewService(sendService),
+			application.NewService(serveService),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),
@@ -111,6 +121,11 @@ func main() {
 			File: file,
 		})
 	})
+
+	// 上传进度事件：每传完一批分片推一次，前端只刷新进度条。
+	sendService.Notify = func(p telegram.UploadProgress) {
+		app.Event.Emit(service.SendEvent, p)
+	}
 
 	app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Title:  "Telegram 下载管理器",

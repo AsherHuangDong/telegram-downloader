@@ -10,9 +10,19 @@ export {
 export type {
     Chat,
     DesktopAccount,
+    ExportResult,
+    ForwardRequest,
+    ForwardResult,
+    ImportedChat,
+    ImportedMessage,
+    LinkItem,
     LoginState,
     Message,
     MessageMedia,
     MessagePage,
-    Status
+    MsgRef,
+    Status,
+    UploadProgress,
+    UploadRequest,
+    UploadResult
 } from "./models.js";

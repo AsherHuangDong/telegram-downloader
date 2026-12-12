@@ -290,6 +290,19 @@ func (t *prefixTracker) Contiguous() int64 {
 //
 // 并发度由 threads 控制；每个 worker 领取一个未完成的分片下标，
 // 写出后标记完成，主循环等待连续前缀覆盖整个文件。
+// ChunkSource 是按偏移取片的只读能力。
+//
+// 导出它是为了让 HTTP 流式服务（serve）复用同一套主 DC / CDN / 重试逻辑，
+// 不必再实现一遍 MTProto 取片。
+type ChunkSource interface {
+	Chunk(ctx context.Context, offset int64, limit int64) ([]byte, error)
+}
+
+// NewChunkSource 创建一个按偏移取片的数据源。
+func NewChunkSource(pool dcpool.Pool, dc int, loc tg.InputFileLocationClass) ChunkSource {
+	return newChunkSource(pool, dc, loc)
+}
+
 // chunkReader 是 fetchFile 依赖的取片能力，抽成接口便于用假数据做测试。
 type chunkReader interface {
 	Chunk(ctx context.Context, offset int64, limit int64) ([]byte, error)

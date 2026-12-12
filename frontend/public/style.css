@@ -1087,3 +1087,53 @@ body {
 ::-webkit-scrollbar-thumb:hover {
     background: #3d4757;
 }
+
+/* ---------- 链接/导出与发送页 ---------- */
+
+.tool-tabs {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 16px;
+}
+
+.tool-tab {
+    background: var(--surface-2, #1a2029);
+    border: 1px solid var(--border, #2a323d);
+    border-radius: 8px;
+    color: var(--text-muted, #9aa4b2);
+    cursor: pointer;
+    font-size: 13px;
+    padding: 8px 16px;
+}
+
+.tool-tab.active {
+    background: var(--accent, #2f81f7);
+    border-color: transparent;
+    color: #fff;
+}
+
+.tool-textarea {
+    min-height: 96px;
+    padding: 10px 12px;
+    resize: vertical;
+    width: 100%;
+}
+
+.tool-actions {
+    align-items: center;
+    display: flex;
+    gap: 10px;
+    margin: 12px 0 16px;
+}
+
+.tool-summary {
+    color: var(--text-muted, #9aa4b2);
+    font-size: 13px;
+    margin-bottom: 10px;
+}
+
+.url-line {
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 12px;
+    word-break: break-all;
+}

@@ -245,6 +245,109 @@ export function SettingsPage({
                         </label>
                     </div>
                 </div>
+
+                <div className="settings-row">
+                    <div className="settings-label">
+                        <div>文件名模板</div>
+                        <div className="settings-hint">
+                            留空沿用原始文件名；变量有 DialogID / MessageID /
+                            MessageDate / FileName / FileCaption / FileSize /
+                            DownloadDate，函数有 filenamify、formatDate、upper 等（对齐
+                            tdl --template）
+                        </div>
+                    </div>
+                    <div className="settings-control settings-control-wide">
+                        <input
+                            className="input"
+                            value={draft.template ?? ""}
+                            onChange={(e) => patch({template: e.target.value})}
+                            placeholder={"{ .FileName }}"}
+                        />
+                        <button
+                            className="btn btn-ghost btn-sm"
+                            onClick={() =>
+                                patch({
+                                    template:
+                                        "{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}",
+                                })
+                            }
+                        >
+                            填入 tdl 默认模板
+                        </button>
+                    </div>
+                </div>
+
+                <div className="settings-row">
+                    <div className="settings-label">
+                        <div>扩展名过滤</div>
+                        <div className="settings-hint">
+                            白名单与黑名单只能填一个，逗号分隔；只按文件名判断（对齐 tdl -i /
+                            -e）
+                        </div>
+                    </div>
+                    <div className="settings-control settings-control-wide">
+                        <input
+                            className="input input-num"
+                            value={draft.includeExts ?? ""}
+                            onChange={(e) =>
+                                patch({includeExts: e.target.value})
+                            }
+                            placeholder="包含：mp4,mkv"
+                        />
+                        <input
+                            className="input input-num"
+                            value={draft.excludeExts ?? ""}
+                            onChange={(e) =>
+                                patch({excludeExts: e.target.value})
+                            }
+                            placeholder="排除：jpg,png"
+                        />
+                    </div>
+                </div>
+
+                <div className="settings-row">
+                    <div className="settings-label">
+                        <div>跳过同名同大小</div>
+                        <div className="settings-hint">
+                            目标目录已有同名（去扩展）且同大小的文件时直接跳过，不再重复下载（对齐
+                            tdl --skip-same）
+                        </div>
+                    </div>
+                    <div className="settings-control">
+                        <label className="checkbox">
+                            <input
+                                type="checkbox"
+                                checked={draft.skipSame ?? false}
+                                onChange={(e) =>
+                                    patch({skipSame: e.target.checked})
+                                }
+                            />
+                            启用
+                        </label>
+                    </div>
+                </div>
+
+                <div className="settings-row">
+                    <div className="settings-label">
+                        <div>按内容纠正扩展名</div>
+                        <div className="settings-hint">
+                            下载完成后按文件头识别真实类型并改名（对齐 tdl --rewrite-ext）。
+                            注意 .apk 会被识别成 .zip，这是该策略的已知副作用
+                        </div>
+                    </div>
+                    <div className="settings-control">
+                        <label className="checkbox">
+                            <input
+                                type="checkbox"
+                                checked={draft.rewriteExt ?? false}
+                                onChange={(e) =>
+                                    patch({rewriteExt: e.target.checked})
+                                }
+                            />
+                            启用
+                        </label>
+                    </div>
+                </div>
             </div>
         </div>
     );

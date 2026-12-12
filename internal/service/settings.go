@@ -3,10 +3,12 @@ package service
 import (
 	"context"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/pczx/telegram-downloader/internal/apperr"
 	"github.com/pczx/telegram-downloader/internal/download"
+	"github.com/pczx/telegram-downloader/internal/naming"
 	"github.com/pczx/telegram-downloader/internal/store"
 )
 
@@ -17,6 +19,8 @@ const (
 	MinFileLimit    = 1
 	MaxFileLimit    = 8
 	MaxSpeedLimitKB = 102400 // 100 MB/s，再高没有实际意义
+	// DefaultTemplate 是 tdl 默认的文件名模板，恢复默认时用。
+	DefaultTemplate = `{{ .DialogID }}_{{ .MessageID }}_{{ filenamify .FileName }}`
 )
 
 // SettingsService 管理用户设置。
@@ -88,6 +92,21 @@ func (s *SettingsService) apply(v store.Settings) {
 	s.manager.SetConcurrency(v.Threads, v.FileLimit)
 	s.manager.SetSpeedLimit(int64(v.SpeedLimitKBps) * 1024)
 	s.manager.SetSubfolderByChat(v.SubfolderByChat)
+	s.manager.SetAdvanced(download.AdvancedOptions{
+		Template:   v.Template,
+		Include:    splitExts(v.IncludeExts),
+		Exclude:    splitExts(v.ExcludeExts),
+		SkipSame:   v.SkipSame,
+		RewriteExt: v.RewriteExt,
+	})
+}
+
+// splitExts 把「mp4, mp3」这类输入拆成扩展名列表。
+func splitExts(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	return strings.Split(raw, ",")
 }
 
 func validateSettings(v store.Settings) error {
@@ -102,6 +121,13 @@ func validateSettings(v store.Settings) error {
 	}
 	if v.SpeedLimitKBps < 0 || v.SpeedLimitKBps > MaxSpeedLimitKB {
 		return apperr.New(apperr.CodeInvalidArgument, "限速需在 0~102400 KB/s 之间")
+	}
+	// 模板语法在保存时就校验，避免下载到一半才发现模板写错。
+	if err := naming.Validate(v.Template); err != nil {
+		return apperr.New(apperr.CodeInvalidArgument, err.Error())
+	}
+	if strings.TrimSpace(v.IncludeExts) != "" && strings.TrimSpace(v.ExcludeExts) != "" {
+		return apperr.New(apperr.CodeInvalidArgument, "扩展名白名单与黑名单只能填一个")
 	}
 	return nil
 }

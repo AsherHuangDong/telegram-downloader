@@ -1,0 +1,337 @@
+// Package serve 把消息媒体暴露成本地 HTTP 服务，对应 tdl 的 --serve。
+//
+// 用途：不想让本应用占着带宽下载时，可以把文件 URL 丢给 aria2 / IDM / 迅雷，
+// 由外部下载器来拉。服务只做「按 Range 读 Telegram」这一件事：
+// 支持 Range 请求（断点续传、多线程分段下载），不带落盘缓存。
+package serve
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gotd/td/tg"
+
+	"github.com/iyear/tdl/core/dcpool"
+	"github.com/iyear/tdl/core/tmedia"
+
+	"github.com/pczx/telegram-downloader/internal/apperr"
+	"github.com/pczx/telegram-downloader/internal/download"
+)
+
+// Resolver 解析消息媒体，由 telegram 层注入。
+type Resolver interface {
+	ResolveMedia(ctx context.Context, chatID int64, messageID int) (*tmedia.Media, error)
+}
+
+// Entry 是一条对外暴露的媒体。
+type Entry struct {
+	// ChatID 会话 ID。
+	ChatID int64 `json:"chatId"`
+	// MessageID 消息 ID。
+	MessageID int `json:"messageId"`
+	// Name 文件名。
+	Name string `json:"name"`
+	// Size 字节数。
+	Size int64 `json:"size"`
+}
+
+// Status 是服务状态。
+type Status struct {
+	// Running 是否在监听。
+	Running bool `json:"running"`
+	// Port 端口。
+	Port int `json:"port"`
+	// BaseURL 形如 http://127.0.0.1:8080。
+	BaseURL string `json:"baseUrl"`
+	// Count 暴露的媒体条数。
+	Count int `json:"count"`
+	// URLs 每条媒体的下载地址。
+	URLs []string `json:"urls"`
+}
+
+// Server 是 HTTP 媒体服务。
+type Server struct {
+	mu       sync.Mutex
+	srv      *http.Server
+	listener net.Listener
+	port     int
+	baseURL  string
+	entries  []Entry
+	byKey    map[string]Entry
+	resolver Resolver
+	pool     func() dcpool.Pool
+}
+
+// New 创建服务（尚未监听）。
+func New(resolver Resolver, pool func() dcpool.Pool) *Server {
+	return &Server{resolver: resolver, pool: pool, byKey: map[string]Entry{}}
+}
+
+// Start 在指定端口启动服务并注册媒体列表。
+func (s *Server) Start(port int, entries []Entry) (Status, error) {
+	if s.resolver == nil {
+		return Status{}, apperr.New(apperr.CodeUnknown, "媒体解析器未配置")
+	}
+	if port <= 0 || port > 65535 {
+		return Status{}, apperr.New(apperr.CodeInvalidArgument, "端口需在 1~65535 之间")
+	}
+	if len(entries) == 0 {
+		return Status{}, apperr.New(apperr.CodeInvalidArgument, "没有可暴露的媒体")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// 重复启动时先停掉旧服务，避免端口占用。
+	s.stopLocked()
+
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return Status{}, apperr.Wrap(apperr.CodeIO,
+			fmt.Sprintf("端口 %d 无法监听（可能已被占用）", port), err)
+	}
+
+	s.entries = append([]Entry(nil), entries...)
+	s.byKey = make(map[string]Entry, len(entries))
+	for _, e := range entries {
+		s.byKey[entryKey(e.ChatID, e.MessageID)] = e
+	}
+	s.port = port
+	s.baseURL = fmt.Sprintf("http://127.0.0.1:%d", port)
+	s.listener = listener
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.handleIndex)
+	mux.HandleFunc("/dl/", s.handleFile)
+
+	s.srv = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func(srv *http.Server, ln net.Listener) {
+		_ = srv.Serve(ln)
+	}(s.srv, listener)
+
+	return s.statusLocked(), nil
+}
+
+// Stop 停止服务。
+func (s *Server) Stop() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopLocked()
+	return nil
+}
+
+func (s *Server) stopLocked() {
+	if s.srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = s.srv.Shutdown(ctx)
+		cancel()
+		s.srv = nil
+	}
+	if s.listener != nil {
+		_ = s.listener.Close()
+		s.listener = nil
+	}
+	s.port = 0
+	s.baseURL = ""
+	s.entries = nil
+	s.byKey = map[string]Entry{}
+}
+
+// Status 返回当前状态。
+func (s *Server) Status() Status {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.statusLocked()
+}
+
+func (s *Server) statusLocked() Status {
+	st := Status{Running: s.srv != nil, Port: s.port, BaseURL: s.baseURL, Count: len(s.entries)}
+	if !st.Running {
+		return st
+	}
+	st.URLs = make([]string, 0, len(s.entries))
+	for _, e := range s.entries {
+		st.URLs = append(st.URLs, s.urlOf(e))
+	}
+	return st
+}
+
+func (s *Server) urlOf(e Entry) string {
+	return fmt.Sprintf("%s/dl/%d/%d/%s", s.baseURL, e.ChatID, e.MessageID, escapePath(e.Name))
+}
+
+// handleIndex 返回媒体清单（JSON），方便用户复制链接。
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+
+	s.mu.Lock()
+	urls := make([]map[string]any, 0, len(s.entries))
+	for _, e := range s.entries {
+		urls = append(urls, map[string]any{
+			"name": e.Name, "size": e.Size, "url": s.urlOf(e),
+		})
+	}
+	s.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(map[string]any{
+		"count": len(urls),
+		"items": urls,
+	})
+}
+
+// handleFile 流式返回一条媒体，支持 Range。
+func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/dl/"), "/")
+	if len(parts) < 3 {
+		http.Error(w, "路径格式应为 /dl/<chatId>/<messageId>/<name>", http.StatusBadRequest)
+		return
+	}
+	chatID, err1 := strconv.ParseInt(parts[0], 10, 64)
+	messageID, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		http.Error(w, "会话 ID 或消息 ID 无效", http.StatusBadRequest)
+		return
+	}
+	name := strings.Join(parts[2:], "/")
+
+	s.mu.Lock()
+	poolFn := s.pool
+	s.mu.Unlock()
+
+	pool := poolFn()
+	if pool == nil {
+		http.Error(w, "Telegram 连接未就绪", http.StatusServiceUnavailable)
+		return
+	}
+
+	ctx := r.Context()
+	media, rerr := s.resolver.ResolveMedia(ctx, chatID, messageID)
+	if rerr != nil || media == nil {
+		http.Error(w, "无法解析该消息的媒体（可能已失效或无权限）", http.StatusNotFound)
+		return
+	}
+
+	if name == "" {
+		name = media.Name
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+escapePath(name))
+	w.Header().Set("Accept-Ranges", "bytes")
+
+	src := download.NewChunkSource(pool, media.DC, media.InputFileLoc)
+	reader := &rangeReader{ctx: ctx, src: src, size: media.Size}
+	modTime := time.Unix(media.Date, 0)
+	http.ServeContent(w, r, name, modTime, reader)
+}
+
+// rangeReader 把「按分片取数」包装成 io.ReadSeeker，交给 http.ServeContent
+// 处理 Range / If-Range 等细节（标准库已经写得比我们自己写更严谨）。
+type rangeReader struct {
+	ctx  context.Context
+	src  download.ChunkSource
+	size int64
+	off  int64
+	// cur 是已取到的一段数据（分片），curStart 是它在文件里的起点。
+	cur      []byte
+	curStart int64
+}
+
+func (r *rangeReader) Read(p []byte) (int, error) {
+	if r.off >= r.size {
+		return 0, io.EOF
+	}
+
+	// 当前分片没有覆盖 off 时重新取一片。
+	if r.cur == nil || r.off < r.curStart || r.off >= r.curStart+int64(len(r.cur)) {
+		start := (r.off / download.ChunkSize) * download.ChunkSize
+		data, err := r.src.Chunk(r.ctx, start, download.ChunkSize)
+		if err != nil {
+			return 0, err
+		}
+		if len(data) == 0 {
+			return 0, io.EOF
+		}
+		r.cur = data
+		r.curStart = start
+	}
+
+	begin := r.off - r.curStart
+	if begin >= int64(len(r.cur)) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.cur[begin:])
+	r.off += int64(n)
+	return n, nil
+}
+
+func (r *rangeReader) Seek(offset int64, whence int) (int64, error) {
+	switch whence {
+	case io.SeekStart:
+		r.off = offset
+	case io.SeekCurrent:
+		r.off += offset
+	case io.SeekEnd:
+		r.off = r.size + offset
+	default:
+		return 0, fmt.Errorf("不支持的 seek 模式：%d", whence)
+	}
+	if r.off < 0 {
+		r.off = 0
+	}
+	if r.off > r.size {
+		r.off = r.size
+	}
+	return r.off, nil
+}
+
+// ---- 工具 ----
+
+func entryKey(chatID int64, messageID int) string {
+	return strconv.FormatInt(chatID, 10) + ":" + strconv.Itoa(messageID)
+}
+
+// escapePath 对路径片段做百分号编码（只保留 URL 安全字符）。
+func escapePath(name string) string {
+	var b strings.Builder
+	for _, c := range []byte(name) {
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteString("%")
+		b.WriteString(strings.ToUpper(fmt.Sprintf("%02x", c)))
+	}
+	return b.String()
+}
+
+// SortEntries 按会话与消息 ID 排序，方便清单阅读。
+func SortEntries(entries []Entry) {
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].ChatID != entries[j].ChatID {
+			return entries[i].ChatID < entries[j].ChatID
+		}
+		return entries[i].MessageID < entries[j].MessageID
+	})
+}
+
+// 编译期断言：确保 tg 依赖仍在（serve 用到了 InputFileLocation 类型）。
+var _ tg.InputFileLocationClass

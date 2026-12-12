@@ -92,4 +92,29 @@ export interface Settings {
      * SubfolderByChat 是否按会话名建子目录。
      */
     "subfolderByChat": boolean;
+
+    /**
+     * Template 文件名模板（对齐 tdl --template），空表示用原始文件名。
+     */
+    "template": string;
+
+    /**
+     * IncludeExts 扩展名白名单（逗号分隔，不含点）。
+     */
+    "includeExts": string;
+
+    /**
+     * ExcludeExts 扩展名黑名单（逗号分隔，不含点）。
+     */
+    "excludeExts": string;
+
+    /**
+     * SkipSame 跳过同名同大小的已有文件（对齐 tdl --skip-same）。
+     */
+    "skipSame": boolean;
+
+    /**
+     * RewriteExt 按文件头 MIME 纠正扩展名（对齐 tdl --rewrite-ext）。
+     */
+    "rewriteExt": boolean;
 }

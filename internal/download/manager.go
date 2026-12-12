@@ -69,6 +69,8 @@ type ItemSpec struct {
 	OriginalName string `json:"originalName"`
 	// CustomName 用户自定义文件名（可为空）。
 	CustomName string `json:"customName"`
+	// Caption 消息文本，供文件名模板的 FileCaption 变量使用。
+	Caption string `json:"caption"`
 }
 
 // TaskStatus 是下载任务的状态。
@@ -176,6 +178,12 @@ type Manager struct {
 	cfgMu        sync.RWMutex
 	speed        *rateLimiter
 	subfolder    bool
+	// 对齐 tdl 的高级选项：文件名模板、扩展名过滤、同名跳过、扩展名纠正。
+	template   string
+	include    []string
+	exclude    []string
+	skipSame   bool
+	rewriteExt bool
 }
 
 // Options 是 Manager 的构造参数。
@@ -302,6 +310,16 @@ func (m *Manager) Start(ctx context.Context, dir string, items []ItemSpec) (stri
 	if dir == "" {
 		return "", apperr.New(apperr.CodeInvalidArgument, "下载目录不能为空")
 	}
+
+	// 扩展名白/黑名单先过滤：被排除的文件不进任务，也不产生历史噪音。
+	if filtered := m.FilterItems(items); len(filtered) != len(items) {
+		if len(filtered) == 0 {
+			return "", apperr.New(apperr.CodeInvalidArgument,
+				"所有文件都被扩展名过滤规则排除，请检查包含/排除设置")
+		}
+		items = filtered
+	}
+
 	seen := make(map[[2]int64]struct{}, len(items))
 	for _, item := range items {
 		if item.MessageID <= 0 {
@@ -430,9 +448,12 @@ func (m *Manager) run(taskID string, runCtx context.Context) {
 		// 任务级提示要带上它，否则用户只看到「没有可下载的文件」不知道错在哪。
 		msg := "没有可下载的文件"
 		m.mu.RLock()
-		failed, first := 0, ""
+		failed, completed, first := 0, 0, ""
 		if t := m.tasks[taskID]; t != nil {
 			for _, f := range t.Files {
+				if f.Status == StatusCompleted {
+					completed++
+				}
 				if f.Status != StatusFailed {
 					continue
 				}
@@ -443,6 +464,11 @@ func (m *Manager) run(taskID string, runCtx context.Context) {
 			}
 		}
 		m.mu.RUnlock()
+		// 全部被 --skip-same 跳过：文件本来就在磁盘上，任务算完成。
+		if failed == 0 && completed > 0 {
+			m.finish(taskID, TaskCompleted, "")
+			return
+		}
 		if failed > 0 && first != "" {
 			msg = fmt.Sprintf("%d 个文件全部失败：%s", failed, first)
 		}
@@ -619,7 +645,7 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec) *El
 			return nil
 		}
 
-		saveName := ResolveSaveName(media.Name, item.CustomName, item.MessageID)
+		saveName := m.saveNameFor(item, media)
 
 		// 续传：复用已存在的临时文件，从已连续下载的位置继续。
 		if rec := task.resume; rec != nil &&
@@ -666,6 +692,30 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec) *El
 				return nil
 			}
 		}
+		// --skip-same：同名（去扩展）+ 同大小的文件已经在目标目录时直接跳过。
+		if m.skipSameOn() {
+			if existing, found := FindSameFile(targetDir, saveName, media.Size); found {
+				m.mu.Lock()
+				task.TotalBytes += media.Size
+				m.mu.Unlock()
+				skipped := FileProgress{
+					TaskID:     task.ID,
+					ChatID:     item.ChatID,
+					MessageID:  item.MessageID,
+					Name:       filepath.Base(existing),
+					Path:       existing,
+					Total:      media.Size,
+					Downloaded: media.Size,
+					Status:     StatusCompleted,
+				}
+				m.onFileProgress(task.ID, skipped)
+				m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
+					media.Name, filepath.Base(existing), existing, media.Size, StatusCompleted,
+					"同名同大小，已跳过")
+				return nil
+			}
+		}
+
 		for attempt := 0; attempt < 1000; attempt++ {
 			finalPath = UniquePath(targetDir, saveName)
 			tmpPath := finalPath + TempExt
@@ -1236,13 +1286,22 @@ func (m *Manager) finalize(taskID string, elems []*Elem, states []FileProgress, 
 				state.Status, state.Error = StatusFailed, "下载文件不存在："+statErr.Error()
 			} else if e.Media.Size > 0 && info.Size() != e.Media.Size {
 				state.Status, state.Error = StatusFailed, "文件大小校验失败"
-			} else if renameErr := os.Rename(tmpPath, finalPath); renameErr != nil {
-				state.Status, state.Error = StatusFailed, "保存文件失败："+renameErr.Error()
 			} else {
-				state.Path = finalPath
-				if e.Media.Date > 0 {
-					t := time.Unix(e.Media.Date, 0)
-					_ = os.Chtimes(finalPath, t, t)
+				// --rewrite-ext：按文件头 MIME 纠正扩展名（tdl 同款行为）。
+				if m.rewriteExtOn() {
+					if renamed := rewriteExt(tmpPath, e.SaveName); renamed != e.SaveName {
+						e.SaveName = renamed
+						finalPath = e.FinalPath()
+					}
+				}
+				if renameErr := os.Rename(tmpPath, finalPath); renameErr != nil {
+					state.Status, state.Error = StatusFailed, "保存文件失败："+renameErr.Error()
+				} else {
+					state.Path = finalPath
+					if e.Media.Date > 0 {
+						t := time.Unix(e.Media.Date, 0)
+						_ = os.Chtimes(finalPath, t, t)
+					}
 				}
 			}
 		}

@@ -14,6 +14,11 @@ import "../github.com/wailsapp/wails/v3/internal/eventcreate.js";
 export const DlProgress = "dl:progress";
 
 /**
+ * Name of the custom event "send:progress".
+ */
+export const SendProgress = "send:progress";
+
+/**
  * Name of the custom event "time".
  */
 export const Time = "time";

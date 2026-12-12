@@ -8,11 +8,15 @@ import type { Events } from "@wailsio/runtime";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
 import type * as service$0 from "../../../../pczx/telegram-downloader/internal/service/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import type * as telegram$0 from "../../../../pczx/telegram-downloader/internal/telegram/models.js";
 
 declare module "@wailsio/runtime" {
     namespace Events {
         interface CustomEvents {
             "dl:progress": service$0.DownloadPayload;
+            "send:progress": telegram$0.UploadProgress;
             "time": string;
         }
     }

@@ -128,6 +128,7 @@ func (s *BatchService) StartChat(chatID int64, chatName string, dir string, kind
 			ChatName:     chatName,
 			MessageID:    m.ID,
 			OriginalName: name,
+			Caption:      m.Text,
 		})
 		totalBytes += m.Media.Size
 	}

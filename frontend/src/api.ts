@@ -11,9 +11,15 @@ import * as LoginService from "../bindings/github.com/pczx/telegram-downloader/i
 import * as DialogService from "../bindings/github.com/pczx/telegram-downloader/internal/service/dialogservice";
 import * as BatchService from "../bindings/github.com/pczx/telegram-downloader/internal/service/batchservice";
 import * as SettingsService from "../bindings/github.com/pczx/telegram-downloader/internal/service/settingsservice";
+import * as SourceService from "../bindings/github.com/pczx/telegram-downloader/internal/service/sourceservice";
+import * as ExportService from "../bindings/github.com/pczx/telegram-downloader/internal/service/exportservice";
+import * as SendService from "../bindings/github.com/pczx/telegram-downloader/internal/service/sendservice";
+import * as ServeService from "../bindings/github.com/pczx/telegram-downloader/internal/service/serveservice";
 import * as telegramModels from "../bindings/github.com/pczx/telegram-downloader/internal/telegram/models";
 import * as downloadModels from "../bindings/github.com/pczx/telegram-downloader/internal/download/models";
 import * as storeModels from "../bindings/github.com/pczx/telegram-downloader/internal/store/models";
+import * as serviceModels from "../bindings/github.com/pczx/telegram-downloader/internal/service/models";
+import * as serveModels from "../bindings/github.com/pczx/telegram-downloader/internal/serve/models";
 
 export type {
     Chat,
@@ -43,7 +49,30 @@ export type {
 export type {
     BatchPreview,
     BatchResult,
+    JSONInspect,
+    LinkPreview,
+    MessageExportRequest,
+    ServeRequest,
+    TargetPreview,
 } from "../bindings/github.com/pczx/telegram-downloader/internal/service/models";
+
+export type {
+    LinkItem,
+    ImportedChat,
+    MsgRef,
+    ForwardRequest,
+    ForwardResult,
+    UploadRequest,
+    UploadResult,
+    UploadProgress,
+} from "../bindings/github.com/pczx/telegram-downloader/internal/telegram/models";
+
+/** 消息导出结果（与历史 CSV 导出的 ExportResult 区分开）。 */
+export type MessageExportResult =
+    telegramModels.ExportResult;
+
+/** 本地 HTTP 服务状态。 */
+export type ServeStatus = serveModels.Status;
 
 /** ApiError 是前端统一的错误类型，带后端错误码。 */
 export class ApiError extends Error {
@@ -243,6 +272,20 @@ export const dialogs = {
         }
         return path ?? "";
     },
+    chooseFiles: async (title: string) => {
+        const [paths, err] = await DialogService.ChooseFiles(title);
+        if (err) {
+            throw new ApiError(err, "选择文件失败");
+        }
+        return paths ?? [];
+    },
+    chooseJSONFiles: async (title: string) => {
+        const [paths, err] = await DialogService.ChooseJSONFiles(title);
+        if (err) {
+            throw new ApiError(err, "选择文件失败");
+        }
+        return paths ?? [];
+    },
     openDirectory: async (dir: string) =>
         unwrapVoid(await DialogService.OpenDirectory(dir)),
     openFile: async (path: string) =>
@@ -251,9 +294,92 @@ export const dialogs = {
         unwrapVoid(await DialogService.RevealFile(path)),
 };
 
+// ---- 链接下载 / JSON 导入 ----
+
+export const links = {
+    /** preview 解析粘贴的消息链接，返回可下载条目（不入队）。 */
+    preview: async (raw: string, expandGroup: boolean) =>
+        unwrap(
+            await SourceService.PreviewLinks(raw, expandGroup),
+            "解析链接失败"
+        ),
+    /** start 直接把链接里的媒体加入下载队列。 */
+    start: async (
+        raw: string,
+        dir: string,
+        expandGroup: boolean,
+        newestFirst: boolean
+    ) =>
+        unwrap(
+            await SourceService.StartLinks(raw, dir, expandGroup, newestFirst),
+            "从链接下载失败"
+        ),
+    /** inspectJSON 解析官方客户端 / 本应用导出的 JSON。 */
+    inspectJSON: async (paths: string[]) =>
+        unwrap(await SourceService.InspectJSON(paths), "解析 JSON 失败"),
+    /** startJSON 把 JSON 里记录的消息加入下载队列。 */
+    startJSON: async (
+        paths: string[],
+        dir: string,
+        expandGroup: boolean,
+        newestFirst: boolean
+    ) =>
+        unwrap(
+            await SourceService.StartFromJSON(
+                paths,
+                dir,
+                expandGroup,
+                newestFirst
+            ),
+            "从 JSON 下载失败"
+        ),
+};
+
+// ---- 消息导出（tdl chat export） ----
+
+export const exporter = {
+    /** fields 返回过滤表达式支持的字段。 */
+    fields: async (): Promise<string[]> =>
+        (await ExportService.FilterFields()) ?? [],
+    export: async (req: serviceModels.MessageExportRequest) =>
+        unwrap(await ExportService.Export(req), "导出消息失败"),
+};
+
+// ---- 转发 / 上传 ----
+
+export const send = {
+    parseTargets: async (raw: string) =>
+        unwrap(await SendService.ParseTargets(raw), "解析转发来源失败"),
+    forward: async (req: telegramModels.ForwardRequest) =>
+        unwrap(await SendService.Forward(req), "转发失败"),
+    upload: async (req: telegramModels.UploadRequest) =>
+        unwrap(await SendService.Upload(req), "上传失败"),
+    collectFiles: async (
+        paths: string[],
+        includes: string[],
+        excludes: string[]
+    ): Promise<string[]> =>
+        unwrap(
+            await SendService.CollectFiles(paths, includes, excludes),
+            "展开文件列表失败"
+        ),
+    resolveTarget: async (ref: string) =>
+        unwrap(await SendService.ResolveTarget(ref), "无法解析目标会话"),
+};
+
+// ---- 本地 HTTP 服务（tdl --serve） ----
+
+export const serveHttp = {
+    start: async (req: serviceModels.ServeRequest) =>
+        unwrap(await ServeService.Start(req), "启动本地服务失败"),
+    stop: async (): Promise<serveModels.Status> => ServeService.Stop(),
+    status: async (): Promise<serveModels.Status> => ServeService.Status(),
+};
+
 // 类型再导出，方便页面直接引用。
 export type {
     telegramModels,
     downloadModels,
     storeModels,
+    serviceModels,
 };

@@ -9,9 +9,11 @@ import {MessagePage} from "./pages/MessagePage";
 import {TasksPage} from "./pages/TasksPage";
 import {HistoryPage} from "./pages/HistoryPage";
 import {SettingsPage} from "./pages/SettingsPage";
+import {LinkPage} from "./pages/LinkPage";
+import {SendPage} from "./pages/SendPage";
 import {errorMessage, formatSize} from "./utils";
 
-type Tab = "chats" | "tasks" | "history" | "settings";
+type Tab = "chats" | "tasks" | "history" | "tools" | "send" | "settings";
 
 interface DownloadPayload {
     task: Task;
@@ -211,6 +213,22 @@ function App() {
                     </button>
                     <button
                         className={
+                            tab === "tools" ? "nav-item active" : "nav-item"
+                        }
+                        onClick={() => setTab("tools")}
+                    >
+                        🔗 链接与导出
+                    </button>
+                    <button
+                        className={
+                            tab === "send" ? "nav-item active" : "nav-item"
+                        }
+                        onClick={() => setTab("send")}
+                    >
+                        📤 发送与上传
+                    </button>
+                    <button
+                        className={
                             tab === "settings" ? "nav-item active" : "nav-item"
                         }
                         onClick={() => setTab("settings")}
@@ -246,6 +264,10 @@ function App() {
                 )}
 
                 {tab === "history" && <HistoryPage />}
+
+                {tab === "tools" && <LinkPage defaultDir={defaultDir} />}
+
+                {tab === "send" && <SendPage />}
 
                 {tab === "settings" && (
                     <SettingsPage onSaved={(s) => setDefaultDir(s.downloadDir)} />

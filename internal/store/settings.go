@@ -26,6 +26,16 @@ type Settings struct {
 	SpeedLimitKBps int `json:"speedLimitKBps"`
 	// SubfolderByChat 是否按会话名建子目录。
 	SubfolderByChat bool `json:"subfolderByChat"`
+	// Template 文件名模板（对齐 tdl --template），空表示用原始文件名。
+	Template string `json:"template"`
+	// IncludeExts 扩展名白名单（逗号分隔，不含点）。
+	IncludeExts string `json:"includeExts"`
+	// ExcludeExts 扩展名黑名单（逗号分隔，不含点）。
+	ExcludeExts string `json:"excludeExts"`
+	// SkipSame 跳过同名同大小的已有文件（对齐 tdl --skip-same）。
+	SkipSame bool `json:"skipSame"`
+	// RewriteExt 按文件头 MIME 纠正扩展名（对齐 tdl --rewrite-ext）。
+	RewriteExt bool `json:"rewriteExt"`
 }
 
 // SettingsStore 是设置的读写接口，便于用假实现做测试。

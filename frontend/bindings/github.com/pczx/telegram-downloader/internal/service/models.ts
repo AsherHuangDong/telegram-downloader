@@ -4,6 +4,9 @@
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
 import * as download$0 from "../download/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as telegram$0 from "../telegram/models.js";
 
 /**
  * BatchPreview 是批量下载前的规模预览。
@@ -88,4 +91,144 @@ export interface ExportResult {
      * Count 实际写入的记录条数。
      */
     "count": number;
+}
+
+/**
+ * JSONInspect 是 JSON 导入的检查结果。
+ */
+export interface JSONInspect {
+    /**
+     * Files 每个文件的解析结果。
+     */
+    "files": telegram$0.ImportedChat[] | null;
+
+    /**
+     * Count 待下载消息总数。
+     */
+    "count": number;
+}
+
+/**
+ * LinkPreview 是链接下载前的预览结果。
+ */
+export interface LinkPreview {
+    /**
+     * Items 可下载的文件。
+     */
+    "items": telegram$0.LinkItem[] | null;
+
+    /**
+     * Missing 无法解析的链接。
+     */
+    "missing": string[] | null;
+
+    /**
+     * Count 文件条数。
+     */
+    "count": number;
+
+    /**
+     * Bytes 总字节数。
+     */
+    "bytes": number;
+}
+
+/**
+ * MessageExportRequest 是导出请求。
+ */
+export interface MessageExportRequest {
+    /**
+     * ChatID 会话 ID；0 表示收藏夹。
+     */
+    "chatId": number;
+
+    /**
+     * ChatRef 会话用户名（当 ChatID 为 0 但想导出某个公开会话时使用）。
+     */
+    "chatRef": string;
+
+    /**
+     * Type 区间类型：time / id / last。
+     */
+    "type": string;
+
+    /**
+     * Input 区间参数。
+     */
+    "input": number[] | null;
+
+    /**
+     * Thread 话题 ID / 频道帖 ID。
+     */
+    "thread": number;
+
+    /**
+     * Filter 过滤表达式。
+     */
+    "filter": string;
+
+    /**
+     * WithContent 是否导出文本与时间。
+     */
+    "withContent": boolean;
+
+    /**
+     * Raw 是否导出原始 MTProto 结构。
+     */
+    "raw": boolean;
+
+    /**
+     * All 是否包含非媒体消息。
+     */
+    "all": boolean;
+
+    /**
+     * OutputDir 导出目录，为空时落到系统下载目录。
+     */
+    "outputDir": string;
+}
+
+/**
+ * ServeRequest 是启动服务的参数：既可以直接给链接，也可以给会话 + 消息 ID。
+ */
+export interface ServeRequest {
+    /**
+     * Port 监听端口，0 表示用 8080。
+     */
+    "port": number;
+
+    /**
+     * ChatID 会话 ID（配合 MessageIDs 使用）。
+     */
+    "chatId": number;
+
+    /**
+     * MessageIDs 消息 ID 列表。
+     */
+    "messageIds": number[] | null;
+
+    /**
+     * Raw 直接粘贴的消息链接（与 ChatID 二选一）。
+     */
+    "raw": string;
+}
+
+/**
+ * TargetPreview 是转发来源的解析结果。
+ */
+export interface TargetPreview {
+    /**
+     * Refs 解析出的消息定位。
+     */
+    "refs": telegram$0.MsgRef[] | null;
+
+    /**
+     * Items 每条消息的可读信息。
+     */
+    "items": telegram$0.LinkItem[] | null;
+
+    /**
+     * Missing 解析失败的输入。
+     */
+    "missing": string[] | null;
 }

@@ -92,6 +92,181 @@ export interface DesktopAccount {
 }
 
 /**
+ * ExportResult 是导出结果。
+ */
+export interface ExportResult {
+    /**
+     * Path 导出文件路径。
+     */
+    "path": string;
+
+    /**
+     * Count 导出的消息条数。
+     */
+    "count": number;
+}
+
+/**
+ * ForwardRequest 是转发请求，字段对齐 tdl forward 的参数。
+ */
+export interface ForwardRequest {
+    /**
+     * From 待转发的消息。
+     */
+    "from": MsgRef[] | null;
+
+    /**
+     * ToRef 目标会话：会话 ID 或 @用户名。
+     */
+    "toRef": string;
+
+    /**
+     * Mode 转发模式：forward / copy。
+     */
+    "mode": string;
+
+    /**
+     * Silent 静默发送（不触发对方通知）。
+     */
+    "silent": boolean;
+
+    /**
+     * DryRun 只输出计划不真正发送。
+     */
+    "dryRun": boolean;
+
+    /**
+     * Topic 目标话题 ID（仅 forward 模式支持）。
+     */
+    "topic": number;
+}
+
+/**
+ * ForwardResult 是转发结果。
+ */
+export interface ForwardResult {
+    /**
+     * Sent 成功发送的消息数。
+     */
+    "sent": number;
+
+    /**
+     * Failed 失败的消息数。
+     */
+    "failed": number;
+
+    /**
+     * Plan 计划/实际执行的动作描述，逐条给人看。
+     */
+    "plan": string[] | null;
+
+    /**
+     * Errors 失败原因。
+     */
+    "errors": string[] | null;
+}
+
+/**
+ * ImportedChat 是一个导出文件对应的会话与消息集合。
+ */
+export interface ImportedChat {
+    /**
+     * Path 来源文件。
+     */
+    "path": string;
+
+    /**
+     * ChatID 会话 ID。
+     */
+    "chatId": number;
+
+    /**
+     * ChatName 会话名（导出文件里有就带上）。
+     */
+    "chatName": string;
+
+    /**
+     * Messages 待下载消息。
+     */
+    "messages": ImportedMessage[] | null;
+}
+
+/**
+ * ImportedMessage 是从 JSON 文件里读出的一条待下载消息。
+ */
+export interface ImportedMessage {
+    /**
+     * ID 消息 ID。
+     */
+    "id": number;
+
+    /**
+     * File 导出文件里记录的文件名。
+     */
+    "file": string;
+}
+
+/**
+ * LinkItem 是链接对应消息的可下载信息（用于下载前预览）。
+ */
+export interface LinkItem {
+    /**
+     * URL 原始链接。
+     */
+    "url": string;
+
+    /**
+     * ChatID 会话 ID。
+     */
+    "chatId": number;
+
+    /**
+     * ChatName 会话名称。
+     */
+    "chatName": string;
+
+    /**
+     * MessageID 消息 ID。
+     */
+    "messageId": number;
+
+    /**
+     * ThreadID 话题 ID（0 表示无）。
+     */
+    "threadId": number;
+
+    /**
+     * CommentID 评论 ID（0 表示无）。
+     */
+    "commentId": number;
+
+    /**
+     * Caption 消息文本。
+     */
+    "caption": string;
+
+    /**
+     * FileName 原始文件名。
+     */
+    "fileName": string;
+
+    /**
+     * Size 字节数。
+     */
+    "size": number;
+
+    /**
+     * MediaKind 媒体种类（photo / document，空表示无媒体）。
+     */
+    "mediaKind": MediaKind;
+
+    /**
+     * GroupedID 相册分组 ID（0 表示不属于相册）。
+     */
+    "groupedId": number;
+}
+
+/**
  * LoginStage 表示登录流程当前所处的阶段。
  */
 export enum LoginStage {
@@ -272,6 +447,21 @@ export interface MessagePage {
 }
 
 /**
+ * MsgRef 定位一条消息。
+ */
+export interface MsgRef {
+    /**
+     * ChatID 会话 ID。
+     */
+    "chatId": number;
+
+    /**
+     * MessageID 消息 ID。
+     */
+    "messageId": number;
+}
+
+/**
  * Status 返回连接状态。
  */
 export interface Status {
@@ -299,4 +489,119 @@ export interface Status {
      * FirstName 已登录用户名字，未登录为空。
      */
     "firstName": string;
+}
+
+/**
+ * UploadProgress 是单个文件的上传进度。
+ */
+export interface UploadProgress {
+    /**
+     * Index 第几个文件（从 0 开始）。
+     */
+    "index": number;
+
+    /**
+     * Total 文件总数。
+     */
+    "total": number;
+
+    /**
+     * Name 文件名。
+     */
+    "name": string;
+
+    /**
+     * Uploaded 已上传字节数。
+     */
+    "uploaded": number;
+
+    /**
+     * Size 文件大小。
+     */
+    "size": number;
+
+    /**
+     * Status uploading / done / failed。
+     */
+    "status": string;
+
+    /**
+     * Error 失败原因。
+     */
+    "error": string;
+}
+
+/**
+ * UploadRequest 是上传请求，字段对齐 tdl upload 的参数。
+ */
+export interface UploadRequest {
+    /**
+     * ToRef 目标会话：会话 ID 或 @用户名；为空表示收藏夹（Saved Messages）。
+     */
+    "toRef": string;
+
+    /**
+     * Topic 话题 ID（仅当 ToRef 指向会话时有效）。
+     */
+    "topic": number;
+
+    /**
+     * Paths 本地文件或目录。
+     */
+    "paths": string[] | null;
+
+    /**
+     * Includes 扩展名白名单。
+     */
+    "includes": string[] | null;
+
+    /**
+     * Excludes 扩展名黑名单。
+     */
+    "excludes": string[] | null;
+
+    /**
+     * Remove 上传成功后删除本地文件（对齐 --rm）。
+     */
+    "remove": boolean;
+
+    /**
+     * Photo 图片以「照片」而不是「文件」的形式发送。
+     */
+    "photo": boolean;
+
+    /**
+     * Group 兼容的媒体合成相册（每组最多 10 个）。
+     */
+    "group": boolean;
+
+    /**
+     * Caption 说明文字模板，支持 {name} {mime} {size}。
+     */
+    "caption": string;
+}
+
+/**
+ * UploadResult 是上传结果。
+ */
+export interface UploadResult {
+    /**
+     * Sent 成功发送的文件数。
+     */
+    "sent": number;
+
+    /**
+     * Failed 失败数。
+     */
+    "failed": number;
+
+    /**
+     * Plan 每个文件的动作描述。
+     */
+    "plan": string[] | null;
+
+    /**
+     * Errors 失败原因。
+     */
+    "errors": string[] | null;
 }

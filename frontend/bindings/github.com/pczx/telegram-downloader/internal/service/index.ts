@@ -5,17 +5,25 @@ import * as BatchService from "./batchservice.js";
 import * as ChatService from "./chatservice.js";
 import * as DialogService from "./dialogservice.js";
 import * as DownloadService from "./downloadservice.js";
+import * as ExportService from "./exportservice.js";
 import * as HistoryService from "./historyservice.js";
 import * as LoginService from "./loginservice.js";
+import * as SendService from "./sendservice.js";
+import * as ServeService from "./serveservice.js";
 import * as SettingsService from "./settingsservice.js";
+import * as SourceService from "./sourceservice.js";
 export {
     BatchService,
     ChatService,
     DialogService,
     DownloadService,
+    ExportService,
     HistoryService,
     LoginService,
-    SettingsService
+    SendService,
+    ServeService,
+    SettingsService,
+    SourceService
 };
 
 export type {
@@ -23,5 +31,10 @@ export type {
     BatchResult,
     DownloadPayload,
     ErrorPayload,
-    ExportResult
+    ExportResult,
+    JSONInspect,
+    LinkPreview,
+    MessageExportRequest,
+    ServeRequest,
+    TargetPreview
 } from "./models.js";

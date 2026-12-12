@@ -28,6 +28,20 @@ export function ChooseDirectory(title: string, defaultDir: string): $Cancellable
 }
 
 /**
+ * ChooseFiles 弹出多选文件对话框，供上传使用。
+ */
+export function ChooseFiles(title: string): $CancellablePromise<[string[] | null, $models.ErrorPayload | null]> {
+    return $Call.ByID(4096742622, title);
+}
+
+/**
+ * ChooseJSONFiles 弹出多选文件对话框，供「从 JSON 下载」使用。
+ */
+export function ChooseJSONFiles(title: string): $CancellablePromise<[string[] | null, $models.ErrorPayload | null]> {
+    return $Call.ByID(4182908000, title);
+}
+
+/**
  * OpenDirectory 在系统文件管理器中打开目录。
  */
 export function OpenDirectory(dir: string): $CancellablePromise<$models.ErrorPayload | null> {
