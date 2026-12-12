@@ -9,6 +9,7 @@ import * as ChatService from "../bindings/github.com/pczx/telegram-downloader/in
 import * as HistoryService from "../bindings/github.com/pczx/telegram-downloader/internal/service/historyservice";
 import * as LoginService from "../bindings/github.com/pczx/telegram-downloader/internal/service/loginservice";
 import * as DialogService from "../bindings/github.com/pczx/telegram-downloader/internal/service/dialogservice";
+import * as BatchService from "../bindings/github.com/pczx/telegram-downloader/internal/service/batchservice";
 import * as telegramModels from "../bindings/github.com/pczx/telegram-downloader/internal/telegram/models";
 import * as downloadModels from "../bindings/github.com/pczx/telegram-downloader/internal/download/models";
 import * as storeModels from "../bindings/github.com/pczx/telegram-downloader/internal/store/models";
@@ -36,6 +37,11 @@ export type {
 export type {
     HistoryRecord,
 } from "../bindings/github.com/pczx/telegram-downloader/internal/store/models";
+
+export type {
+    BatchPreview,
+    BatchResult,
+} from "../bindings/github.com/pczx/telegram-downloader/internal/service/models";
 
 /** ApiError 是前端统一的错误类型，带后端错误码。 */
 export class ApiError extends Error {
@@ -143,6 +149,37 @@ export const downloads = {
         unwrap(await DownloadService.ResumePartial(id), "续传失败"),
     discardPartial: async (id: number) =>
         unwrapVoid(await DownloadService.DiscardPartial(id)),
+};
+
+// ---- 整会话批量下载 ----
+
+export const batch = {
+    /**
+     * preview 只统计会话内的媒体数量与总大小，用于入队前确认。
+     *
+     * limit 为 0 表示全部。
+     */
+    preview: async (chatId: number, kind: string, limit: number) =>
+        unwrap(
+            await BatchService.PreviewChat(chatId, kind, limit),
+            "统计会话媒体失败"
+        ),
+    /**
+     * startChat 把整个会话的媒体加入下载队列。
+     *
+     * kind 取 "all" / "photo" / "document"，limit 为 0 表示全部。
+     */
+    startChat: async (
+        chatId: number,
+        chatName: string,
+        dir: string,
+        kind: string,
+        limit: number
+    ) =>
+        unwrap(
+            await BatchService.StartChat(chatId, chatName, dir, kind, limit),
+            "批量下载失败"
+        ),
 };
 
 // ---- 历史 ----

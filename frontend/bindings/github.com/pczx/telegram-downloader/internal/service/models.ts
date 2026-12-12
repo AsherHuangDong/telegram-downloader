@@ -6,6 +6,46 @@
 import * as download$0 from "../download/models.js";
 
 /**
+ * BatchPreview 是批量下载前的规模预览。
+ */
+export interface BatchPreview {
+    /**
+     * Count 命中的媒体条数。
+     */
+    "count": number;
+
+    /**
+     * Bytes 预估总字节数。
+     */
+    "bytes": number;
+
+    /**
+     * Truncated 是否因为 limit 被截断。
+     */
+    "truncated": boolean;
+}
+
+/**
+ * BatchResult 是批量入队的结果。
+ */
+export interface BatchResult {
+    /**
+     * TaskID 新任务 ID。
+     */
+    "taskId": string;
+
+    /**
+     * Count 入队的文件数。
+     */
+    "count": number;
+
+    /**
+     * Bytes 入队文件的总字节数。
+     */
+    "bytes": number;
+}
+
+/**
  * DownloadPayload 是下载进度事件的数据结构。
  */
 export interface DownloadPayload {

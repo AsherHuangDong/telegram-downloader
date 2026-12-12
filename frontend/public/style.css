@@ -523,6 +523,48 @@ body {
     max-width: 300px;
 }
 
+/* 整会话批量下载控件 */
+.batch-controls {
+    align-items: center;
+    display: flex;
+    gap: 8px;
+}
+
+.batch-controls .input-sm {
+    padding: 6px 8px;
+    width: 132px;
+}
+
+/* 批量下载的预览确认条 */
+.batch-confirm {
+    align-items: center;
+    background: var(--panel, #171b22);
+    border: 1px solid var(--border, #2a2f3a);
+    border-radius: var(--radius);
+    display: flex;
+    gap: 10px;
+    margin-top: 10px;
+    padding: 10px 12px;
+}
+
+.batch-confirm .batch-summary {
+    flex: 1 1 auto;
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.batch-confirm select.input-sm {
+    flex: 0 0 auto;
+    width: 132px;
+}
+
+.batch-confirm .btn {
+    flex: 0 0 auto;
+    white-space: nowrap;
+}
+
 /* ---------- 会话列表 ---------- */
 
 .chat-list {

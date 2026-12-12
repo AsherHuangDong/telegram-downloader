@@ -1,7 +1,7 @@
 // 消息页：浏览会话消息，勾选含媒体的消息加入下载队列。
 import {useEffect, useMemo, useState} from "react";
-import {chats, dialogs} from "../api";
-import type {Chat, ItemSpec, Message} from "../api";
+import {batch, chats, dialogs} from "../api";
+import type {BatchPreview, Chat, ItemSpec, Message} from "../api";
 import {errorMessage, extIcon, formatSize, formatTime} from "../utils";
 
 interface Selection {
@@ -14,10 +14,12 @@ export function MessagePage({
     chat,
     onBack,
     onStartDownload,
+    onStartChat,
 }: {
     chat: Chat;
     onBack: () => void;
     onStartDownload: (dir: string, items: ItemSpec[]) => Promise<void>;
+    onStartChat: (chatName: string, dir: string, kind: string, limit: number) => Promise<void>;
 }) {
     const [messages, setMessages] = useState<Message[]>([]);
     const [offsetId, setOffsetId] = useState(0);
@@ -28,6 +30,11 @@ export function MessagePage({
     const [selection, setSelection] = useState<Record<number, Selection>>({});
     const [dir, setDir] = useState("");
     const [starting, setStarting] = useState(false);
+    const [kind, setKind] = useState("all");
+    const [bulkLoading, setBulkLoading] = useState(false);
+    // limit 0 = 全部；100 / 500 = 只取最近若干条
+    const [bulkLimit, setBulkLimit] = useState(0);
+    const [preview, setPreview] = useState<BatchPreview | null>(null);
 
     const load = async (nextOffset: number, append: boolean) => {
         setLoading(true);
@@ -132,6 +139,50 @@ export function MessagePage({
         }
     };
 
+    /** previewChat 先统计规模，确认后才真正入队。 */
+    const previewChat = async (nextLimit = bulkLimit) => {
+        if (!dir) {
+            setError("请先选择下载目录");
+            return;
+        }
+        setBulkLoading(true);
+        setError("");
+        try {
+            const result = await batch.preview(chat.id, kind, nextLimit);
+            setPreview(result);
+        } catch (err) {
+            setError(errorMessage(err));
+            setPreview(null);
+        } finally {
+            setBulkLoading(false);
+        }
+    };
+
+    const changeBulkLimit = (value: number) => {
+        setBulkLimit(value);
+        if (preview) {
+            previewChat(value);
+        }
+    };
+
+    /** confirmBatch 按预览结果真正入队。 */
+    const confirmBatch = async () => {
+        if (!dir) {
+            setError("请先选择下载目录");
+            return;
+        }
+        setBulkLoading(true);
+        setError("");
+        try {
+            await onStartChat(chat.title, dir, kind, bulkLimit);
+            setPreview(null);
+        } catch (err) {
+            setError(errorMessage(err));
+        } finally {
+            setBulkLoading(false);
+        }
+    };
+
     return (
         <div className="page message-page">
             <div className="page-header">
@@ -143,6 +194,26 @@ export function MessagePage({
                     {chat.username && (
                         <span className="muted">@{chat.username}</span>
                     )}
+                </div>
+                <div className="batch-controls">
+                    <select
+                        className="input input-sm"
+                        value={kind}
+                        onChange={(e) => setKind(e.target.value)}
+                        title="整会话下载的类型范围"
+                    >
+                        <option value="all">全部媒体</option>
+                        <option value="document">视频 / 文件</option>
+                        <option value="photo">图片</option>
+                    </select>
+                    <button
+                        className="btn btn-ghost"
+                        disabled={bulkLoading || !dir}
+                        title={dir ? "统计本会话媒体后批量下载" : "请先选择下载目录"}
+                        onClick={() => previewChat()}
+                    >
+                        {bulkLoading ? "统计中…" : "整会话下载"}
+                    </button>
                 </div>
                 <label className="checkbox">
                     <input
@@ -236,6 +307,39 @@ export function MessagePage({
                     </button>
                 )}
             </div>
+
+            {preview && (
+                <div className="batch-confirm">
+                    <span className="batch-summary">
+                        发现 <strong>{preview.count}</strong> 个文件，共{" "}
+                        {formatSize(preview.bytes)}
+                    </span>
+                    <select
+                        className="input input-sm"
+                        value={bulkLimit}
+                        onChange={(e) =>
+                            changeBulkLimit(Number(e.target.value))
+                        }
+                    >
+                        <option value={100}>最近 100 个</option>
+                        <option value={500}>最近 500 个</option>
+                        <option value={0}>全部</option>
+                    </select>
+                    <button
+                        className="btn btn-primary"
+                        disabled={bulkLoading || preview.count === 0}
+                        onClick={confirmBatch}
+                    >
+                        {bulkLoading ? "创建中…" : "开始批量下载"}
+                    </button>
+                    <button
+                        className="btn btn-ghost"
+                        onClick={() => setPreview(null)}
+                    >
+                        取消
+                    </button>
+                </div>
+            )}
 
             <div className="download-bar">
                 <div className="download-bar-left">

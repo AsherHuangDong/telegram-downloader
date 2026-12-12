@@ -114,14 +114,14 @@ func (c *Client) ListMessages(ctx context.Context, q MessageQuery) (MessagePage,
 	}
 
 	result, err := api.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
-		Peer:      inputPeer,
-		OffsetID:  offsetID,
-		Limit:     limit,
+		Peer:       inputPeer,
+		OffsetID:   offsetID,
+		Limit:      limit,
 		OffsetDate: 0,
-		AddOffset: 0,
-		MaxID:     0,
-		MinID:     0,
-		Hash:      0,
+		AddOffset:  0,
+		MaxID:      0,
+		MinID:      0,
+		Hash:       0,
 	})
 	if err != nil {
 		return MessagePage{}, apperr.Wrap(apperr.CodeNetwork, "获取消息历史失败", err)
@@ -146,29 +146,10 @@ func (c *Client) ListMessages(ctx context.Context, q MessageQuery) (MessagePage,
 			continue
 		}
 
-		view := Message{
-			ID:      m.ID,
-			Date:    m.Date,
-			Text:    m.Message,
-			Outgoing: m.Out,
+		view, ok := messageView(m)
+		if !ok {
+			continue
 		}
-		if grouped, ok := m.GetGroupedID(); ok {
-			view.GroupedID = int(grouped)
-		}
-
-		if rawMedia, ok := m.GetMedia(); ok {
-			if media, ok := tmedia.ExtractMedia(rawMedia); ok {
-				view.HasMedia = true
-				view.Media = &MessageMedia{
-					Kind: mediaKindOf(rawMedia),
-					Name: media.Name,
-					Size: media.Size,
-					Date: media.Date,
-					Ext:  strings.TrimPrefix(strings.ToLower(path.Ext(media.Name)), "."),
-				}
-			}
-		}
-
 		if q.OnlyMedia && !view.HasMedia {
 			continue
 		}
@@ -187,6 +168,33 @@ func (c *Client) ListMessages(ctx context.Context, q MessageQuery) (MessagePage,
 	page.HasMore = len(raw) >= limit && page.OldestID > 0
 
 	return page, nil
+}
+
+// messageView 把原始消息转换成视图对象。
+func messageView(m *tg.Message) (Message, bool) {
+	view := Message{
+		ID:       m.ID,
+		Date:     m.Date,
+		Text:     m.Message,
+		Outgoing: m.Out,
+	}
+	if grouped, ok := m.GetGroupedID(); ok {
+		view.GroupedID = int(grouped)
+	}
+
+	if rawMedia, ok := m.GetMedia(); ok {
+		if media, ok := tmedia.ExtractMedia(rawMedia); ok {
+			view.HasMedia = true
+			view.Media = &MessageMedia{
+				Kind: mediaKindOf(rawMedia),
+				Name: media.Name,
+				Size: media.Size,
+				Date: media.Date,
+				Ext:  strings.TrimPrefix(strings.ToLower(path.Ext(media.Name)), "."),
+			}
+		}
+	}
+	return view, true
 }
 
 // mediaKindOf 判断消息里的媒体是图片还是文档。

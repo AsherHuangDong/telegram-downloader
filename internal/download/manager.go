@@ -432,6 +432,12 @@ func (m *Manager) settlePending(taskID string, status, message string) {
 	files := append([]FileProgress(nil), task.Files...)
 	items := append([]ItemSpec(nil), task.Items...)
 	m.mu.RUnlock()
+
+	// 按会话 + 消息 ID 对应，并行准备时任务里的集合顺序未必与 Items 一致。
+	byKey := make(map[string]ItemSpec, len(items))
+	for _, it := range items {
+		byKey[progressKey(it.ChatID, it.MessageID)] = it
+	}
 	for i := range files {
 		if files[i].Status != StatusPending {
 			continue
@@ -439,23 +445,64 @@ func (m *Manager) settlePending(taskID string, status, message string) {
 		files[i].Status = status
 		files[i].Error = message
 		m.onFileProgress(taskID, files[i])
-		if i >= len(items) {
+		item, ok := byKey[progressKey(files[i].ChatID, files[i].MessageID)]
+		if !ok {
 			continue
 		}
-		item := items[i]
 		m.appendHistory(taskID, item.ChatID, item.ChatName, item.MessageID,
 			item.OriginalName, item.OriginalName, "", 0, status, message)
 	}
 }
 
-// prepare 解析媒体信息并创建 .tmp 文件。
+// prepare 并发解析媒体信息并创建 .tmp 文件。
+//
+// 批量任务动辄几百个文件，逐个 ResolveMedia 会慢到界面像卡死，
+// 这里用 4 个 worker 并发解析；单个失败只影响自己。
 func (m *Manager) prepare(ctx context.Context, task *Task) ([]*Elem, error) {
-	elems := make([]*Elem, 0, len(task.Items))
+	items := task.Items
+	results := make([]*Elem, len(items))
 
-	for _, item := range task.Items {
+	const workers = 4
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+
+	for i, item := range items {
 		select {
 		case <-ctx.Done():
-			return elems, ctx.Err()
+			wg.Wait()
+			return assembleElems(results), ctx.Err()
+		default:
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(idx int, it ItemSpec) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			results[idx] = m.prepareOne(ctx, task, it)
+		}(i, item)
+	}
+	wg.Wait()
+
+	return assembleElems(results), nil
+}
+
+// assembleElems 按原顺序收集成功创建的元素。
+func assembleElems(results []*Elem) []*Elem {
+	elems := make([]*Elem, 0, len(results))
+	for _, e := range results {
+		if e != nil {
+			elems = append(elems, e)
+		}
+	}
+	return elems
+}
+
+// prepareOne 解析单条消息并创建临时文件，失败时返回 nil（已记进度与历史）。
+func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec) *Elem {
+	{
+		select {
+		case <-ctx.Done():
+			return nil
 		default:
 		}
 
@@ -472,7 +519,7 @@ func (m *Manager) prepare(ctx context.Context, task *Task) ([]*Elem, error) {
 			})
 			m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
 				item.OriginalName, item.OriginalName, "", 0, StatusFailed, apperr.MessageOf(err))
-			continue
+			return nil
 		}
 		if media == nil {
 			m.onFileProgress(task.ID, FileProgress{
@@ -485,7 +532,7 @@ func (m *Manager) prepare(ctx context.Context, task *Task) ([]*Elem, error) {
 			})
 			m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
 				item.OriginalName, item.OriginalName, "", 0, StatusFailed, "该消息没有可下载的媒体")
-			continue
+			return nil
 		}
 
 		saveName := ResolveSaveName(media.Name, item.CustomName, item.MessageID)
@@ -506,14 +553,13 @@ func (m *Manager) prepare(ctx context.Context, task *Task) ([]*Elem, error) {
 				m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
 					media.Name, rec.SaveName, filepath.Join(rec.Dir, rec.SaveName),
 					media.Size, StatusFailed, apperr.MessageOf(err))
-				continue
+				return nil
 			}
-			elems = append(elems, elem)
 			m.markActive(elem.Path(), true)
 			m.mu.Lock()
 			task.TotalBytes += media.Size
 			m.mu.Unlock()
-			continue
+			return elem
 		}
 
 		var finalPath string
@@ -549,12 +595,12 @@ func (m *Manager) prepare(ctx context.Context, task *Task) ([]*Elem, error) {
 			})
 			m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
 				media.Name, saveName, finalPath, media.Size, StatusFailed, "创建临时文件失败："+err.Error())
-			continue
+			return nil
 		}
 		// UniquePath may append a suffix when a same-named file is already being downloaded.
 		saveName = filepath.Base(finalPath)
 
-		elems = append(elems, &Elem{
+		elem := &Elem{
 			Media:     media,
 			SaveName:  saveName,
 			Handle:    f,
@@ -563,15 +609,15 @@ func (m *Manager) prepare(ctx context.Context, task *Task) ([]*Elem, error) {
 			ChatID:    item.ChatID,
 			ChatName:  item.ChatName,
 			MessageID: item.MessageID,
-		})
-		m.markActive(filepath.Join(filepath.Dir(finalPath), saveName+TempExt), true)
+		}
+		m.markActive(elem.TmpPath, true)
 
 		m.mu.Lock()
 		task.TotalBytes += media.Size
 		m.mu.Unlock()
-	}
 
-	return elems, nil
+		return elem
+	}
 }
 
 // prepareResume 打开已有临时文件，从断点继续。

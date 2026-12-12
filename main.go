@@ -80,6 +80,7 @@ func main() {
 			application.NewService(service.NewLoginService(tgClient, loginManager)),
 			application.NewService(service.NewChatService(tgClient)),
 			application.NewService(service.NewDownloadService(dlManager, history)),
+			application.NewService(service.NewBatchService(tgClient, dlManager)),
 			application.NewService(service.NewHistoryService(history)),
 			application.NewService(dialogService),
 		},

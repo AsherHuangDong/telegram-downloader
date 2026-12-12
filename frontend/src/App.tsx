@@ -1,14 +1,14 @@
 import {useCallback, useEffect, useState} from "react";
 import {Events} from "@wailsio/runtime";
 import {DlProgress} from "../bindings/events";
-import {auth, downloads} from "./api";
+import {auth, batch, downloads} from "./api";
 import type {Chat, ItemSpec, Task} from "./api";
 import {LoginPage} from "./pages/LoginPage";
 import {ChatListPage} from "./pages/ChatListPage";
 import {MessagePage} from "./pages/MessagePage";
 import {TasksPage} from "./pages/TasksPage";
 import {HistoryPage} from "./pages/HistoryPage";
-import {errorMessage} from "./utils";
+import {errorMessage, formatSize} from "./utils";
 
 type Tab = "chats" | "tasks" | "history";
 
@@ -121,6 +121,19 @@ function App() {
         [refreshTasks]
     );
 
+    const handleStartChat = useCallback(
+        async (chatName: string, dir: string, kind: string, limit: number) => {
+            const chatId = chat?.id ?? 0;
+            const res = await batch.startChat(chatId, chatName, dir, kind, limit);
+            setTab("tasks");
+            setToast(
+                `已创建整会话下载任务：${res.count} 个文件，共 ${formatSize(res.bytes)}`
+            );
+            refreshTasks();
+        },
+        [chat, refreshTasks]
+    );
+
     const handleLogout = async () => {
         try {
             await auth.logout();
@@ -199,6 +212,7 @@ function App() {
                             chat={chat}
                             onBack={() => setChat(null)}
                             onStartDownload={handleStartDownload}
+                            onStartChat={handleStartChat}
                         />
                     ) : (
                         <ChatListPage onSelect={setChat} />
