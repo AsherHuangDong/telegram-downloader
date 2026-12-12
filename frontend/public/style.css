@@ -185,9 +185,112 @@ body {
     color: #fff;
 }
 
-.load-more {
-    display: block;
-    margin: 14px auto;
+/* 滚动到底自动加载时的底部状态提示 */
+.list-footer {
+    font-size: 12px;
+    padding: 14px 0 18px;
+    text-align: center;
+}
+
+/* ---------- 搜索 ---------- */
+
+.mode-switch {
+    display: flex;
+    gap: 6px;
+}
+
+.search-bar {
+    align-items: center;
+    display: flex;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.search-bar-flat {
+    flex: 1;
+    margin-bottom: 0;
+}
+
+.search-bar-flat .input {
+    flex: 1;
+}
+
+.search-bar .checkbox {
+    white-space: nowrap;
+}
+
+.search-bar .btn {
+    flex: 0 0 auto;
+    white-space: nowrap;
+}
+
+.hit-item {
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid var(--border);
+    color: inherit;
+    cursor: pointer;
+    display: flex;
+    padding: 10px 8px;
+    text-align: left;
+    width: 100%;
+}
+
+.hit-item:hover {
+    background: var(--bg-elevated);
+}
+
+.hit-main {
+    flex: 1;
+    min-width: 0;
+}
+
+.hit-head {
+    align-items: baseline;
+    display: flex;
+    font-size: 12px;
+    gap: 10px;
+    justify-content: space-between;
+    margin-bottom: 4px;
+}
+
+.hit-chat {
+    color: var(--accent);
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.hit-text {
+    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.hit-media {
+    font-size: 11px;
+    margin-top: 3px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.message-item.highlight {
+    background: var(--accent-dim);
+    box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.message-hint {
+    color: var(--text-dim);
+    font-size: 11px;
+    margin-bottom: 4px;
+}
+
+.searching .message-body,
+.message-item .message-body[title] {
+    cursor: pointer;
 }
 
 /* ---------- 启动态 ---------- */

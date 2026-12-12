@@ -84,6 +84,14 @@ export function errorMessage(err: unknown): string {
     return "发生未知错误";
 }
 
+/** isNearBottom 判断滚动容器是否已接近底部（用于滚动到底自动加载）。 */
+export function isNearBottom(el: HTMLElement | null, threshold = 160): boolean {
+    if (!el) {
+        return false;
+    }
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
+}
+
 /** extIcon 根据扩展名返回一个小图标标识。 */
 export function extIcon(ext: string): string {
     switch (ext.toLowerCase()) {

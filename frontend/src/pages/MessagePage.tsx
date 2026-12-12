@@ -1,8 +1,20 @@
-// 消息页：浏览会话消息，勾选含媒体的消息加入下载队列。
-import {useEffect, useMemo, useState} from "react";
+// 消息页：浏览会话消息、搜索消息，勾选含媒体的消息加入下载队列。
+import {useEffect, useMemo, useRef, useState} from "react";
 import {batch, chats, dialogs} from "../api";
-import type {BatchPreview, Chat, ItemSpec, Message} from "../api";
-import {errorMessage, extIcon, formatSize, formatTime} from "../utils";
+import type {
+    BatchPreview,
+    Chat,
+    ItemSpec,
+    Message,
+    SearchHit,
+} from "../api";
+import {
+    errorMessage,
+    extIcon,
+    formatSize,
+    formatTime,
+    isNearBottom,
+} from "../utils";
 
 interface Selection {
     messageId: number;
@@ -11,9 +23,90 @@ interface Selection {
     caption: string;
 }
 
+const PAGE_SIZE = 50;
+
+/** MessageRow 渲染一条消息（历史列表与搜索结果共用）。 */
+function MessageRow({
+    msg,
+    sel,
+    highlight,
+    hint,
+    onToggle,
+    onRename,
+    onLocate,
+}: {
+    msg: Message;
+    sel?: Selection;
+    highlight: boolean;
+    hint?: string;
+    onToggle: (msg: Message) => void;
+    onRename: (messageId: number, name: string) => void;
+    onLocate?: (msg: Message) => void;
+}) {
+    const className = [
+        "message-item",
+        sel ? "selected" : "",
+        highlight ? "highlight" : "",
+    ]
+        .filter(Boolean)
+        .join(" ");
+
+    return (
+        <div className={className}>
+            <label className="message-check">
+                <input
+                    type="checkbox"
+                    checked={!!sel}
+                    disabled={!msg.hasMedia}
+                    onChange={() => onToggle(msg)}
+                />
+            </label>
+
+            <div
+                className="message-body"
+                onClick={() => onLocate?.(msg)}
+                title={hint}
+            >
+                {hint && <div className="message-hint">{hint}</div>}
+                {msg.text && <div className="message-text">{msg.text}</div>}
+
+                {msg.hasMedia && msg.media && (
+                    <div className="media-row">
+                        <span className="media-icon">
+                            {extIcon(msg.media.ext)}
+                        </span>
+                        <div className="media-info">
+                            <div className="media-name">{msg.media.name}</div>
+                            <div className="media-meta">
+                                {formatSize(msg.media.size)}
+                                {msg.media.date > 0 &&
+                                    ` · ${formatTime(msg.media.date)}`}
+                            </div>
+                        </div>
+
+                        {sel && (
+                            <input
+                                className="input input-rename"
+                                placeholder="自定义文件名（可留空）"
+                                value={sel.customName}
+                                onChange={(e) =>
+                                    onRename(msg.id, e.target.value)
+                                }
+                            />
+                        )}
+                    </div>
+                )}
+            </div>
+
+            <div className="message-time">{formatTime(msg.date)}</div>
+        </div>
+    );
+}
+
 export function MessagePage({
     chat,
     defaultDir,
+    initialMessageId = 0,
     onBack,
     onStartDownload,
     onStartChat,
@@ -21,6 +114,8 @@ export function MessagePage({
     chat: Chat;
     /** defaultDir 来自设置页的默认下载目录。 */
     defaultDir: string;
+    /** initialMessageId 从搜索结果跳进来时要定位的消息。 */
+    initialMessageId?: number;
     onBack: () => void;
     onStartDownload: (dir: string, items: ItemSpec[]) => Promise<void>;
     onStartChat: (chatName: string, dir: string, kind: string, limit: number) => Promise<void>;
@@ -39,25 +134,89 @@ export function MessagePage({
     // limit 0 = 全部；100 / 500 = 只取最近若干条
     const [bulkLimit, setBulkLimit] = useState(0);
     const [preview, setPreview] = useState<BatchPreview | null>(null);
+    // 当前高亮（从搜索结果跳转过来）的消息 ID。
+    const [highlightId, setHighlightId] = useState(0);
 
-    const load = async (nextOffset: number, append: boolean) => {
+    // 搜索状态：keyword 是输入框，activeKeyword 是已提交的查询；
+    // activeKeyword 非空即进入「搜索结果」模式。
+    const [keyword, setKeyword] = useState("");
+    const [activeKeyword, setActiveKeyword] = useState("");
+    const [hits, setHits] = useState<SearchHit[]>([]);
+    const [searchOffset, setSearchOffset] = useState(0);
+    const [searchHasMore, setSearchHasMore] = useState(false);
+    const [searchScanned, setSearchScanned] = useState(0);
+    const [searchLoading, setSearchLoading] = useState(false);
+
+    // 用 ref 挡住滚动触发的重复请求（state 更新有延迟）。
+    const listBusy = useRef(false);
+    const searchBusy = useRef(false);
+    // skipMediaReload 用于「程序自己改 onlyMedia」时跳过重载（定位消息用）。
+    const skipMediaReload = useRef(false);
+
+    const searching = activeKeyword !== "";
+
+    const load = async (
+        nextOffset: number,
+        append: boolean,
+        anchorId = 0,
+        media = onlyMedia
+    ) => {
+        if (listBusy.current) {
+            return;
+        }
+        listBusy.current = true;
         setLoading(true);
         setError("");
         try {
             const page = await chats.messages(
                 chat.id,
                 nextOffset,
-                50,
-                onlyMedia
+                PAGE_SIZE,
+                media,
+                anchorId
             );
             const list = page?.messages ?? [];
             setMessages((prev) => (append ? [...prev, ...list] : list));
             setOffsetId(page?.oldestId ?? 0);
             setHasMore(page?.hasMore ?? false);
+            if (anchorId > 0) {
+                setHighlightId(anchorId);
+            }
         } catch (err) {
             setError(errorMessage(err));
         } finally {
+            listBusy.current = false;
             setLoading(false);
+        }
+    };
+
+    const runSearch = async (query: string, offset: number, append: boolean) => {
+        if (searchBusy.current) {
+            return;
+        }
+        searchBusy.current = true;
+        setSearchLoading(true);
+        setError("");
+        try {
+            const page = await chats.search(
+                chat.id,
+                query,
+                onlyMedia,
+                PAGE_SIZE,
+                offset
+            );
+            const list = page?.hits ?? [];
+            setHits((prev) => (append ? [...prev, ...list] : list));
+            setSearchOffset(page?.oldestId ?? 0);
+            setSearchHasMore(page?.hasMore ?? false);
+            setSearchScanned((prev) =>
+                append ? prev + (page?.scanned ?? 0) : (page?.scanned ?? 0)
+            );
+        } catch (err) {
+            setError(errorMessage(err));
+        } finally {
+            searchBusy.current = false;
+            setSearchLoading(false);
         }
     };
 
@@ -65,20 +224,114 @@ export function MessagePage({
         setMessages([]);
         setOffsetId(0);
         setSelection({});
+        setKeyword("");
+        setActiveKeyword("");
+        setHits([]);
+        setSearchHasMore(false);
+        // 跳转到某条消息时，如果它没有媒体，「仅看媒体」会把它过滤掉，
+        // 所以先自动关掉筛选，保证定位到的消息一定在列表里。
+        if (initialMessageId > 0 && onlyMedia) {
+            skipMediaReload.current = true;
+            setOnlyMedia(false);
+            load(0, false, initialMessageId, false);
+            return;
+        }
+        load(0, false, initialMessageId);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [chat.id, initialMessageId]);
+
+    // 「仅看媒体」变化时重载列表；正在搜索就保留关键词重搜一次首页。
+    // 首次挂载由上面的 effect 负责，这里跳过，避免重复请求。
+    const firstMediaRun = useRef(true);
+    useEffect(() => {
+        if (firstMediaRun.current) {
+            firstMediaRun.current = false;
+            return;
+        }
+        if (skipMediaReload.current) {
+            skipMediaReload.current = false;
+            return;
+        }
+        if (activeKeyword) {
+            setHits([]);
+            setSearchOffset(0);
+            setSearchHasMore(false);
+            runSearch(activeKeyword, 0, false);
+            return;
+        }
+        setMessages([]);
+        setOffsetId(0);
         load(0, false);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [chat.id, onlyMedia]);
+    }, [onlyMedia]);
 
-    const selected = useMemo(
-        () => Object.values(selection),
-        [selection]
-    );
+    // 高亮 3 秒后自动淡出。
+    useEffect(() => {
+        if (!highlightId) {
+            return;
+        }
+        const timer = setTimeout(() => setHighlightId(0), 3000);
+        return () => clearTimeout(timer);
+    }, [highlightId]);
+
+    const submitSearch = () => {
+        const q = keyword.trim();
+        if (!q) {
+            setError("请输入搜索关键词");
+            return;
+        }
+        setActiveKeyword(q);
+        setHits([]);
+        setSearchOffset(0);
+        setSearchHasMore(false);
+        setSearchScanned(0);
+        runSearch(q, 0, false);
+    };
+
+    const exitSearch = () => {
+        setKeyword("");
+        setActiveKeyword("");
+        setHits([]);
+        setSearchHasMore(false);
+    };
+
+    /** locate 从搜索结果跳回历史列表，并以该消息为起点。 */
+    const locate = (msg: Message) => {
+        setSelection({});
+        setMessages([]);
+        exitSearch();
+        // 纯文本消息在「仅看媒体」下会被过滤，关掉筛选才能看到它。
+        if (!msg.hasMedia && onlyMedia) {
+            skipMediaReload.current = true;
+            setOnlyMedia(false);
+            load(0, false, msg.id, false);
+            return;
+        }
+        load(0, false, msg.id);
+    };
+
+    const onListScroll = (e: React.UIEvent<HTMLDivElement>) => {
+        if (!isNearBottom(e.currentTarget)) {
+            return;
+        }
+        if (searching) {
+            if (searchHasMore && !searchLoading) {
+                runSearch(activeKeyword, searchOffset, true);
+            }
+            return;
+        }
+        if (hasMore && !loading) {
+            load(offsetId, true);
+        }
+    };
+
+    const selected = useMemo(() => Object.values(selection), [selection]);
 
     // 当前页里所有含媒体的消息，用于「本页全选」。
-    const pageMediaIds = useMemo(
-        () => messages.filter((m) => m.hasMedia && m.media).map((m) => m.id),
-        [messages]
-    );
+    const pageMediaIds = useMemo(() => {
+        const source = searching ? hits.map((h) => h.message) : messages;
+        return source.filter((m) => m.hasMedia && m.media).map((m) => m.id);
+    }, [messages, hits, searching]);
 
     const allPageSelected =
         pageMediaIds.length > 0 && pageMediaIds.every((id) => selection[id]);
@@ -91,7 +344,8 @@ export function MessagePage({
                 return next;
             }
             const next = {...prev};
-            messages.forEach((msg) => {
+            const source = searching ? hits.map((h) => h.message) : messages;
+            source.forEach((msg) => {
                 if (!msg.hasMedia || !msg.media || next[msg.id]) {
                     return;
                 }
@@ -221,6 +475,18 @@ export function MessagePage({
         }
     };
 
+    const footerText = searching
+        ? searchHasMore
+            ? "滚动到底部自动加载更多结果…"
+            : hits.length > 0
+              ? "没有更多结果"
+              : ""
+        : hasMore
+          ? "滚动到底部自动加载更多消息…"
+          : messages.length > 0
+            ? "已经到底了"
+            : "";
+
     return (
         <div className="page message-page">
             <div className="page-header">
@@ -263,86 +529,78 @@ export function MessagePage({
                 </label>
             </div>
 
+            <div className="search-bar">
+                <input
+                    className="input"
+                    placeholder="搜索本会话消息（回车搜索）"
+                    value={keyword}
+                    onChange={(e) => setKeyword(e.target.value)}
+                    onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                            submitSearch();
+                        } else if (e.key === "Escape") {
+                            exitSearch();
+                        }
+                    }}
+                />
+                <button className="btn btn-ghost" onClick={submitSearch}>
+                    搜索
+                </button>
+                {searching && (
+                    <button className="btn btn-ghost" onClick={exitSearch}>
+                        退出搜索
+                    </button>
+                )}
+                {searching && (
+                    <span className="muted">
+                        {searchLoading
+                            ? "搜索中…"
+                            : `命中 ${hits.length} 条 · 扫描 ${searchScanned} 条`}
+                    </span>
+                )}
+            </div>
+
             {error && <div className="alert alert-error">{error}</div>}
 
-            <div className="message-list">
-                {messages.length === 0 && !loading && (
-                    <div className="empty">没有消息</div>
-                )}
+            <div className="message-list" onScroll={onListScroll}>
+                {searching
+                    ? hits.length === 0 &&
+                      !searchLoading && (
+                          <div className="empty">没有匹配的消息</div>
+                      )
+                    : messages.length === 0 &&
+                      !loading && <div className="empty">没有消息</div>}
 
-                {messages.map((msg) => {
-                    const sel = selection[msg.id];
-                    return (
-                        <div
-                            key={msg.id}
-                            className={
-                                sel ? "message-item selected" : "message-item"
-                            }
-                        >
-                            <label className="message-check">
-                                <input
-                                    type="checkbox"
-                                    checked={!!sel}
-                                    disabled={!msg.hasMedia}
-                                    onChange={() => toggle(msg)}
-                                />
-                            </label>
+                {searching
+                    ? hits.map((hit) => (
+                          <MessageRow
+                              key={hit.message.id}
+                              msg={hit.message}
+                              sel={selection[hit.message.id]}
+                              highlight={false}
+                              hint="点击定位到这条消息"
+                              onToggle={toggle}
+                              onRename={rename}
+                              onLocate={locate}
+                          />
+                      ))
+                    : messages.map((msg) => (
+                          <MessageRow
+                              key={msg.id}
+                              msg={msg}
+                              sel={selection[msg.id]}
+                              highlight={msg.id === highlightId}
+                              onToggle={toggle}
+                              onRename={rename}
+                          />
+                      ))}
 
-                            <div className="message-body">
-                                {msg.text && (
-                                    <div className="message-text">{msg.text}</div>
-                                )}
-
-                                {msg.hasMedia && msg.media && (
-                                    <div className="media-row">
-                                        <span className="media-icon">
-                                            {extIcon(msg.media.ext)}
-                                        </span>
-                                        <div className="media-info">
-                                            <div className="media-name">
-                                                {msg.media.name}
-                                            </div>
-                                            <div className="media-meta">
-                                                {formatSize(msg.media.size)}
-                                                {msg.media.date > 0 &&
-                                                    ` · ${formatTime(
-                                                        msg.media.date
-                                                    )}`}
-                                            </div>
-                                        </div>
-
-                                        {sel && (
-                                            <input
-                                                className="input input-rename"
-                                                placeholder="自定义文件名（可留空）"
-                                                value={sel.customName}
-                                                onChange={(e) =>
-                                                    rename(
-                                                        msg.id,
-                                                        e.target.value
-                                                    )
-                                                }
-                                            />
-                                        )}
-                                    </div>
-                                )}
-                            </div>
-
-                            <div className="message-time">
-                                {formatTime(msg.date)}
-                            </div>
-                        </div>
-                    );
-                })}
-
-                {hasMore && messages.length > 0 && (
-                    <button
-                        className="btn btn-ghost load-more"
-                        disabled={loading}
-                        onClick={() => load(offsetId, true)}
-                    >
-                        {loading ? "加载中…" : "加载更多消息"}
-                    </button>
+                {footerText && (
+                    <div className="list-footer muted">
+                        {(searching ? searchLoading : loading)
+                            ? "加载中…"
+                            : footerText}
+                    </div>
                 )}
             </div>
 

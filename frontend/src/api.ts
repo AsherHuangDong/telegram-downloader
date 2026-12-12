@@ -23,7 +23,6 @@ import * as serveModels from "../bindings/github.com/pczx/telegram-downloader/in
 
 export type {
     Chat,
-    ChatType,
     Message,
     MessageMedia,
     MessagePage,
@@ -32,6 +31,9 @@ export type {
     DesktopAccount,
     Status,
 } from "../bindings/github.com/pczx/telegram-downloader/internal/telegram/models";
+
+// ChatType 是枚举，既要能当类型用（Chat["type"]），也要能取值（ChatType.ChatChannel）。
+export {ChatType} from "../bindings/github.com/pczx/telegram-downloader/internal/telegram/models";
 
 export type {
     Task,
@@ -65,6 +67,8 @@ export type {
     UploadRequest,
     UploadResult,
     UploadProgress,
+    SearchHit,
+    SearchPage,
 } from "../bindings/github.com/pczx/telegram-downloader/internal/telegram/models";
 
 /** 消息导出结果（与历史 CSV 导出的 ExportResult 区分开）。 */
@@ -153,11 +157,57 @@ export const chats = {
         chatId: number,
         offsetId: number,
         limit: number,
-        onlyMedia: boolean
+        onlyMedia: boolean,
+        anchorId = 0
     ) =>
         unwrap(
-            await ChatService.ListMessages(chatId, offsetId, limit, onlyMedia),
+            await ChatService.ListMessages(
+                chatId,
+                offsetId,
+                limit,
+                onlyMedia,
+                anchorId
+            ),
             "获取消息失败"
+        ),
+    /** search 搜索本会话的消息；offsetId 传上一页的 oldestId。 */
+    search: async (
+        chatId: number,
+        query: string,
+        onlyMedia: boolean,
+        limit: number,
+        offsetId: number
+    ) =>
+        unwrap(
+            await ChatService.SearchMessages(
+                chatId,
+                query,
+                onlyMedia,
+                limit,
+                offsetId,
+                0,
+                0
+            ),
+            "搜索消息失败"
+        ),
+    /** searchGlobal 在全部会话里搜索；首页游标全传 0。 */
+    searchGlobal: async (
+        query: string,
+        onlyMedia: boolean,
+        limit: number,
+        cursor: {offsetRate: number; offsetPeerId: number; offsetId: number}
+    ) =>
+        unwrap(
+            await ChatService.SearchMessages(
+                0,
+                query,
+                onlyMedia,
+                limit,
+                cursor.offsetId,
+                cursor.offsetRate,
+                cursor.offsetPeerId
+            ),
+            "全局搜索消息失败"
         ),
 };
 

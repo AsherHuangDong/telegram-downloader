@@ -27,7 +27,18 @@ export function ListChats(offset: number, limit: number, search: string): $Cance
 
 /**
  * ListMessages 分页返回会话内的消息历史。
+ * anchorID 不为 0 时以该消息为起点向前翻页（搜索结果跳转）。
  */
-export function ListMessages(chatID: number, offsetID: number, limit: number, onlyMedia: boolean): $CancellablePromise<[telegram$0.MessagePage, $models.ErrorPayload | null]> {
-    return $Call.ByID(1275737896, chatID, offsetID, limit, onlyMedia);
+export function ListMessages(chatID: number, offsetID: number, limit: number, onlyMedia: boolean, anchorID: number): $CancellablePromise<[telegram$0.MessagePage, $models.ErrorPayload | null]> {
+    return $Call.ByID(1275737896, chatID, offsetID, limit, onlyMedia, anchorID);
+}
+
+/**
+ * SearchMessages 搜索消息：chatID 为 0 时在全部会话里搜，否则只搜该会话。
+ * 
+ * offsetRate / offsetPeerID / offsetID 是「全部会话」搜索的翻页游标，
+ * 首页全传 0；会话内搜索只用 offsetID。
+ */
+export function SearchMessages(chatID: number, query: string, onlyMedia: boolean, limit: number, offsetID: number, offsetRate: number, offsetPeerID: number): $CancellablePromise<[telegram$0.SearchPage, $models.ErrorPayload | null]> {
+    return $Call.ByID(3545152820, chatID, query, onlyMedia, limit, offsetID, offsetRate, offsetPeerID);
 }

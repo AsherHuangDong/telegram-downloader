@@ -36,6 +36,8 @@ function App() {
     const [checking, setChecking] = useState(true);
     const [tab, setTab] = useState<Tab>("chats");
     const [chat, setChat] = useState<Chat | null>(null);
+    // 从全局搜索结果跳进会话时要定位的消息 ID。
+    const [jumpMessageId, setJumpMessageId] = useState(0);
     const [tasks, setTasks] = useState<Task[]>([]);
     const [toast, setToast] = useState("");
     const [clock, setClock] = useState("");
@@ -251,12 +253,21 @@ function App() {
                         <MessagePage
                             chat={chat}
                             defaultDir={defaultDir}
-                            onBack={() => setChat(null)}
+                            initialMessageId={jumpMessageId}
+                            onBack={() => {
+                                setChat(null);
+                                setJumpMessageId(0);
+                            }}
                             onStartDownload={handleStartDownload}
                             onStartChat={handleStartChat}
                         />
                     ) : (
-                        <ChatListPage onSelect={setChat} />
+                        <ChatListPage
+                            onSelect={(next, messageId) => {
+                                setChat(next);
+                                setJumpMessageId(messageId ?? 0);
+                            }}
+                        />
                     ))}
 
                 {tab === "tasks" && (

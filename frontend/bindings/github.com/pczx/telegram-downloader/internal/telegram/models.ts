@@ -462,6 +462,66 @@ export interface MsgRef {
 }
 
 /**
+ * SearchHit 是一条搜索命中。
+ */
+export interface SearchHit {
+    /**
+     * ChatID 命中所属会话 ID。
+     */
+    "chatId": number;
+
+    /**
+     * ChatName 会话显示名。
+     */
+    "chatName": string;
+
+    /**
+     * Message 命中的消息。
+     */
+    "message": Message;
+}
+
+/**
+ * SearchPage 是一页搜索结果。
+ */
+export interface SearchPage {
+    /**
+     * Hits 命中列表（服务端顺序，新的在前）。
+     */
+    "hits": SearchHit[] | null;
+
+    /**
+     * HasMore 是否还有下一页。
+     */
+    "hasMore": boolean;
+
+    /**
+     * OldestID 会话内搜索的下一页游标。
+     */
+    "oldestId": number;
+
+    /**
+     * NextRate 全局搜索的下一页游标。
+     */
+    "nextRate": number;
+
+    /**
+     * NextPeerID 全局搜索的下一页游标。
+     */
+    "nextPeerId": number;
+
+    /**
+     * NextOffsetID 全局搜索的下一页游标。
+     */
+    "nextOffsetId": number;
+
+    /**
+     * Scanned 服务端本页实际返回的原始条数（用于解释过滤后变少）。
+     */
+    "scanned": number;
+}
+
+/**
  * Status 返回连接状态。
  */
 export interface Status {

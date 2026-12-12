@@ -67,6 +67,8 @@ type MessageQuery struct {
 	Limit int `json:"limit"`
 	// OnlyMedia 只返回带媒体的消息。
 	OnlyMedia bool `json:"onlyMedia"`
+	// AnchorID 定位消息 ID：非 0 时以这条消息为起点向前翻页（搜索结果跳转用）。
+	AnchorID int `json:"anchorId"`
 }
 
 // MessagePage 是一页消息。
@@ -108,8 +110,11 @@ func (c *Client) ListMessages(ctx context.Context, q MessageQuery) (MessagePage,
 	}
 
 	// 向前翻页：offsetID 为 0 时取最新，之后带上上一页最旧消息的 ID。
+	// anchorID 不为 0 时改成「从这条消息开始」，让跳转到的消息排在最上面。
 	offsetID := q.OffsetID
-	if offsetID != 0 {
+	if q.AnchorID > 0 {
+		offsetID = q.AnchorID + 1
+	} else if offsetID != 0 {
 		offsetID--
 	}
 

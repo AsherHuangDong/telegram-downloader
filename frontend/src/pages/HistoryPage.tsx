@@ -2,7 +2,7 @@
 import {useCallback, useEffect, useState} from "react";
 import {dialogs, history} from "../api";
 import type {HistoryRecord} from "../api";
-import {errorMessage, formatDateTime, formatSize} from "../utils";
+import {errorMessage, formatDateTime, formatSize, isNearBottom} from "../utils";
 
 const PAGE_SIZE = 100;
 
@@ -187,7 +187,18 @@ export function HistoryPage() {
                 </div>
             )}
 
-            <div className="history-list">
+            <div
+                className="history-list"
+                onScroll={(e) => {
+                    if (
+                        !loading &&
+                        records.length < total &&
+                        isNearBottom(e.currentTarget)
+                    ) {
+                        loadMore();
+                    }
+                }}
+            >
                 {records.map((rec) => (
                     <div key={rec.id} className="history-item">
                         <div className="history-main">
@@ -234,16 +245,14 @@ export function HistoryPage() {
                 ))}
             </div>
 
-            {records.length > 0 && records.length < total && (
-                <button
-                    className="btn btn-ghost load-more"
-                    disabled={loading}
-                    onClick={loadMore}
-                >
+            {records.length > 0 && (
+                <div className="list-footer muted">
                     {loading
                         ? "加载中…"
-                        : `加载更多（已显示 ${records.length} / ${total}）`}
-                </button>
+                        : records.length < total
+                          ? `已显示 ${records.length} / ${total}，滚动到底部自动加载更多`
+                          : `共 ${records.length} 条，已经到底了`}
+                </div>
             )}
         </div>
     );

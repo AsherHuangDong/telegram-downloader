@@ -21,6 +21,8 @@ export type {
     MessageMedia,
     MessagePage,
     MsgRef,
+    SearchHit,
+    SearchPage,
     Status,
     UploadProgress,
     UploadRequest,
