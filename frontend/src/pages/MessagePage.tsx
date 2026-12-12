@@ -563,17 +563,28 @@ export function MessagePage({
             </div>
 
             <div className="search-bar">
-                <input
-                    className="input"
-                    placeholder="搜索本会话消息（输入即搜）"
-                    value={keyword}
-                    onChange={(e) => setKeyword(e.target.value)}
-                    onKeyDown={(e) => {
-                        if (e.key === "Escape") {
-                            exitSearch();
-                        }
-                    }}
-                />
+                <div className="search-wrap">
+                    <input
+                        className="input"
+                        placeholder="搜索本会话消息（输入即搜）"
+                        value={keyword}
+                        onChange={(e) => setKeyword(e.target.value)}
+                        onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                                exitSearch();
+                            }
+                        }}
+                    />
+                    {keyword !== "" && (
+                        <button
+                            className="input-clear"
+                            title="清空搜索"
+                            onClick={exitSearch}
+                        >
+                            ×
+                        </button>
+                    )}
+                </div>
                 {searching && (
                     <button className="btn btn-ghost" onClick={exitSearch}>
                         退出搜索

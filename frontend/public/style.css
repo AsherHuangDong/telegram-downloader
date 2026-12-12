@@ -214,6 +214,45 @@ body {
     flex: 1;
 }
 
+/* 搜索框 + 一键清空 */
+.search-wrap {
+    align-items: center;
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    position: relative;
+}
+
+.search-wrap .input {
+    flex: 1;
+    padding-right: 30px;
+}
+
+.input-clear {
+    align-items: center;
+    background: transparent;
+    border: none;
+    border-radius: 50%;
+    color: var(--muted);
+    cursor: pointer;
+    display: flex;
+    font-size: 16px;
+    height: 20px;
+    justify-content: center;
+    line-height: 1;
+    padding: 0;
+    position: absolute;
+    right: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 20px;
+}
+
+.input-clear:hover {
+    background: var(--border);
+    color: var(--fg);
+}
+
 .search-bar .muted {
     flex: 0 0 auto;
     white-space: nowrap;

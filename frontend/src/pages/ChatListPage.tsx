@@ -166,17 +166,28 @@ export function ChatListPage({
     return (
         <div className="page chat-page">
             <div className="page-header">
-                <input
-                    className="input search-input"
-                    placeholder="搜索会话或消息内容…"
-                    value={keyword}
-                    onChange={(e) => setKeyword(e.target.value)}
-                    onKeyDown={(e) => {
-                        if (e.key === "Escape") {
-                            setKeyword("");
-                        }
-                    }}
-                />
+                <div className="search-wrap search-input">
+                    <input
+                        className="input"
+                        placeholder="搜索会话或消息内容…"
+                        value={keyword}
+                        onChange={(e) => setKeyword(e.target.value)}
+                        onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                                setKeyword("");
+                            }
+                        }}
+                    />
+                    {keyword !== "" && (
+                        <button
+                            className="input-clear"
+                            title="清空搜索"
+                            onClick={() => setKeyword("")}
+                        >
+                            ×
+                        </button>
+                    )}
+                </div>
                 <label className="checkbox" title="消息命中里只看带附件的消息">
                     <input
                         type="checkbox"
