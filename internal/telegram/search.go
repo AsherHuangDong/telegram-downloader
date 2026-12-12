@@ -89,10 +89,37 @@ func (c *Client) SearchMessages(ctx context.Context, q SearchQuery) (SearchPage,
 			"请输入搜索关键词，或勾选「仅看媒体」按类型搜索")
 	}
 
+	var page SearchPage
+	var err error
 	if q.ChatID == 0 {
-		return c.searchGlobal(ctx, manager, keyword, q, limit)
+		page, err = c.searchGlobal(ctx, manager, keyword, q, limit)
+	} else {
+		page, err = c.searchInChat(ctx, manager, keyword, q, limit)
 	}
-	return c.searchInChat(ctx, manager, keyword, q, limit)
+	if err != nil {
+		return page, err
+	}
+
+	// 兜底：查询形如「#标签」但一条都没命中时，去掉 # 再搜一次。
+	// 服务端对带 # 的查询偶有只按纯文本匹配的情况，这一步让点标签一定能出结果。
+	if len(page.Hits) == 0 && strings.HasPrefix(keyword, "#") {
+		alt := strings.TrimPrefix(keyword, "#")
+		if alt != "" {
+			altQuery := q
+			altQuery.Query = alt
+			var altPage SearchPage
+			var altErr error
+			if q.ChatID == 0 {
+				altPage, altErr = c.searchGlobal(ctx, manager, alt, altQuery, limit)
+			} else {
+				altPage, altErr = c.searchInChat(ctx, manager, alt, altQuery, limit)
+			}
+			if altErr == nil {
+				return altPage, nil
+			}
+		}
+	}
+	return page, nil
 }
 
 // searchInChat 在单个会话里搜索。

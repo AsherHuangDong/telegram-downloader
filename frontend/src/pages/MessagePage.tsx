@@ -1,6 +1,6 @@
 ﻿// 消息页：浏览会话消息、搜索消息，勾选含媒体的消息加入下载队列。
 import {useEffect, useMemo, useRef, useState} from "react";
-import {batch, chats, dialogs, send} from "../api";
+import {batch, chats, dialogs, player, send} from "../api";
 import type {
     BatchPreview,
     Chat,
@@ -72,6 +72,248 @@ function MediaThumb({chatId, messageId}: {chatId: number; messageId: number}) {
         </div>;
     }
     return <img className="media-thumb" src={src} alt="" />;
+}
+
+/** isVideoExt 按扩展名判断是不是视频（决定显示播放按钮、用 <video> 渲染）。 */
+function isVideoExt(ext: string) {
+    switch ((ext || "").toLowerCase().replace(/^\./, "")) {
+        case "mp4":
+        case "m4v":
+        case "mov":
+        case "webm":
+        case "mkv":
+        case "avi":
+        case "ts":
+            return true;
+        default:
+            return false;
+    }
+}
+
+/** MediaViewer 是全屏预览：图片可滚轮/按钮缩放拖动，视频可直接播放。 */
+function MediaViewer({
+    chatId,
+    msgs,
+    index,
+    onIndex,
+    onClose,
+    onDownload,
+}: {
+    chatId: number;
+    msgs: Message[];
+    index: number;
+    onIndex: (next: number) => void;
+    onClose: () => void;
+    onDownload: (msg: Message) => void;
+}) {
+    const msg = msgs[index];
+    const [url, setUrl] = useState("");
+    const [error, setError] = useState("");
+    // 图片缩放：scale 是当前倍数，pos 是拖动偏移。
+    const [scale, setScale] = useState(1);
+    const [pos, setPos] = useState({x: 0, y: 0});
+    const drag = useRef<{x: number; y: number; ox: number; oy: number} | null>(
+        null
+    );
+
+    const video = msg ? isVideoExt(msg.media?.ext ?? "") : false;
+
+    // 切换条目时重新取地址。
+    useEffect(() => {
+        if (!msg) {
+            return;
+        }
+        let alive = true;
+        setUrl("");
+        setError("");
+        setScale(1);
+        setPos({x: 0, y: 0});
+        void (async () => {
+            try {
+                const info = await player.open(chatId, msg.id);
+                if (alive) {
+                    setUrl(info?.url ?? "");
+                }
+            } catch (err) {
+                if (alive) {
+                    setError(errorMessage(err));
+                }
+            }
+        })();
+        return () => {
+            alive = false;
+        };
+    }, [chatId, msg?.id]);
+
+    // 键盘：Esc 关闭，左右切换，+/- 缩放。
+    useEffect(() => {
+        const onKey = (e: KeyboardEvent) => {
+            if (e.key === "Escape") {
+                onClose();
+            } else if (e.key === "ArrowLeft" && index > 0) {
+                onIndex(index - 1);
+            } else if (e.key === "ArrowRight" && index < msgs.length - 1) {
+                onIndex(index + 1);
+            } else if (!video && (e.key === "+" || e.key === "=")) {
+                setScale((s) => Math.min(8, s * 1.25));
+            } else if (!video && e.key === "-") {
+                setScale((s) => Math.max(1, s / 1.25));
+            }
+        };
+        window.addEventListener("keydown", onKey);
+        return () => window.removeEventListener("keydown", onKey);
+    }, [index, msgs.length, onClose, onIndex, video]);
+
+    if (!msg) {
+        return null;
+    }
+
+    const zoomBy = (factor: number) =>
+        setScale((s) => Math.min(8, Math.max(1, s * factor)));
+
+    return (
+        <div className="viewer-backdrop" onClick={onClose}>
+            <div className="viewer-head" onClick={(e) => e.stopPropagation()}>
+                <div className="viewer-title">
+                    <strong>{msg.media?.name}</strong>
+                    <span className="muted">{mediaMeta(msg.media)}</span>
+                </div>
+                <div className="viewer-actions">
+                    {index > 0 && (
+                        <button
+                            className="btn btn-ghost btn-xs"
+                            onClick={() => onIndex(index - 1)}
+                        >
+                            ‹ 上一个
+                        </button>
+                    )}
+                    {index < msgs.length - 1 && (
+                        <button
+                            className="btn btn-ghost btn-xs"
+                            onClick={() => onIndex(index + 1)}
+                        >
+                            下一个 ›
+                        </button>
+                    )}
+                    {!video && (
+                        <>
+                            <button
+                                className="btn btn-ghost btn-xs"
+                                onClick={() => zoomBy(1 / 1.25)}
+                                title="缩小"
+                            >
+                                −
+                            </button>
+                            <span className="muted viewer-scale">
+                                {Math.round(scale * 100)}%
+                            </span>
+                            <button
+                                className="btn btn-ghost btn-xs"
+                                onClick={() => zoomBy(1.25)}
+                                title="放大"
+                            >
+                                +
+                            </button>
+                            <button
+                                className="btn btn-ghost btn-xs"
+                                onClick={() => {
+                                    setScale(1);
+                                    setPos({x: 0, y: 0});
+                                }}
+                            >
+                                适应窗口
+                            </button>
+                        </>
+                    )}
+                    <button
+                        className="btn btn-ghost btn-xs"
+                        onClick={() => onDownload(msg)}
+                    >
+                        下载
+                    </button>
+                    <button className="btn btn-ghost btn-xs" onClick={onClose}>
+                        关闭
+                    </button>
+                </div>
+            </div>
+
+            <div
+                className="viewer-stage"
+                onClick={(e) => e.stopPropagation()}
+                onWheel={(e) => {
+                    if (video) {
+                        return;
+                    }
+                    zoomBy(e.deltaY < 0 ? 1.15 : 1 / 1.15);
+                }}
+            >
+                {error && <div className="viewer-error">{error}</div>}
+                {!url && !error && <div className="viewer-hint">加载中…</div>}
+
+                {url && video && (
+                    <video
+                        className="viewer-video"
+                        src={url}
+                        controls
+                        autoPlay
+                        onError={() =>
+                            setError(
+                                "这个编码 WebView 播不了（常见于 mkv/avi），点「下载」后用本地播放器看"
+                            )
+                        }
+                    />
+                )}
+
+                {url && !video && (
+                    <img
+                        className="viewer-img"
+                        src={url}
+                        alt={msg.media?.name ?? ""}
+                        draggable={false}
+                        style={{
+                            transform: `translate(${pos.x}px, ${pos.y}px) scale(${scale})`,
+                            cursor: scale > 1 ? "grab" : "zoom-in",
+                        }}
+                        onDoubleClick={() => {
+                            if (scale > 1) {
+                                setScale(1);
+                                setPos({x: 0, y: 0});
+                            } else {
+                                setScale(2);
+                            }
+                        }}
+                        onMouseDown={(e) => {
+                            if (scale <= 1) {
+                                return;
+                            }
+                            drag.current = {
+                                x: e.clientX,
+                                y: e.clientY,
+                                ox: pos.x,
+                                oy: pos.y,
+                            };
+                        }}
+                        onMouseMove={(e) => {
+                            const d = drag.current;
+                            if (!d) {
+                                return;
+                            }
+                            setPos({
+                                x: d.ox + (e.clientX - d.x),
+                                y: d.oy + (e.clientY - d.y),
+                            });
+                        }}
+                        onMouseUp={() => {
+                            drag.current = null;
+                        }}
+                        onMouseLeave={() => {
+                            drag.current = null;
+                        }}
+                    />
+                )}
+            </div>
+        </div>
+    );
 }
 
 /** TAG_RE 抓 #标签：字母、数字、下划线，够覆盖 Telegram 的标签规则。 */
@@ -165,33 +407,49 @@ function cellRatio(media: Message["media"]) {
     return Math.min(2.4, Math.max(0.8, ratio));
 }
 
-/** MediaCell 是相册里的一个格子：预览图 + 文件名，点一下勾选，悬停可单独下载。 */
+/** MediaCell 是相册里的一个格子：预览图 + 文件名。
+ *  点格子打开大图/播放器，左上角小方框负责勾选，右上角悬停可单独下载。 */
 function MediaCell({
     chatId,
     msg,
     selected,
     onToggle,
     onDownload,
+    onOpen,
 }: {
     chatId: number;
     msg: Message;
     selected: boolean;
     onToggle: (msg: Message) => void;
     onDownload: (msg: Message) => void;
+    onOpen: (msg: Message) => void;
 }) {
     const media = msg.media!;
+    const video = media.kind === "document" && isVideoExt(media.ext);
     return (
         <div
             className={selected ? "media-cell is-selected" : "media-cell"}
             style={{aspectRatio: String(cellRatio(media))}}
             title={`${media.name}\n${mediaMeta(media)}`}
-            onClick={() => onToggle(msg)}
+            onClick={() => onOpen(msg)}
         >
             {media.hasThumb ? (
                 <MediaThumb chatId={chatId} messageId={msg.id} />
             ) : (
                 <span className="media-cell-icon">{extIcon(media.ext)}</span>
             )}
+            {video && <span className="media-cell-play">▶</span>}
+            <label
+                className="media-cell-check"
+                title={selected ? "取消选中这个文件" : "选中这个文件"}
+                onClick={(e) => e.stopPropagation()}
+            >
+                <input
+                    type="checkbox"
+                    checked={selected}
+                    onChange={() => onToggle(msg)}
+                />
+            </label>
             <button
                 className="btn btn-ghost btn-xs media-cell-dl"
                 title="只下载这一个文件"
@@ -222,6 +480,7 @@ function MessageRow({
     onQuickDownload,
     onForward,
     onTag,
+    onOpen,
 }: {
     chatId: number;
     grp: MessageGroup;
@@ -236,6 +495,7 @@ function MessageRow({
     onQuickDownload?: (msgs: Message[]) => void;
     onForward?: (msgs: Message[]) => void;
     onTag?: (tag: string) => void;
+    onOpen: (msg: Message) => void;
 }) {
     const msgs = grp.msgs;
     const mediaMsgs = msgs.filter((m) => m.hasMedia && m.media);
@@ -276,7 +536,19 @@ function MessageRow({
             </label>
 
             {!multi && mediaMsgs.length === 1 && (
-                <MediaThumb chatId={chatId} messageId={mediaMsgs[0].id} />
+                <button
+                    className="thumb-button"
+                    title="点开看大图 / 播放"
+                    onClick={() => onOpen(mediaMsgs[0])}
+                >
+                    <MediaThumb
+                        chatId={chatId}
+                        messageId={mediaMsgs[0].id}
+                    />
+                    {isVideoExt(mediaMsgs[0].media!.ext) && (
+                        <span className="thumb-play">▶</span>
+                    )}
+                </button>
             )}
 
             <div
@@ -299,6 +571,7 @@ function MessageRow({
                                     onDownload={(one) =>
                                         onQuickDownload?.([one])
                                     }
+                                    onOpen={onOpen}
                                 />
                             ))}
                         </div>
@@ -459,6 +732,12 @@ export function MessagePage({
     const [forwardMode, setForwardMode] = useState("forward");
     const [forwarding, setForwarding] = useState(false);
     const [note, setNote] = useState("");
+    // viewer 是全屏预览：msgs 是同一行（相册）里的媒体，index 是当前看的那条。
+    const [viewer, setViewer] = useState<{
+        msgs: Message[];
+        index: number;
+    } | null>(null);
+    const listRef = useRef<HTMLDivElement | null>(null);
 
     // 搜索状态：keyword 是输入框，activeKeyword 是已提交的查询；
     // activeKeyword 非空即进入「搜索结果」模式。
@@ -660,6 +939,24 @@ export function MessagePage({
         runSearch(q, 0, false);
     };
 
+    /** searchTag 点标签时立刻搜（不等输入防抖），并回到结果顶部。 */
+    const searchTag = (tag: string) => {
+        const q = tag.trim();
+        if (!q) {
+            return;
+        }
+        setKeyword(q);
+        setActiveKeyword(q);
+        setHits([]);
+        setSearchOffset(0);
+        setSearchHasMore(false);
+        setSearchScanned(0);
+        runSearch(q, 0, false);
+        if (listRef.current) {
+            listRef.current.scrollTop = 0;
+        }
+    };
+
     // 输入即搜：停顿 350ms 就查一次，清空输入回到历史列表。
     useEffect(() => {
         const q = keyword.trim();
@@ -730,6 +1027,24 @@ export function MessagePage({
         [hits, messages, searching]
     );
     const groups = useMemo(() => groupMessages(sourceMsgs), [sourceMsgs]);
+
+    /** openMedia 打开大图/播放器：把同一条消息里的媒体都带上，方便左右切换。 */
+    const openMedia = (msg: Message) => {
+        const grp = groups.find((g) => g.msgs.some((m) => m.id === msg.id));
+        const mediaMsgs = (grp?.msgs ?? [msg]).filter(
+            (m) => m.hasMedia && m.media
+        );
+        const index = Math.max(
+            0,
+            mediaMsgs.findIndex((m) => m.id === msg.id)
+        );
+        setViewer({msgs: mediaMsgs.length > 0 ? mediaMsgs : [msg], index});
+    };
+
+    const closeViewer = () => {
+        setViewer(null);
+        void player.stop();
+    };
 
     // 当前页里所有含媒体的消息，用于「本页全选」。
     const pageMediaIds = useMemo(() => {
@@ -1070,7 +1385,7 @@ export function MessagePage({
 
             {error && <div className="alert alert-error">{error}</div>}
 
-            <div className="message-list" onScroll={onListScroll}>
+            <div className="message-list" onScroll={onListScroll} ref={listRef}>
                 {searching
                     ? hits.length === 0 &&
                       !searchLoading && (
@@ -1098,7 +1413,8 @@ export function MessagePage({
                         onLocate={searching ? locate : undefined}
                         onQuickDownload={quickDownload}
                         onForward={setForwardMsgs}
-                        onTag={(tag) => setKeyword(tag)}
+                        onTag={searchTag}
+                        onOpen={openMedia}
                     />
                 ))}
 
@@ -1203,6 +1519,21 @@ export function MessagePage({
                         取消
                     </button>
                 </div>
+            )}
+
+            {viewer && (
+                <MediaViewer
+                    chatId={chat.id}
+                    msgs={viewer.msgs}
+                    index={viewer.index}
+                    onIndex={(next) =>
+                        setViewer((prev) =>
+                            prev ? {...prev, index: next} : prev
+                        )
+                    }
+                    onClose={closeViewer}
+                    onDownload={(msg) => quickDownload([msg])}
+                />
             )}
 
             <div className="download-bar">

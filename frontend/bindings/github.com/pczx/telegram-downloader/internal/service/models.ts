@@ -232,3 +232,28 @@ export interface TargetPreview {
      */
     "missing": string[] | null;
 }
+
+/**
+ * ViewInfo 是一次预览/播放的地址信息。
+ */
+export interface ViewInfo {
+    /**
+     * URL 可直接给 <img src> / <video src> 的地址。
+     */
+    "url": string;
+
+    /**
+     * Name 文件名。
+     */
+    "name": string;
+
+    /**
+     * Size 字节数。
+     */
+    "size": number;
+
+    /**
+     * Kind photo / video / audio / other，前端据此决定用哪个标签渲染。
+     */
+    "kind": string;
+}

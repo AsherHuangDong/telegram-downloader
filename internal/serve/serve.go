@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -81,8 +82,9 @@ func (s *Server) Start(port int, entries []Entry) (Status, error) {
 	if s.resolver == nil {
 		return Status{}, apperr.New(apperr.CodeUnknown, "媒体解析器未配置")
 	}
-	if port <= 0 || port > 65535 {
-		return Status{}, apperr.New(apperr.CodeInvalidArgument, "端口需在 1~65535 之间")
+	// port 为 0 表示由系统分配空闲端口，供应用内预览/播放临时使用。
+	if port < 0 || port > 65535 {
+		return Status{}, apperr.New(apperr.CodeInvalidArgument, "端口需在 0~65535 之间")
 	}
 	if len(entries) == 0 {
 		return Status{}, apperr.New(apperr.CodeInvalidArgument, "没有可暴露的媒体")
@@ -98,6 +100,9 @@ func (s *Server) Start(port int, entries []Entry) (Status, error) {
 	if err != nil {
 		return Status{}, apperr.Wrap(apperr.CodeIO,
 			fmt.Sprintf("端口 %d 无法监听（可能已被占用）", port), err)
+	}
+	if addr, ok := listener.Addr().(*net.TCPAddr); ok {
+		port = addr.Port
 	}
 
 	s.entries = append([]Entry(nil), entries...)
@@ -232,8 +237,15 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = media.Name
 	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+escapePath(name))
+	// inline=1 供应用内预览/播放：给浏览器可识别的 Content-Type 且不触发下载，
+	// <img> / <video> 才能直接渲染；下载链接仍走默认的 attachment。
+	if r.URL.Query().Get("inline") == "1" {
+		w.Header().Set("Content-Type", inlineContentType(name))
+		w.Header().Set("Content-Disposition", "inline; filename*=UTF-8''"+escapePath(name))
+	} else {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+escapePath(name))
+	}
 	w.Header().Set("Accept-Ranges", "bytes")
 
 	src := download.NewChunkSource(pool, media.DC, media.InputFileLoc)
@@ -306,6 +318,34 @@ func (r *rangeReader) Seek(offset int64, whence int) (int64, error) {
 
 func entryKey(chatID int64, messageID int) string {
 	return strconv.FormatInt(chatID, 10) + ":" + strconv.Itoa(messageID)
+}
+
+// inlineContentType 按扩展名给出浏览器能直接渲染的 MIME，认不出就退回通用类型。
+func inlineContentType(name string) string {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".png":
+		return "image/png"
+	case ".webp":
+		return "image/webp"
+	case ".gif":
+		return "image/gif"
+	case ".mp4", ".m4v":
+		return "video/mp4"
+	case ".webm":
+		return "video/webm"
+	case ".mov":
+		return "video/quicktime"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".m4a":
+		return "audio/mp4"
+	case ".ogg", ".opus":
+		return "audio/ogg"
+	default:
+		return "application/octet-stream"
+	}
 }
 
 // escapePath 对路径片段做百分号编码（只保留 URL 安全字符）。

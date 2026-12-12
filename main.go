@@ -87,6 +87,7 @@ func main() {
 	exportService := service.NewExportService(tgClient)
 	sendService := service.NewSendService(tgClient)
 	serveService := service.NewServeService(tgClient)
+	playerService := service.NewPlayerService(tgClient)
 
 	app := application.New(application.Options{
 		Name:        "telegram-downloader",
@@ -103,6 +104,7 @@ func main() {
 			application.NewService(exportService),
 			application.NewService(sendService),
 			application.NewService(serveService),
+			application.NewService(playerService),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),

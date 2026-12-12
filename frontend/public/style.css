@@ -1612,3 +1612,135 @@ body {
     font-size: 12px;
     word-break: break-all;
 }
+
+/* ---- 媒体预览：格子上的勾选框 / 播放标记 / 全屏查看器 ---- */
+
+.media-cell {
+    position: relative;
+}
+
+.media-cell-check {
+    display: flex;
+    left: 6px;
+    position: absolute;
+    top: 6px;
+    z-index: 2;
+}
+
+.media-cell-check input {
+    accent-color: var(--accent);
+    cursor: pointer;
+    height: 16px;
+    width: 16px;
+}
+
+.media-cell-play,
+.thumb-play {
+    align-items: center;
+    background: rgba(0, 0, 0, 0.55);
+    border-radius: 50%;
+    color: #fff;
+    display: flex;
+    font-size: 14px;
+    height: 34px;
+    justify-content: center;
+    left: 50%;
+    pointer-events: none;
+    position: absolute;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: 34px;
+}
+
+.thumb-button {
+    background: none;
+    border: 0;
+    cursor: zoom-in;
+    padding: 0;
+    position: relative;
+}
+
+.viewer-backdrop {
+    background: rgba(0, 0, 0, 0.9);
+    display: flex;
+    flex-direction: column;
+    inset: 0;
+    position: fixed;
+    z-index: 120;
+}
+
+.viewer-head {
+    align-items: center;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    gap: 16px;
+    justify-content: space-between;
+    padding: 10px 16px;
+}
+
+.viewer-head .btn {
+    color: #e6edf5;
+}
+
+.viewer-title {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.viewer-title strong {
+    color: #e6edf5;
+    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.viewer-actions {
+    align-items: center;
+    display: flex;
+    flex-shrink: 0;
+    gap: 6px;
+}
+
+.viewer-scale {
+    font-size: 12px;
+    min-width: 44px;
+    text-align: center;
+}
+
+.viewer-stage {
+    align-items: center;
+    display: flex;
+    flex: 1;
+    justify-content: center;
+    min-height: 0;
+    overflow: hidden;
+    padding: 12px;
+}
+
+.viewer-img {
+    max-height: 100%;
+    max-width: 100%;
+    transform-origin: center center;
+    user-select: none;
+}
+
+.viewer-video {
+    background: #000;
+    max-height: 100%;
+    max-width: 100%;
+}
+
+.viewer-hint,
+.viewer-error {
+    color: #cfd8e3;
+    font-size: 13px;
+    padding: 24px;
+    text-align: center;
+}
+
+.viewer-error {
+    color: #ffb4b4;
+}

@@ -15,6 +15,7 @@ import * as SourceService from "../bindings/github.com/pczx/telegram-downloader/
 import * as ExportService from "../bindings/github.com/pczx/telegram-downloader/internal/service/exportservice";
 import * as SendService from "../bindings/github.com/pczx/telegram-downloader/internal/service/sendservice";
 import * as ServeService from "../bindings/github.com/pczx/telegram-downloader/internal/service/serveservice";
+import * as PlayerService from "../bindings/github.com/pczx/telegram-downloader/internal/service/playerservice";
 import * as telegramModels from "../bindings/github.com/pczx/telegram-downloader/internal/telegram/models";
 import * as downloadModels from "../bindings/github.com/pczx/telegram-downloader/internal/download/models";
 import * as storeModels from "../bindings/github.com/pczx/telegram-downloader/internal/store/models";
@@ -433,6 +434,22 @@ export const serveHttp = {
         unwrap(await ServeService.Start(req), "启动本地服务失败"),
     stop: async (): Promise<serveModels.Status> => ServeService.Stop(),
     status: async (): Promise<serveModels.Status> => ServeService.Status(),
+};
+
+// ---- 应用内预览 / 播放 ----
+
+export const player = {
+    /** open 拿到当前这条媒体的 <img>/<video> 地址（本地 HTTP + Range）。 */
+    open: async (chatId: number, messageId: number) =>
+        unwrap(await PlayerService.Open(chatId, messageId), "打开媒体失败"),
+    /** stop 关掉后台预览服务，释放端口。 */
+    stop: async () => {
+        try {
+            await PlayerService.Stop();
+        } catch {
+            // 关闭失败不影响用户，只是端口晚一点释放。
+        }
+    },
 };
 
 // 类型再导出，方便页面直接引用。

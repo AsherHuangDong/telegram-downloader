@@ -8,6 +8,7 @@ import * as DownloadService from "./downloadservice.js";
 import * as ExportService from "./exportservice.js";
 import * as HistoryService from "./historyservice.js";
 import * as LoginService from "./loginservice.js";
+import * as PlayerService from "./playerservice.js";
 import * as SendService from "./sendservice.js";
 import * as ServeService from "./serveservice.js";
 import * as SettingsService from "./settingsservice.js";
@@ -20,6 +21,7 @@ export {
     ExportService,
     HistoryService,
     LoginService,
+    PlayerService,
     SendService,
     ServeService,
     SettingsService,
@@ -36,5 +38,6 @@ export type {
     LinkPreview,
     MessageExportRequest,
     ServeRequest,
-    TargetPreview
+    TargetPreview,
+    ViewInfo
 } from "./models.js";
