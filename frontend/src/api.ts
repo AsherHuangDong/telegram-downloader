@@ -10,6 +10,7 @@ import * as HistoryService from "../bindings/github.com/pczx/telegram-downloader
 import * as LoginService from "../bindings/github.com/pczx/telegram-downloader/internal/service/loginservice";
 import * as DialogService from "../bindings/github.com/pczx/telegram-downloader/internal/service/dialogservice";
 import * as BatchService from "../bindings/github.com/pczx/telegram-downloader/internal/service/batchservice";
+import * as SettingsService from "../bindings/github.com/pczx/telegram-downloader/internal/service/settingsservice";
 import * as telegramModels from "../bindings/github.com/pczx/telegram-downloader/internal/telegram/models";
 import * as downloadModels from "../bindings/github.com/pczx/telegram-downloader/internal/download/models";
 import * as storeModels from "../bindings/github.com/pczx/telegram-downloader/internal/store/models";
@@ -36,6 +37,7 @@ export type {
 
 export type {
     HistoryRecord,
+    Settings,
 } from "../bindings/github.com/pczx/telegram-downloader/internal/store/models";
 
 export type {
@@ -151,6 +153,13 @@ export const downloads = {
         unwrapVoid(await DownloadService.DiscardPartial(id)),
     retryFailed: async (taskId: string) =>
         unwrap(await DownloadService.RetryFailed(taskId), "重试失败项失败"),
+    retryFile: async (taskId: string, chatId: number, messageId: number) =>
+        unwrap(
+            await DownloadService.RetryFile(taskId, chatId, messageId),
+            "重试文件失败"
+        ),
+    clearFinished: async (): Promise<number> =>
+        (await DownloadService.ClearFinished()) ?? 0,
 };
 
 // ---- 整会话批量下载 ----
@@ -187,16 +196,40 @@ export const batch = {
 // ---- 历史 ----
 
 export const history = {
-    list: async (offset: number, limit: number, status: string) =>
+    list: async (
+        offset: number,
+        limit: number,
+        status: string,
+        keyword: string
+    ) =>
         unwrap(
-            await HistoryService.List(offset, limit, status),
+            await HistoryService.List(offset, limit, status, keyword),
             "获取历史失败"
         ),
-    count: async (): Promise<number> =>
-        unwrap(await HistoryService.Count(), "获取历史数量失败"),
+    count: async (status: string, keyword: string): Promise<number> =>
+        unwrap(
+            await HistoryService.Count(status, keyword),
+            "获取历史数量失败"
+        ),
     delete: async (id: number) =>
         unwrapVoid(await HistoryService.Delete(id)),
     clear: async () => unwrapVoid(await HistoryService.Clear()),
+    /** exportCsv 把当前筛选结果写成 CSV，返回路径与实际条数。 */
+    exportCsv: async (status: string, keyword: string) =>
+        unwrap(
+            await HistoryService.Export(status, keyword),
+            "导出失败"
+        ),
+};
+
+// ---- 设置 ----
+
+export const settings = {
+    // Get 不返回错误（读失败会回退默认值），所以直接返回设置对象。
+    get: async (): Promise<storeModels.Settings> => SettingsService.Get(),
+    update: async (next: storeModels.Settings) =>
+        unwrap(await SettingsService.Update(next), "保存设置失败"),
+    reset: async () => unwrap(await SettingsService.Reset(), "恢复默认失败"),
 };
 
 // ---- 系统对话框 ----

@@ -74,3 +74,18 @@ export interface ErrorPayload {
      */
     "message": string;
 }
+
+/**
+ * ExportResult 是导出 CSV 的结果。
+ */
+export interface ExportResult {
+    /**
+     * Path 导出文件的绝对路径。
+     */
+    "path": string;
+
+    /**
+     * Count 实际写入的记录条数。
+     */
+    "count": number;
+}

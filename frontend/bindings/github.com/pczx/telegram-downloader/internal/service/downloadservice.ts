@@ -26,6 +26,13 @@ export function Cancel(taskID: string): $CancellablePromise<$models.ErrorPayload
 }
 
 /**
+ * ClearFinished 清理所有已结束的任务，返回清理数量。
+ */
+export function ClearFinished(): $CancellablePromise<number> {
+    return $Call.ByID(3424203377);
+}
+
+/**
  * DiscardPartial 丢弃一个断点（删除记录与临时文件）。
  */
 export function DiscardPartial(id: number): $CancellablePromise<$models.ErrorPayload | null> {
@@ -72,6 +79,13 @@ export function ResumePartial(id: number): $CancellablePromise<[string, $models.
  */
 export function RetryFailed(taskID: string): $CancellablePromise<[string, $models.ErrorPayload | null]> {
     return $Call.ByID(1734192289, taskID);
+}
+
+/**
+ * RetryFile 只重试任务里的单个文件，返回新任务 ID。
+ */
+export function RetryFile(taskID: string, chatID: number, messageID: number): $CancellablePromise<[string, $models.ErrorPayload | null]> {
+    return $Call.ByID(1063166522, taskID, chatID, messageID);
 }
 
 /**

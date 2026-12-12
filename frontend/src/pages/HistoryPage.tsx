@@ -1,33 +1,76 @@
-// 历史记录页：展示已完成的下载，支持定位文件与清理。
-import {useEffect, useState} from "react";
+// 历史记录页：展示已完成的下载，支持搜索、按状态筛选、分页与导出 CSV。
+import {useCallback, useEffect, useState} from "react";
 import {dialogs, history} from "../api";
 import type {HistoryRecord} from "../api";
 import {errorMessage, formatDateTime, formatSize} from "../utils";
+
+const PAGE_SIZE = 100;
+
+const STATUS_OPTIONS = [
+    {value: "", label: "全部状态"},
+    {value: "completed", label: "已完成"},
+    {value: "failed", label: "失败"},
+    {value: "canceled", label: "已取消"},
+];
 
 export function HistoryPage() {
     const [records, setRecords] = useState<HistoryRecord[]>([]);
     const [total, setTotal] = useState(0);
     const [error, setError] = useState("");
+    const [notice, setNotice] = useState("");
+    const [keyword, setKeyword] = useState("");
+    const [status, setStatus] = useState("");
+    const [loading, setLoading] = useState(false);
+    // query 是「已提交」的筛选条件。输入框里的文字改完点搜索才生效，
+    // 否则每敲一个字都查一次库，几百条记录时会明显卡顿。
+    const [query, setQuery] = useState({keyword: "", status: ""});
 
-    const load = async () => {
-        setError("");
-        try {
-            const list = (await history.list(0, 200, "")) ?? [];
-            setRecords(list);
-            setTotal(await history.count());
-        } catch (err) {
-            setError(errorMessage(err));
-        }
-    };
+    /** loadPage 拉取一页；append 为 true 时追加到列表末尾。 */
+    const loadPage = useCallback(
+        async (offset: number, append: boolean) => {
+            setLoading(true);
+            setError("");
+            try {
+                const list =
+                    (await history.list(
+                        offset,
+                        PAGE_SIZE,
+                        query.status,
+                        query.keyword
+                    )) ?? [];
+                setRecords((prev) => (append ? [...prev, ...list] : list));
+                setTotal(await history.count(query.status, query.keyword));
+            } catch (err) {
+                setError(errorMessage(err));
+            } finally {
+                setLoading(false);
+            }
+        },
+        [query]
+    );
 
     useEffect(() => {
-        load();
-    }, []);
+        loadPage(0, false);
+    }, [loadPage]);
+
+    const search = () => {
+        setNotice("");
+        setQuery({keyword: keyword.trim(), status});
+    };
+
+    const resetFilter = () => {
+        setKeyword("");
+        setStatus("");
+        setNotice("");
+        setQuery({keyword: "", status: ""});
+    };
+
+    const loadMore = () => loadPage(records.length, true);
 
     const remove = async (id: number) => {
         try {
             await history.delete(id);
-            await load();
+            await loadPage(0, false);
         } catch (err) {
             setError(errorMessage(err));
         }
@@ -36,7 +79,18 @@ export function HistoryPage() {
     const clearAll = async () => {
         try {
             await history.clear();
-            await load();
+            await loadPage(0, false);
+        } catch (err) {
+            setError(errorMessage(err));
+        }
+    };
+
+    const exportCsv = async () => {
+        setError("");
+        setNotice("");
+        try {
+            const path = await history.exportCsv(query.status, query.keyword);
+            setNotice(`已导出 ${path.count} 条记录：${path.path}`);
         } catch (err) {
             setError(errorMessage(err));
         }
@@ -60,12 +114,25 @@ export function HistoryPage() {
         }
     };
 
+    const filtered = query.keyword !== "" || query.status !== "";
+
     return (
         <div className="page history-page">
             <div className="page-header">
                 <h2>历史记录{total > 0 && ` (${total})`}</h2>
                 <div className="header-actions">
-                    <button className="btn btn-ghost" onClick={load}>
+                    <button
+                        className="btn btn-ghost"
+                        disabled={records.length === 0}
+                        onClick={exportCsv}
+                    >
+                        导出 CSV
+                    </button>
+                    <button
+                        className="btn btn-ghost"
+                        disabled={loading}
+                        onClick={() => loadPage(0, false)}
+                    >
                         刷新
                     </button>
                     <button
@@ -78,10 +145,46 @@ export function HistoryPage() {
                 </div>
             </div>
 
-            {error && <div className="alert alert-error">{error}</div>}
+            <div className="history-filters">
+                <input
+                    className="input"
+                    placeholder="搜索文件名 / 落盘名 / 会话名"
+                    value={keyword}
+                    onChange={(e) => setKeyword(e.target.value)}
+                    onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                            search();
+                        }
+                    }}
+                />
+                <select
+                    className="input input-sm"
+                    value={status}
+                    onChange={(e) => setStatus(e.target.value)}
+                >
+                    {STATUS_OPTIONS.map((o) => (
+                        <option key={o.value} value={o.value}>
+                            {o.label}
+                        </option>
+                    ))}
+                </select>
+                <button className="btn btn-primary" onClick={search}>
+                    搜索
+                </button>
+                {filtered && (
+                    <button className="btn btn-ghost" onClick={resetFilter}>
+                        重置
+                    </button>
+                )}
+            </div>
 
-            {records.length === 0 && (
-                <div className="empty">还没有下载历史</div>
+            {error && <div className="alert alert-error">{error}</div>}
+            {notice && <div className="alert alert-ok">{notice}</div>}
+
+            {records.length === 0 && !loading && (
+                <div className="empty">
+                    {filtered ? "没有符合条件的记录" : "还没有下载历史"}
+                </div>
             )}
 
             <div className="history-list">
@@ -130,6 +233,18 @@ export function HistoryPage() {
                     </div>
                 ))}
             </div>
+
+            {records.length > 0 && records.length < total && (
+                <button
+                    className="btn btn-ghost load-more"
+                    disabled={loading}
+                    onClick={loadMore}
+                >
+                    {loading
+                        ? "加载中…"
+                        : `加载更多（已显示 ${records.length} / ${total}）`}
+                </button>
+            )}
         </div>
     );
 }

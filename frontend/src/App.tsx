@@ -1,16 +1,17 @@
 import {useCallback, useEffect, useState} from "react";
 import {Events} from "@wailsio/runtime";
 import {DlProgress} from "../bindings/events";
-import {auth, batch, downloads} from "./api";
-import type {Chat, ItemSpec, Task} from "./api";
+import {auth, batch, downloads, settings} from "./api";
+import type {Chat, ItemSpec, Settings, Task} from "./api";
 import {LoginPage} from "./pages/LoginPage";
 import {ChatListPage} from "./pages/ChatListPage";
 import {MessagePage} from "./pages/MessagePage";
 import {TasksPage} from "./pages/TasksPage";
 import {HistoryPage} from "./pages/HistoryPage";
+import {SettingsPage} from "./pages/SettingsPage";
 import {errorMessage, formatSize} from "./utils";
 
-type Tab = "chats" | "tasks" | "history";
+type Tab = "chats" | "tasks" | "history" | "settings";
 
 interface DownloadPayload {
     task: Task;
@@ -36,6 +37,8 @@ function App() {
     const [tasks, setTasks] = useState<Task[]>([]);
     const [toast, setToast] = useState("");
     const [clock, setClock] = useState("");
+    // 设置里的默认下载目录，作为会话页的初始目录。
+    const [defaultDir, setDefaultDir] = useState("");
 
     // 启动时检查登录状态。
     useEffect(() => {
@@ -48,6 +51,17 @@ function App() {
             })
             .finally(() => setChecking(false));
     }, []);
+
+    // 登录后读取一次设置，拿到默认下载目录。
+    useEffect(() => {
+        if (!loggedIn) {
+            return;
+        }
+        settings
+            .get()
+            .then((s: Settings) => setDefaultDir(s.downloadDir))
+            .catch(() => undefined);
+    }, [loggedIn]);
 
     // 订阅下载进度事件。
     useEffect(() => {
@@ -195,6 +209,14 @@ function App() {
                     >
                         🕘 历史记录
                     </button>
+                    <button
+                        className={
+                            tab === "settings" ? "nav-item active" : "nav-item"
+                        }
+                        onClick={() => setTab("settings")}
+                    >
+                        ⚙️ 设置
+                    </button>
                 </nav>
 
                 <div className="sidebar-footer">
@@ -210,6 +232,7 @@ function App() {
                     (chat ? (
                         <MessagePage
                             chat={chat}
+                            defaultDir={defaultDir}
                             onBack={() => setChat(null)}
                             onStartDownload={handleStartDownload}
                             onStartChat={handleStartChat}
@@ -223,6 +246,10 @@ function App() {
                 )}
 
                 {tab === "history" && <HistoryPage />}
+
+                {tab === "settings" && (
+                    <SettingsPage onSaved={(s) => setDefaultDir(s.downloadDir)} />
+                )}
             </main>
 
             {toast && (

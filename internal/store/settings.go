@@ -1,0 +1,79 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+
+	"github.com/go-faster/errors"
+	"github.com/iyear/tdl/core/storage"
+)
+
+// SettingsKey 是设置项在 bbolt 里的键。
+const SettingsKey = "app.settings"
+
+// Settings 是用户可调整的运行期设置。
+//
+// 这几个值都会直接改变下载行为，所以每次启动都要读出来覆盖环境变量默认值，
+// 保证「界面上改过的」优先于「启动参数」。
+type Settings struct {
+	// DownloadDir 默认下载目录。
+	DownloadDir string `json:"downloadDir"`
+	// Threads 单文件并发分片数。
+	Threads int `json:"threads"`
+	// FileLimit 同时下载的文件数。
+	FileLimit int `json:"fileLimit"`
+	// SpeedLimitKBps 全局限速（KB/s），0 表示不限速。
+	SpeedLimitKBps int `json:"speedLimitKBps"`
+	// SubfolderByChat 是否按会话名建子目录。
+	SubfolderByChat bool `json:"subfolderByChat"`
+}
+
+// SettingsStore 是设置的读写接口，便于用假实现做测试。
+type SettingsStore interface {
+	Get(ctx context.Context, key string) ([]byte, error)
+	Set(ctx context.Context, key string, value []byte) error
+}
+
+// LoadSettings 读取设置；没有保存过时返回 def。
+func LoadSettings(ctx context.Context, s SettingsStore, def Settings) (Settings, error) {
+	raw, err := s.Get(ctx, SettingsKey)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return def, nil
+		}
+		return def, errors.Wrap(err, "read settings")
+	}
+
+	var out Settings
+	if err = json.Unmarshal(raw, &out); err != nil {
+		// 数据损坏时退回默认值，不让一个坏 JSON 卡住整个应用启动。
+		return def, nil
+	}
+	out.normalize(def)
+	return out, nil
+}
+
+// SaveSettings 持久化设置。
+func SaveSettings(ctx context.Context, s SettingsStore, v Settings) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return errors.Wrap(err, "marshal settings")
+	}
+	return s.Set(ctx, SettingsKey, raw)
+}
+
+// normalize 给缺失/越界的字段补默认值，避免旧版本设置文件把新版本带崩。
+func (s *Settings) normalize(def Settings) {
+	if s.DownloadDir == "" {
+		s.DownloadDir = def.DownloadDir
+	}
+	if s.Threads <= 0 || s.Threads > 32 {
+		s.Threads = def.Threads
+	}
+	if s.FileLimit <= 0 || s.FileLimit > 32 {
+		s.FileLimit = def.FileLimit
+	}
+	if s.SpeedLimitKBps < 0 {
+		s.SpeedLimitKBps = 0
+	}
+}

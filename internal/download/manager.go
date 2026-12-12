@@ -171,6 +171,11 @@ type Manager struct {
 	lastPartialSave map[string]time.Time
 	// activeTmp 记录正在下载的临时文件，用于把「进行中」从「可续传」列表里排除。
 	activeTmp map[string]struct{}
+
+	// cfgMu 保护运行期可调整的下载参数（分片数、同时文件数、限速、目录规则）。
+	cfgMu        sync.RWMutex
+	speed        *rateLimiter
+	subfolder    bool
 }
 
 // Options 是 Manager 的构造参数。
@@ -215,7 +220,58 @@ func NewManager(opts Options) *Manager {
 		fileSpeed:          make(map[string]map[string]float64),
 		lastPartialSave:    make(map[string]time.Time),
 		activeTmp:          make(map[string]struct{}),
+		speed:              newRateLimiter(0),
 	}
+}
+
+// SetConcurrency 调整单文件分片数与同时下载的文件数（对之后发起的下载生效）。
+func (m *Manager) SetConcurrency(threads, limit int) {
+	if threads <= 0 {
+		threads = 1
+	}
+	if limit <= 0 {
+		limit = 1
+	}
+	m.cfgMu.Lock()
+	m.threads = threads
+	m.limit = limit
+	m.cfgMu.Unlock()
+}
+
+// SetSpeedLimit 设置全局下载限速，bytesPerSec <= 0 表示不限速。
+func (m *Manager) SetSpeedLimit(bytesPerSec int64) {
+	m.cfgMu.Lock()
+	speed := m.speed
+	m.cfgMu.Unlock()
+	speed.SetLimit(bytesPerSec)
+}
+
+// SetSubfolderByChat 设置是否按会话名在下载目录下建子目录。
+func (m *Manager) SetSubfolderByChat(on bool) {
+	m.cfgMu.Lock()
+	m.subfolder = on
+	m.cfgMu.Unlock()
+}
+
+// concurrency 读取当前并发配置。
+func (m *Manager) concurrency() (threads, limit int) {
+	m.cfgMu.RLock()
+	defer m.cfgMu.RUnlock()
+	return m.threads, m.limit
+}
+
+// subfolderByChat 读取「按会话建子目录」开关。
+func (m *Manager) subfolderByChat() bool {
+	m.cfgMu.RLock()
+	defer m.cfgMu.RUnlock()
+	return m.subfolder
+}
+
+// limiter 返回限速器（可能为 nil）。
+func (m *Manager) limiter() *rateLimiter {
+	m.cfgMu.RLock()
+	defer m.cfgMu.RUnlock()
+	return m.speed
 }
 
 // SetPool 更新连接池（登录后池才可用）。
@@ -592,8 +648,26 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec) *El
 
 		var finalPath string
 		var f *os.File
+		targetDir := task.Dir
+		if m.subfolderByChat() {
+			targetDir = filepath.Join(task.Dir, SubfolderName(item.ChatName, item.ChatID))
+			if err := os.MkdirAll(targetDir, 0o755); err != nil {
+				reason := "无法创建会话目录：" + apperr.MessageOf(err)
+				m.onFileProgress(task.ID, FileProgress{
+					TaskID:    task.ID,
+					ChatID:    item.ChatID,
+					MessageID: item.MessageID,
+					Name:      saveName,
+					Status:    StatusFailed,
+					Error:     reason,
+				})
+				m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
+					media.Name, saveName, targetDir, media.Size, StatusFailed, reason)
+				return nil
+			}
+		}
 		for attempt := 0; attempt < 1000; attempt++ {
-			finalPath = UniquePath(task.Dir, saveName)
+			finalPath = UniquePath(targetDir, saveName)
 			tmpPath := finalPath + TempExt
 			f, err = os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 			if err == nil {
@@ -709,7 +783,8 @@ func (m *Manager) prepareResume(task *Task, item ItemSpec, media *tmedia.Media,
 func (m *Manager) exec(ctx context.Context, pool dcpool.Pool, taskID string,
 	elems []*Elem, progress *Progress) error {
 	g, gctx := errgroup.WithContext(ctx)
-	sem := make(chan struct{}, m.limit)
+	_, fileLimit := m.concurrency()
+	sem := make(chan struct{}, fileLimit)
 
 	for _, e := range elems {
 		e := e
@@ -753,7 +828,12 @@ func (m *Manager) fetchOne(ctx context.Context, pool dcpool.Pool, taskID string,
 			}
 		}
 
-		src := newChunkSource(pool, e.Media.DC, e.Media.InputFileLoc)
+		var src chunkReader = newChunkSource(pool, e.Media.DC, e.Media.InputFileLoc)
+		if limiter := m.limiter(); limiter != nil {
+			// 全局限速：每个分片写盘前按额度等待，多个 worker 共享同一上限。
+			src = &throttledSource{src: src, limiter: limiter}
+		}
+
 		written, err := fetchFile(ctx, src, e.Handle, e.Media.Size, start,
 			m.fileThreads(e.Media.Size), func(n int64) {
 				progress.OnDownload(e, downloader.ProgressState{
@@ -797,7 +877,7 @@ func (m *Manager) fetchOne(ctx context.Context, pool dcpool.Pool, taskID string,
 
 // fileThreads 按文件大小决定单文件并发分片数。
 func (m *Manager) fileThreads(size int64) int {
-	threads := m.threads
+	threads, _ := m.concurrency()
 	parts := int((size + ChunkSize - 1) / ChunkSize)
 	if parts < 1 {
 		return 1
@@ -1057,6 +1137,57 @@ func failedItems(files []FileProgress, byKey map[string]ItemSpec) []ItemSpec {
 		}
 	}
 	return retry
+}
+
+// RetryFile 只重试任务里的一个文件（按会话 + 消息 ID 定位）。
+func (m *Manager) RetryFile(ctx context.Context, taskID string, chatID int64, messageID int) (string, error) {
+	m.mu.RLock()
+	task := m.tasks[taskID]
+	if task == nil {
+		m.mu.RUnlock()
+		return "", apperr.New(apperr.CodeNotFound, "任务不存在")
+	}
+	dir, status := task.Dir, task.Status
+	var target *ItemSpec
+	for i := range task.Items {
+		if task.Items[i].ChatID == chatID && task.Items[i].MessageID == messageID {
+			it := task.Items[i]
+			target = &it
+			break
+		}
+	}
+	m.mu.RUnlock()
+
+	if target == nil {
+		return "", apperr.New(apperr.CodeNotFound, "任务里没有这个文件")
+	}
+	if status == TaskRunning || status == TaskPending {
+		return "", apperr.New(apperr.CodeBusy, "任务还在进行中，请等待结束或先取消")
+	}
+	return m.enqueue(dir, []ItemSpec{*target}, nil), nil
+}
+
+// ClearFinished 移除所有已结束（完成 / 失败 / 取消）的任务。
+func (m *Manager) ClearFinished() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	removed := 0
+	kept := m.order[:0]
+	for _, id := range m.order {
+		task := m.tasks[id]
+		if task != nil && (task.Status == TaskRunning || task.Status == TaskPending) {
+			kept = append(kept, id)
+			continue
+		}
+		delete(m.tasks, id)
+		delete(m.snapshotDownloaded, id)
+		delete(m.fileSpeed, id)
+		delete(m.lastPartialSave, id)
+		removed++
+	}
+	m.order = kept
+	return removed
 }
 
 // finalize 关闭文件句柄，保留完整文件并删除不完整临时文件。

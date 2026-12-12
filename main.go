@@ -70,6 +70,15 @@ func main() {
 		Limit:   cfg.Limit,
 	})
 
+	// 设置服务：读已保存的设置并立即作用到下载管理器。
+	settingsService := service.NewSettingsService(kv, dlManager, store.Settings{
+		DownloadDir:     cfg.DownloadDir,
+		Threads:         cfg.Threads,
+		FileLimit:       cfg.Limit,
+		SpeedLimitKBps:  0,
+		SubfolderByChat: false,
+	})
+
 	// 对话框服务需要 Wails 应用实例，构造后再注入。
 	dialogService := service.NewDialogService(nil)
 
@@ -82,6 +91,7 @@ func main() {
 			application.NewService(service.NewDownloadService(dlManager, history)),
 			application.NewService(service.NewBatchService(tgClient, dlManager)),
 			application.NewService(service.NewHistoryService(history)),
+			application.NewService(settingsService),
 			application.NewService(dialogService),
 		},
 		Assets: application.AssetOptions{

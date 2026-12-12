@@ -7,18 +7,21 @@ import * as DialogService from "./dialogservice.js";
 import * as DownloadService from "./downloadservice.js";
 import * as HistoryService from "./historyservice.js";
 import * as LoginService from "./loginservice.js";
+import * as SettingsService from "./settingsservice.js";
 export {
     BatchService,
     ChatService,
     DialogService,
     DownloadService,
     HistoryService,
-    LoginService
+    LoginService,
+    SettingsService
 };
 
 export type {
     BatchPreview,
     BatchResult,
     DownloadPayload,
-    ErrorPayload
+    ErrorPayload,
+    ExportResult
 } from "./models.js";

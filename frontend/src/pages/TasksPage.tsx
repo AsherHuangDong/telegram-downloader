@@ -85,6 +85,27 @@ export function TasksPage({
         }
     };
 
+    const retryFile = async (taskId: string, chatId: number, messageId: number) => {
+        try {
+            await downloads.retryFile(taskId, chatId, messageId);
+            onRefresh();
+        } catch (err) {
+            setError(errorMessage(err));
+        }
+    };
+
+    const clearFinished = async () => {
+        try {
+            const n = await downloads.clearFinished();
+            if (n === 0) {
+                setError("没有可清理的已结束任务");
+            }
+            onRefresh();
+        } catch (err) {
+            setError(errorMessage(err));
+        }
+    };
+
     const openDirectory = async (dir: string) => {
         try {
             await dialogs.openDirectory(dir);
@@ -97,9 +118,18 @@ export function TasksPage({
         <div className="page tasks-page">
             <div className="page-header">
                 <h2>下载任务</h2>
-                <button className="btn btn-ghost" onClick={onRefresh}>
-                    刷新
-                </button>
+                <div className="header-actions">
+                    <button
+                        className="btn btn-ghost"
+                        disabled={!tasks.some((t) => !["running", "pending"].includes(t.status))}
+                        onClick={clearFinished}
+                    >
+                        清理已结束
+                    </button>
+                    <button className="btn btn-ghost" onClick={onRefresh}>
+                        刷新
+                    </button>
+                </div>
             </div>
 
             {error && <div className="alert alert-error">{error}</div>}
@@ -282,12 +312,28 @@ export function TasksPage({
                                                     <span>{file.name}</span>
                                                 </div>
                                                 {finished && (
-                                                    <button
-                                                        className="btn btn-ghost btn-sm"
-                                                        onClick={() => openDirectory(task.dir)}
-                                                    >
-                                                        📁 打开目录
-                                                    </button>
+                                                    <div className="task-actions">
+                                                        {file.status === "failed" && (
+                                                            <button
+                                                                className="btn btn-ghost btn-sm"
+                                                                onClick={() =>
+                                                                    retryFile(
+                                                                        task.id,
+                                                                        file.chatId,
+                                                                        file.messageId
+                                                                    )
+                                                                }
+                                                            >
+                                                                重试此文件
+                                                            </button>
+                                                        )}
+                                                        <button
+                                                            className="btn btn-ghost btn-sm"
+                                                            onClick={() => openDirectory(task.dir)}
+                                                        >
+                                                            📁 打开目录
+                                                        </button>
+                                                    </div>
                                                 )}
                                             </div>
                                             <div className="progress-bar progress-bar-file">

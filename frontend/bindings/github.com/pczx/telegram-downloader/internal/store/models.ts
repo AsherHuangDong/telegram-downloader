@@ -60,3 +60,36 @@ export interface HistoryRecord {
      */
     "createdAt": string;
 }
+
+/**
+ * Settings 是用户可调整的运行期设置。
+ * 
+ * 这几个值都会直接改变下载行为，所以每次启动都要读出来覆盖环境变量默认值，
+ * 保证「界面上改过的」优先于「启动参数」。
+ */
+export interface Settings {
+    /**
+     * DownloadDir 默认下载目录。
+     */
+    "downloadDir": string;
+
+    /**
+     * Threads 单文件并发分片数。
+     */
+    "threads": number;
+
+    /**
+     * FileLimit 同时下载的文件数。
+     */
+    "fileLimit": number;
+
+    /**
+     * SpeedLimitKBps 全局限速（KB/s），0 表示不限速。
+     */
+    "speedLimitKBps": number;
+
+    /**
+     * SubfolderByChat 是否按会话名建子目录。
+     */
+    "subfolderByChat": boolean;
+}

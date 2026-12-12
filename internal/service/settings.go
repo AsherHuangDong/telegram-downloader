@@ -1,0 +1,107 @@
+package service
+
+import (
+	"context"
+	"os"
+	"sync"
+
+	"github.com/pczx/telegram-downloader/internal/apperr"
+	"github.com/pczx/telegram-downloader/internal/download"
+	"github.com/pczx/telegram-downloader/internal/store"
+)
+
+// 设置的合法区间，前后端共用同一套边界，避免界面能填后端不接受的值。
+const (
+	MinThreads      = 1
+	MaxThreads      = 16
+	MinFileLimit    = 1
+	MaxFileLimit    = 8
+	MaxSpeedLimitKB = 102400 // 100 MB/s，再高没有实际意义
+)
+
+// SettingsService 管理用户设置。
+type SettingsService struct {
+	mu       sync.RWMutex
+	current  store.Settings
+	defaults store.Settings
+	kv       *store.KV
+	manager  *download.Manager
+}
+
+// NewSettingsService 创建设置服务，并在构造时读取已保存的设置。
+func NewSettingsService(kv *store.KV, manager *download.Manager, defaults store.Settings) *SettingsService {
+	s := &SettingsService{
+		kv:       kv,
+		manager:  manager,
+		defaults: defaults,
+		current:  defaults,
+	}
+	if kv != nil {
+		loaded, err := store.LoadSettings(context.Background(), kv, defaults)
+		if err == nil {
+			s.current = loaded
+		}
+	}
+	s.apply(s.current)
+	return s
+}
+
+// Get 返回当前设置。
+func (s *SettingsService) Get() store.Settings {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.current
+}
+
+// Update 校验并保存设置，随后立即作用到下载管理器。
+func (s *SettingsService) Update(next store.Settings) (store.Settings, *ErrorPayload) {
+	if err := validateSettings(next); err != nil {
+		return store.Settings{}, ptr(Failure(err))
+	}
+	if err := os.MkdirAll(next.DownloadDir, 0o755); err != nil {
+		return store.Settings{}, ptr(Failuref(apperr.CodeIO, "下载目录不可用："+err.Error()))
+	}
+	if s.kv != nil {
+		if err := store.SaveSettings(context.Background(), s.kv, next); err != nil {
+			return store.Settings{}, ptr(Failuref(apperr.CodeStorage, "保存设置失败"))
+		}
+	}
+
+	s.mu.Lock()
+	s.current = next
+	s.mu.Unlock()
+
+	s.apply(next)
+	return next, nil
+}
+
+// Reset 恢复默认设置并持久化。
+func (s *SettingsService) Reset() (store.Settings, *ErrorPayload) {
+	return s.Update(s.defaults)
+}
+
+// apply 把设置作用到下载管理器。
+func (s *SettingsService) apply(v store.Settings) {
+	if s.manager == nil {
+		return
+	}
+	s.manager.SetConcurrency(v.Threads, v.FileLimit)
+	s.manager.SetSpeedLimit(int64(v.SpeedLimitKBps) * 1024)
+	s.manager.SetSubfolderByChat(v.SubfolderByChat)
+}
+
+func validateSettings(v store.Settings) error {
+	if v.DownloadDir == "" {
+		return apperr.New(apperr.CodeInvalidArgument, "下载目录不能为空")
+	}
+	if v.Threads < MinThreads || v.Threads > MaxThreads {
+		return apperr.New(apperr.CodeInvalidArgument, "单文件分片数需在 1~16 之间")
+	}
+	if v.FileLimit < MinFileLimit || v.FileLimit > MaxFileLimit {
+		return apperr.New(apperr.CodeInvalidArgument, "同时下载文件数需在 1~8 之间")
+	}
+	if v.SpeedLimitKBps < 0 || v.SpeedLimitKBps > MaxSpeedLimitKB {
+		return apperr.New(apperr.CodeInvalidArgument, "限速需在 0~102400 KB/s 之间")
+	}
+	return nil
+}

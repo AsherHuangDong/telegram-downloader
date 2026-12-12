@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/go-faster/errors"
@@ -188,6 +189,35 @@ type HistoryQuery struct {
 	Offset int
 	// Status 按状态过滤，空表示不过滤。
 	Status string
+	// Keyword 关键词，对文件名 / 落盘名 / 会话名做模糊匹配，空表示不过滤。
+	Keyword string
+	// NoLimit 为 true 时不做单次查询条数上限裁剪，用于导出一类的全量读取。
+	NoLimit bool
+}
+
+// where 把过滤条件拼成 WHERE 子句与参数。
+//
+// List 与 Count 必须用同一套条件，否则「加载更多」会在翻到末尾时提前停住。
+func (q HistoryQuery) where() (string, []any) {
+	conds := make([]string, 0, 2)
+	args := make([]any, 0, 2)
+
+	if q.Status != "" {
+		conds = append(conds, "status = ?")
+		args = append(args, q.Status)
+	}
+	if kw := strings.TrimSpace(q.Keyword); kw != "" {
+		// LIKE 的通配符要转义，否则用户搜 "%" 会命中全部记录。
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(kw)
+		pattern := "%" + escaped + "%"
+		conds = append(conds,
+			`(file_name LIKE ? ESCAPE '\' OR saved_as LIKE ? ESCAPE '\' OR chat_name LIKE ? ESCAPE '\')`)
+		args = append(args, pattern, pattern, pattern)
+	}
+	if len(conds) == 0 {
+		return "", args
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
 }
 
 // List 按时间倒序返回历史记录。
@@ -196,20 +226,18 @@ func (h *History) List(ctx context.Context, q HistoryQuery) ([]HistoryRecord, er
 	if limit <= 0 {
 		limit = 100
 	}
-	if limit > 1000 {
+	if !q.NoLimit && limit > 1000 {
 		limit = 1000
 	}
+	if q.Offset < 0 {
+		q.Offset = 0
+	}
 
+	where, filterArgs := q.where()
 	query := `
 SELECT id, chat_id, chat_name, message_id, file_name, saved_as, path, size, status, error, created_at
-FROM download_history`
-	args := make([]any, 0, 3)
-	if q.Status != "" {
-		query += ` WHERE status = ?`
-		args = append(args, q.Status)
-	}
-	query += ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
-	args = append(args, limit, q.Offset)
+FROM download_history` + where + ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+	args := append(filterArgs, limit, q.Offset)
 
 	rows, err := h.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -243,6 +271,17 @@ FROM download_history`
 func (h *History) Count(ctx context.Context) (int64, error) {
 	var n int64
 	if err := h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM download_history`).Scan(&n); err != nil {
+		return 0, errors.Wrap(err, "count history")
+	}
+	return n, nil
+}
+
+// CountQuery 返回符合过滤条件的记录总数。
+func (h *History) CountQuery(ctx context.Context, q HistoryQuery) (int64, error) {
+	where, args := q.where()
+	var n int64
+	if err := h.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM download_history`+where, args...).Scan(&n); err != nil {
 		return 0, errors.Wrap(err, "count history")
 	}
 	return n, nil

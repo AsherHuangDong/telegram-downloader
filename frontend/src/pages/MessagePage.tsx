@@ -12,11 +12,14 @@ interface Selection {
 
 export function MessagePage({
     chat,
+    defaultDir,
     onBack,
     onStartDownload,
     onStartChat,
 }: {
     chat: Chat;
+    /** defaultDir 来自设置页的默认下载目录。 */
+    defaultDir: string;
     onBack: () => void;
     onStartDownload: (dir: string, items: ItemSpec[]) => Promise<void>;
     onStartChat: (chatName: string, dir: string, kind: string, limit: number) => Promise<void>;
@@ -28,7 +31,7 @@ export function MessagePage({
     const [error, setError] = useState("");
     const [onlyMedia, setOnlyMedia] = useState(true);
     const [selection, setSelection] = useState<Record<number, Selection>>({});
-    const [dir, setDir] = useState("");
+    const [dir, setDir] = useState(defaultDir);
     const [starting, setStarting] = useState(false);
     const [kind, setKind] = useState("all");
     const [bulkLoading, setBulkLoading] = useState(false);
@@ -69,6 +72,37 @@ export function MessagePage({
         () => Object.values(selection),
         [selection]
     );
+
+    // 当前页里所有含媒体的消息，用于「本页全选」。
+    const pageMediaIds = useMemo(
+        () => messages.filter((m) => m.hasMedia && m.media).map((m) => m.id),
+        [messages]
+    );
+
+    const allPageSelected =
+        pageMediaIds.length > 0 && pageMediaIds.every((id) => selection[id]);
+
+    const toggleAllPage = () => {
+        setSelection((prev) => {
+            if (allPageSelected) {
+                const next = {...prev};
+                pageMediaIds.forEach((id) => delete next[id]);
+                return next;
+            }
+            const next = {...prev};
+            messages.forEach((msg) => {
+                if (!msg.hasMedia || !msg.media || next[msg.id]) {
+                    return;
+                }
+                next[msg.id] = {
+                    messageId: msg.id,
+                    originalName: msg.media.name,
+                    customName: "",
+                };
+            });
+            return next;
+        });
+    };
 
     const toggle = (msg: Message) => {
         if (!msg.hasMedia || !msg.media) {
@@ -346,6 +380,21 @@ export function MessagePage({
                     <span className="selected-count">
                         已选 {selected.length} 个文件
                     </span>
+                    <button
+                        className="btn btn-ghost btn-sm"
+                        disabled={pageMediaIds.length === 0}
+                        onClick={toggleAllPage}
+                    >
+                        {allPageSelected ? "取消本页全选" : "本页全选"}
+                    </button>
+                    {selected.length > 0 && (
+                        <button
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => setSelection({})}
+                        >
+                            清空选择
+                        </button>
+                    )}
                     <button className="btn btn-ghost" onClick={pickDir}>
                         {dir ? "更换目录" : "选择下载目录"}
                     </button>

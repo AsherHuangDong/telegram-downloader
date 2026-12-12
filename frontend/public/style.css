@@ -957,6 +957,99 @@ body {
     gap: 4px;
 }
 
+/* 历史页筛选条：关键词输入框自适应，下拉与按钮保持自然宽度。
+   .input 默认 width:100%，在 flex 行里会被撑成整行，这里必须显式收窄。 */
+.history-filters {
+    align-items: center;
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.history-filters .input {
+    width: auto;
+}
+
+.history-filters .input:first-child {
+    flex: 1 1 auto;
+    min-width: 120px;
+}
+
+.history-filters select.input {
+    flex: 0 0 auto;
+    width: 132px;
+}
+
+.history-filters .btn {
+    flex: 0 0 auto;
+}
+
+/* ---------- 设置页 ---------- */
+
+.settings-card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    max-width: 780px;
+    padding: 4px 16px;
+}
+
+.settings-row {
+    align-items: center;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    gap: 16px;
+    padding: 14px 0;
+}
+
+.settings-row:last-child {
+    border-bottom: none;
+}
+
+.settings-label {
+    flex: 1;
+    font-size: 13px;
+    min-width: 0;
+}
+
+.settings-hint {
+    color: var(--text-dim);
+    font-size: 11px;
+    margin-top: 3px;
+}
+
+.settings-control {
+    align-items: center;
+    display: flex;
+    flex-shrink: 0;
+    gap: 8px;
+}
+
+.settings-control-wide {
+    width: 380px;
+}
+
+.settings-control-wide .input {
+    flex: 1;
+    min-width: 0;
+}
+
+.input-num {
+    width: 92px;
+}
+
+/* 成功类提示，与 .alert-error 对应。 */
+.alert-ok {
+    background: rgba(46, 160, 67, 0.12);
+    border: 1px solid rgba(46, 160, 67, 0.35);
+    border-radius: var(--radius);
+    color: #7ee2a0;
+    font-size: 12px;
+    margin-bottom: 10px;
+    padding: 8px 12px;
+}
+
 /* ---------- Toast ---------- */
 
 .toast {

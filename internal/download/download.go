@@ -483,6 +483,29 @@ func ResolveSaveName(original, custom string, messageID int) string {
 	return base
 }
 
+// SubfolderName 生成「按会话建子目录」时使用的目录名。
+//
+// 优先用会话名（清理掉非法字符），会话名为空或清理后只剩占位下划线时
+// 回退到 chat_<id>，保证同一会话的文件稳定落在同一个子目录里。
+func SubfolderName(chatName string, chatID int64) string {
+	fallback := "chat_" + strconv.FormatInt(chatID, 10)
+
+	name := SanitizeFileName(strings.TrimSpace(chatName))
+	// SanitizeFileName 会把非法字符替换成下划线，全是非法字符的会话名
+	// 会变成 "___" 这种没意义的名字，这时用 chat_<id> 更好认。
+	if strings.Trim(name, "_") == "" {
+		return fallback
+	}
+	// 子目录名过长在 Windows 上会撞 260 字符路径限制，截断到 60 字符。
+	if len(name) > 60 {
+		name = strings.TrimSpace(name[:60])
+	}
+	if strings.Trim(name, "_") == "" {
+		return fallback
+	}
+	return name
+}
+
 // UniquePath 为目标文件生成不冲突的路径。
 //
 // 同名文件已存在时追加 " (1)"、" (2)"，避免静默覆盖用户已有文件。

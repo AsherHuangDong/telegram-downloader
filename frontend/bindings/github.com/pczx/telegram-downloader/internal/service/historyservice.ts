@@ -26,10 +26,10 @@ export function Clear(): $CancellablePromise<$models.ErrorPayload | null> {
 }
 
 /**
- * Count 返回历史记录总数。
+ * Count 返回历史记录总数（带同样的过滤条件）。
  */
-export function Count(): $CancellablePromise<[number, $models.ErrorPayload | null]> {
-    return $Call.ByID(1760562583);
+export function Count(status: string, keyword: string): $CancellablePromise<[number, $models.ErrorPayload | null]> {
+    return $Call.ByID(1760562583, status, keyword);
 }
 
 /**
@@ -40,8 +40,17 @@ export function Delete(id: number): $CancellablePromise<$models.ErrorPayload | n
 }
 
 /**
+ * Export 把当前过滤条件下的历史记录导出为 CSV。
+ * 
+ * 编码用 UTF-8 BOM：Excel 打开中文 CSV 不加 BOM 会乱码。
+ */
+export function Export(status: string, keyword: string): $CancellablePromise<[$models.ExportResult, $models.ErrorPayload | null]> {
+    return $Call.ByID(2176915006, status, keyword);
+}
+
+/**
  * List 分页返回下载历史。
  */
-export function List(offset: number, limit: number, status: string): $CancellablePromise<[store$0.HistoryRecord[] | null, $models.ErrorPayload | null]> {
-    return $Call.ByID(2096349184, offset, limit, status);
+export function List(offset: number, limit: number, status: string, keyword: string): $CancellablePromise<[store$0.HistoryRecord[] | null, $models.ErrorPayload | null]> {
+    return $Call.ByID(2096349184, offset, limit, status, keyword);
 }

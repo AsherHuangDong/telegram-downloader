@@ -2,10 +2,13 @@ package service
 
 import (
 	"context"
+	"encoding/csv"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
@@ -82,6 +85,20 @@ func (s *DownloadService) RetryFailed(taskID string) (string, *ErrorPayload) {
 	return newID, nil
 }
 
+// RetryFile 只重试任务里的单个文件，返回新任务 ID。
+func (s *DownloadService) RetryFile(taskID string, chatID int64, messageID int) (string, *ErrorPayload) {
+	newID, err := s.manager.RetryFile(context.Background(), taskID, chatID, messageID)
+	if err != nil {
+		return "", ptr(Failure(err))
+	}
+	return newID, nil
+}
+
+// ClearFinished 清理所有已结束的任务，返回清理数量。
+func (s *DownloadService) ClearFinished() int {
+	return s.manager.ClearFinished()
+}
+
 // Remove 移除一个已结束的任务。
 func (s *DownloadService) Remove(taskID string) *ErrorPayload {
 	if err := s.manager.Remove(taskID); err != nil {
@@ -123,11 +140,12 @@ func NewHistoryService(history *store.History) *HistoryService {
 }
 
 // List 分页返回下载历史。
-func (s *HistoryService) List(offset int, limit int, status string) ([]store.HistoryRecord, *ErrorPayload) {
+func (s *HistoryService) List(offset int, limit int, status string, keyword string) ([]store.HistoryRecord, *ErrorPayload) {
 	recs, err := s.history.List(context.Background(), store.HistoryQuery{
-		Offset: offset,
-		Limit:  limit,
-		Status: status,
+		Offset:  offset,
+		Limit:   limit,
+		Status:  status,
+		Keyword: keyword,
 	})
 	if err != nil {
 		return nil, ptr(Failure(err))
@@ -135,13 +153,94 @@ func (s *HistoryService) List(offset int, limit int, status string) ([]store.His
 	return recs, nil
 }
 
-// Count 返回历史记录总数。
-func (s *HistoryService) Count() (int64, *ErrorPayload) {
-	n, err := s.history.Count(context.Background())
+// Count 返回历史记录总数（带同样的过滤条件）。
+func (s *HistoryService) Count(status string, keyword string) (int64, *ErrorPayload) {
+	n, err := s.history.CountQuery(context.Background(), store.HistoryQuery{
+		Status:  status,
+		Keyword: keyword,
+	})
 	if err != nil {
 		return 0, ptr(Failure(err))
 	}
 	return n, nil
+}
+
+// ExportResult 是导出 CSV 的结果。
+type ExportResult struct {
+	// Path 导出文件的绝对路径。
+	Path string `json:"path"`
+	// Count 实际写入的记录条数。
+	Count int `json:"count"`
+}
+
+// Export 把当前过滤条件下的历史记录导出为 CSV。
+//
+// 编码用 UTF-8 BOM：Excel 打开中文 CSV 不加 BOM 会乱码。
+func (s *HistoryService) Export(status string, keyword string) (ExportResult, *ErrorPayload) {
+	recs, err := s.history.List(context.Background(), store.HistoryQuery{
+		Limit:   100000,
+		NoLimit: true,
+		Status:  status,
+		Keyword: keyword,
+	})
+	if err != nil {
+		return ExportResult{}, ptr(Failure(err))
+	}
+	if len(recs) == 0 {
+		return ExportResult{}, ptr(Failuref(apperr.CodeNotFound, "当前筛选条件下没有可导出的记录"))
+	}
+
+	dir, err := os.UserHomeDir()
+	if err != nil || dir == "" {
+		dir = os.TempDir()
+	}
+	name := "telegram-download-history-" + time.Now().Format("20060102-150405") + ".csv"
+	target := filepath.Join(dir, "Downloads", name)
+	if err = os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		target = filepath.Join(os.TempDir(), name)
+	}
+
+	f, err := os.Create(target)
+	if err != nil {
+		return ExportResult{}, ptr(Failuref(apperr.CodeIO, "无法创建导出文件："+err.Error()))
+	}
+	defer f.Close()
+
+	w := csv.NewWriter(f)
+	if _, err = f.WriteString("\ufeff"); err == nil {
+		_ = w.Write([]string{"会话", "文件名", "落盘名", "路径", "字节数", "状态", "错误", "完成时间"})
+		for _, r := range recs {
+			_ = w.Write([]string{
+				r.ChatName,
+				r.FileName,
+				r.SavedAs,
+				r.Path,
+				strconv.FormatInt(r.Size, 10),
+				statusText(r.Status),
+				r.Error,
+				r.CreatedAt.Local().Format("2006-01-02 15:04:05"),
+			})
+		}
+	}
+	w.Flush()
+	if err = w.Error(); err != nil {
+		return ExportResult{}, ptr(Failuref(apperr.CodeIO, "写入导出文件失败："+err.Error()))
+	}
+	return ExportResult{Path: target, Count: len(recs)}, nil
+}
+
+// statusText 把状态常量翻成中文，导出的表格给人看。
+func statusText(s string) string {
+	switch s {
+	case store.StatusCompleted:
+		return "已完成"
+	case store.StatusFailed:
+		return "失败"
+	case store.StatusCanceled:
+		return "已取消"
+	default:
+		return s
+	}
 }
 
 // Delete 删除一条历史记录。
