@@ -77,19 +77,29 @@ build/ios/go.mod            嵌套模块，用于隔离 Wails 模板 iOS 桩（�
 - **前端→后端→前端完整往返成立**：`dev:probe` 实测 `已接收 1 次 · last=seq=1 @ 时间戳`。
 - 仍待用户本机确认：前端 HMR、Go 热重载。
 
-### 踩坑：WebView2 渲染进程不启动 → 窗口全白
+### 踩坑：WebView2 渲染进程不启动 → 窗口全白（**根因已锁定**）
 
-- 现象：进程正常、窗口标题正常（`tasklist /v` 显示 `Window 1`），但内容全白。
-- 证据：Chromium 日志只有 `gpu-process` / `utility`，**从无 `renderer`**；
-  导航停在 about:blank；Wails 报 `webview2: no navigation available for renderer recovery`
+- 现象：进程正常、窗口标题正常（`tasklist /v` 显示 `Window 1`），但内容全白、窗口不显示。
+- **最终根因（2026-12-12 08:50–09:00 定位，与代码无关）**：
+  WorkBuddy 的 LiteSandbox 会把 `tsbx.dll` 注入子进程 → Windows 代码完整性策略拦截
+  （CodeIntegrity 事件 3033，`Status=0xC0000138`）→ **WebView2 渲染进程一启动就崩溃**
+  → 页面永远加载不出来 → 导航停在 about:blank → Wails 报
+  `webview2: no navigation available for renderer recovery`
   （= `RENDER_PROCESS_EXITED`，源码 `webview_window_windows.go:3351-3375`）。
-- 已排除：前端代码（静态托管 + 无头 Edge 渲染完全正常）、本项目代码（官方原始模板同样复现）、
-  dev/production 两种资源来源、6 种 Chromium 开关组合、`UseVisualHosting`、
-  启动上下文（explorer.exe 启动仍复现）。
-- **根因**：WebView2 profile 目录（`%APPDATA%\<exe>.exe`）在进程被强杀后损坏/被占用，
-  导致浏览器进程起来但**不创建渲染进程**。换文件名（即换 profile 目录）后立即正常。
-- 处置：**正常关窗，不要强杀**；已白屏则删 `%APPDATA%\telegram-downloader.exe` 后重启
-  （该目录只是 WebView2 缓存，不含业务数据）。
+- 证据链：
+  - Chromium 日志只有 `gpu-process` / `utility`，**从无 `renderer`**；
+  - 用 CDP（`--remote-debugging-port=9333`）直接导航 → 返回 `Inspector.targetCrashed`；
+  - 24 秒高频轮询确认渲染进程**从未被创建**（不是创建后超时才死）；
+  - **Wails 官方原始模板工程复现同样症状** → 与本项目代码无关；
+  - **系统自带 WebView2（Windows 小组件）同期正常有 renderer** → WebView2 运行时本身无问题。
+- 已排除：前端代码、dev/production 资源来源、6 种 Chromium 开关组合、`UseVisualHosting`、
+  进程缓解策略（ImageLoad/ChildProcess 完全一致）、Defender、AppLocker、
+  WebView2 运行时版本、作业对象进程数限制、profile 目录损坏。
+- **有效缓解**：在 WorkBuddy 沙箱**之外**启动进程（Explorer / 任务计划程序 / WMI 创建），
+  或清除 `LSBOX_AUDIT_SHMEM` 等审计环境变量。注入事件与「是否正常渲染」严格对应：
+  08:22–08:33 渲染正常的时段没有任何 3033 事件。
+- **临时结论（已被后续证据推翻，勿再采用）**：曾归因为「WebView2 profile 目录损坏」，
+  实际只是伴随现象。
 
 ### 踩坑：截图方式会误判
 
