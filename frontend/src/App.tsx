@@ -173,18 +173,44 @@ function App() {
         {key: "settings", icon: "⚙️", label: "设置"},
     ];
 
-    const tabTitle: Record<Tab, string> = {
-        chats: "会话",
-        tasks: "下载任务",
-        history: "历史记录",
-        tools: "链接与导出",
-        send: "发送与上传",
-        settings: "设置",
-    };
-
-    // 选中抽屉里的条目只切换内容，不收起抽屉；会话页始终在底层。
+    // 抽屉就是左栏：展开即默认选中第一项，右栏直接出内容，不用再点一次。
     const openTab = (next: Tab) => {
         setTab(next);
+    };
+
+    const closeMenu = () => {
+        setMenuOpen(false);
+        setTab("chats");
+    };
+
+    const toggleMenu = () => {
+        if (menuOpen) {
+            closeMenu();
+            return;
+        }
+        setMenuOpen(true);
+        setTab(navItems[0].key);
+    };
+
+    const renderTab = (active: Tab) => {
+        if (active === "tasks") {
+            return <TasksPage tasks={tasks} onRefresh={refreshTasks} />;
+        }
+        if (active === "history") {
+            return <HistoryPage />;
+        }
+        if (active === "tools") {
+            return <LinkPage defaultDir={defaultDir} />;
+        }
+        if (active === "send") {
+            return <SendPage />;
+        }
+        if (active === "settings") {
+            return (
+                <SettingsPage onSaved={(s) => setDefaultDir(s.downloadDir)} />
+            );
+        }
+        return null;
     };
 
     if (checking) {
@@ -208,18 +234,12 @@ function App() {
                         menuOpen ? "rail-btn rail-menu active" : "rail-btn rail-menu"
                     }
                     title="菜单"
-                    onClick={() => setMenuOpen((v) => !v)}
+                    onClick={() => toggleMenu()}
                 >
                     ☰
                 </button>
             </div>
 
-            {menuOpen && (
-                <div
-                    className="drawer-mask"
-                    onClick={() => setMenuOpen(false)}
-                />
-            )}
             {menuOpen && (
                 <aside className="drawer">
                     <div className="drawer-title">Telegram 下载器</div>
@@ -248,7 +268,7 @@ function App() {
                         <button
                             className="btn btn-ghost btn-sm"
                             onClick={() => {
-                                setMenuOpen(false);
+                                closeMenu();
                                 handleLogout();
                             }}
                         >
@@ -259,67 +279,35 @@ function App() {
             )}
 
             <main className="content">
-                {/* 会话页永远是底层，抽屉里选别的只是上面盖一层 */}
-                <div className="chat-layout">
-                    <div className="chat-col list">
-                        <ChatListPage
-                            activeId={chat?.id ?? 0}
-                            onSelect={(next, messageId) => {
-                                setChat(next);
-                                setJumpMessageId(messageId ?? 0);
-                            }}
-                        />
-                    </div>
-                    <div className="chat-col main">
-                        {chat ? (
-                            <MessagePage
-                                chat={chat}
-                                defaultDir={defaultDir}
-                                initialMessageId={jumpMessageId}
-                                onStartDownload={handleStartDownload}
-                                onStartChat={handleStartChat}
+                {menuOpen ? (
+                    /* 抽屉作为左栏，选中的页面就地占满右栏，左右各自滚动 */
+                    <div className="page-pane">{renderTab(tab)}</div>
+                ) : (
+                    <div className="chat-layout">
+                        <div className="chat-col list">
+                            <ChatListPage
+                                activeId={chat?.id ?? 0}
+                                onSelect={(next, messageId) => {
+                                    setChat(next);
+                                    setJumpMessageId(messageId ?? 0);
+                                }}
                             />
-                        ) : (
-                            <div className="chat-empty">
-                                从左侧选择一个会话
-                            </div>
-                        )}
-                    </div>
-                </div>
-
-                {tab !== "chats" && (
-                    <div className={menuOpen ? "overlay-scrim with-drawer" : "overlay-scrim"}>
-                        <section className="overlay-card">
-                            <div className="overlay-head">
-                                <h3>{tabTitle[tab]}</h3>
-                                <button
-                                    className="btn btn-ghost btn-sm"
-                                    onClick={() => setTab("chats")}
-                                >
-                                    关闭
-                                </button>
-                            </div>
-                            <div className="overlay-body">
-                                {tab === "tasks" && (
-                                    <TasksPage
-                                        tasks={tasks}
-                                        onRefresh={refreshTasks}
-                                    />
-                                )}
-                                {tab === "history" && <HistoryPage />}
-                                {tab === "tools" && (
-                                    <LinkPage defaultDir={defaultDir} />
-                                )}
-                                {tab === "send" && <SendPage />}
-                                {tab === "settings" && (
-                                    <SettingsPage
-                                        onSaved={(s) =>
-                                            setDefaultDir(s.downloadDir)
-                                        }
-                                    />
-                                )}
-                            </div>
-                        </section>
+                        </div>
+                        <div className="chat-col main">
+                            {chat ? (
+                                <MessagePage
+                                    chat={chat}
+                                    defaultDir={defaultDir}
+                                    initialMessageId={jumpMessageId}
+                                    onStartDownload={handleStartDownload}
+                                    onStartChat={handleStartChat}
+                                />
+                            ) : (
+                                <div className="chat-empty">
+                                    从左侧选择一个会话
+                                </div>
+                            )}
+                        </div>
                     </div>
                 )}
             </main>
