@@ -544,6 +544,120 @@ body {
     height: 100%;
 }
 
+/* 最左侧窄栏：只放品牌与菜单入口，导航默认收起 */
+.rail {
+    align-items: center;
+    background: var(--bg-elevated);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    gap: 8px;
+    padding: 12px 0;
+    width: 56px;
+}
+
+.rail-btn {
+    align-items: center;
+    background: transparent;
+    border: none;
+    border-radius: 10px;
+    color: var(--text-muted);
+    cursor: pointer;
+    display: flex;
+    font-family: inherit;
+    font-size: 18px;
+    height: 38px;
+    justify-content: center;
+    width: 38px;
+}
+
+.rail-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+}
+
+.rail-brand {
+    background: var(--accent);
+    color: #fff;
+    cursor: default;
+}
+
+.rail-menu.active {
+    background: var(--bg-hover);
+    color: var(--text);
+}
+
+.drawer-mask {
+    background: rgba(0, 0, 0, 0.4);
+    inset: 0;
+    position: fixed;
+    z-index: 40;
+}
+
+.drawer {
+    background: var(--bg-elevated);
+    border-right: 1px solid var(--border);
+    bottom: 0;
+    box-shadow: 0 0 24px rgba(0, 0, 0, 0.45);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    left: 56px;
+    padding: 16px 12px;
+    position: fixed;
+    top: 0;
+    width: 208px;
+    z-index: 41;
+}
+
+.drawer-title {
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 600;
+    padding: 4px 10px 10px;
+}
+
+/* 会话页：左列表 + 右消息（类似微信） */
+.chat-layout {
+    display: flex;
+    height: 100%;
+    overflow: hidden;
+}
+
+.chat-col {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.chat-col.list {
+    border-right: 1px solid var(--border);
+    flex-shrink: 0;
+    width: 340px;
+}
+
+.chat-col.main {
+    flex: 1;
+    min-width: 0;
+}
+
+.chat-col .page {
+    padding: 12px 10px;
+}
+
+.chat-empty {
+    align-items: center;
+    color: var(--text-muted);
+    display: flex;
+    height: 100%;
+    justify-content: center;
+}
+
+.chat-item.active {
+    background: var(--bg-hover);
+}
+
 .sidebar {
     background: var(--bg-elevated);
     border-right: 1px solid var(--border);

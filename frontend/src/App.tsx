@@ -35,6 +35,8 @@ function App() {
     const [loggedIn, setLoggedIn] = useState(false);
     const [checking, setChecking] = useState(true);
     const [tab, setTab] = useState<Tab>("chats");
+    // 左侧菜单默认收起，点 ☰ 才展开。
+    const [menuOpen, setMenuOpen] = useState(false);
     const [chat, setChat] = useState<Chat | null>(null);
     // 从全局搜索结果跳进会话时要定位的消息 ID。
     const [jumpMessageId, setJumpMessageId] = useState(0);
@@ -162,6 +164,20 @@ function App() {
         }
     };
 
+    const navItems: {key: Tab; icon: string; label: string; badge?: number}[] = [
+        {key: "chats", icon: "💬", label: "会话"},
+        {key: "tasks", icon: "📥", label: "下载任务", badge: tasks.length},
+        {key: "history", icon: "🕘", label: "历史记录"},
+        {key: "tools", icon: "🔗", label: "链接与导出"},
+        {key: "send", icon: "📤", label: "发送与上传"},
+        {key: "settings", icon: "⚙️", label: "设置"},
+    ];
+
+    const openTab = (next: Tab) => {
+        setTab(next);
+        setMenuOpen(false);
+    };
+
     if (checking) {
         return <div className="boot">正在启动…</div>;
     }
@@ -174,101 +190,94 @@ function App() {
 
     return (
         <div className="app-shell">
-            <aside className="sidebar">
-                <div className="sidebar-brand">
-                    <span className="brand-mark">⬇</span>
-                    <span className="brand-text">Telegram 下载器</span>
-                </div>
+            <div className="rail">
+                <button className="rail-btn rail-brand" title="Telegram 下载器">
+                    ⬇
+                </button>
+                <button
+                    className={
+                        menuOpen ? "rail-btn rail-menu active" : "rail-btn rail-menu"
+                    }
+                    title="菜单"
+                    onClick={() => setMenuOpen((v) => !v)}
+                >
+                    ☰
+                </button>
+            </div>
 
-                <nav className="sidebar-nav">
-                    <button
-                        className={
-                            tab === "chats" ? "nav-item active" : "nav-item"
-                        }
-                        onClick={() => {
-                            setTab("chats");
-                            setChat(null);
-                        }}
-                    >
-                        💬 会话
-                    </button>
-                    <button
-                        className={
-                            tab === "tasks" ? "nav-item active" : "nav-item"
-                        }
-                        onClick={() => setTab("tasks")}
-                    >
-                        📥 下载任务
-                        {tasks.length > 0 && (
-                            <span className="nav-badge">{tasks.length}</span>
-                        )}
-                    </button>
-                    <button
-                        className={
-                            tab === "history"
-                                ? "nav-item active"
-                                : "nav-item"
-                        }
-                        onClick={() => setTab("history")}
-                    >
-                        🕘 历史记录
-                    </button>
-                    <button
-                        className={
-                            tab === "tools" ? "nav-item active" : "nav-item"
-                        }
-                        onClick={() => setTab("tools")}
-                    >
-                        🔗 链接与导出
-                    </button>
-                    <button
-                        className={
-                            tab === "send" ? "nav-item active" : "nav-item"
-                        }
-                        onClick={() => setTab("send")}
-                    >
-                        📤 发送与上传
-                    </button>
-                    <button
-                        className={
-                            tab === "settings" ? "nav-item active" : "nav-item"
-                        }
-                        onClick={() => setTab("settings")}
-                    >
-                        ⚙️ 设置
-                    </button>
-                </nav>
-
-                <div className="sidebar-footer">
-                    <span className="clock">{clock}</span>
-                    <button className="btn btn-ghost btn-sm" onClick={handleLogout}>
-                        退出登录
-                    </button>
-                </div>
-            </aside>
+            {menuOpen && (
+                <div
+                    className="drawer-mask"
+                    onClick={() => setMenuOpen(false)}
+                />
+            )}
+            {menuOpen && (
+                <aside className="drawer">
+                    <div className="drawer-title">Telegram 下载器</div>
+                    <nav className="sidebar-nav">
+                        {navItems.map((item) => (
+                            <button
+                                key={item.key}
+                                className={
+                                    tab === item.key
+                                        ? "nav-item active"
+                                        : "nav-item"
+                                }
+                                onClick={() => openTab(item.key)}
+                            >
+                                {item.icon} {item.label}
+                                {item.badge ? (
+                                    <span className="nav-badge">
+                                        {item.badge}
+                                    </span>
+                                ) : null}
+                            </button>
+                        ))}
+                    </nav>
+                    <div className="sidebar-footer">
+                        <span className="clock">{clock}</span>
+                        <button
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => {
+                                setMenuOpen(false);
+                                handleLogout();
+                            }}
+                        >
+                            退出登录
+                        </button>
+                    </div>
+                </aside>
+            )}
 
             <main className="content">
-                {tab === "chats" &&
-                    (chat ? (
-                        <MessagePage
-                            chat={chat}
-                            defaultDir={defaultDir}
-                            initialMessageId={jumpMessageId}
-                            onBack={() => {
-                                setChat(null);
-                                setJumpMessageId(0);
-                            }}
-                            onStartDownload={handleStartDownload}
-                            onStartChat={handleStartChat}
-                        />
-                    ) : (
-                        <ChatListPage
-                            onSelect={(next, messageId) => {
-                                setChat(next);
-                                setJumpMessageId(messageId ?? 0);
-                            }}
-                        />
-                    ))}
+                {tab === "chats" && (
+                    <div className="chat-layout">
+                        <div className="chat-col list">
+                            <ChatListPage
+                                activeId={chat?.id ?? 0}
+                                onSelect={(next, messageId) => {
+                                    setChat(next);
+                                    setJumpMessageId(messageId ?? 0);
+                                }}
+                            />
+                        </div>
+                        <div className="chat-col main">
+                            {chat ? (
+                                <MessagePage
+                                    chat={chat}
+                                    defaultDir={defaultDir}
+                                    initialMessageId={jumpMessageId}
+                                    onStartDownload={handleStartDownload}
+                                    onStartChat={handleStartChat}
+                                />
+                            ) : (
+                                <div className="chat-empty">
+                                    从左侧选择一个会话
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                )}
 
                 {tab === "tasks" && (
                     <TasksPage tasks={tasks} onRefresh={refreshTasks} />

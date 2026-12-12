@@ -1,4 +1,4 @@
-// 消息页：浏览会话消息、搜索消息，勾选含媒体的消息加入下载队列。
+﻿// 消息页：浏览会话消息、搜索消息，勾选含媒体的消息加入下载队列。
 import {useEffect, useMemo, useRef, useState} from "react";
 import {batch, chats, dialogs} from "../api";
 import type {
@@ -107,7 +107,6 @@ export function MessagePage({
     chat,
     defaultDir,
     initialMessageId = 0,
-    onBack,
     onStartDownload,
     onStartChat,
 }: {
@@ -116,7 +115,6 @@ export function MessagePage({
     defaultDir: string;
     /** initialMessageId 从搜索结果跳进来时要定位的消息。 */
     initialMessageId?: number;
-    onBack: () => void;
     onStartDownload: (dir: string, items: ItemSpec[]) => Promise<void>;
     onStartChat: (chatName: string, dir: string, kind: string, limit: number) => Promise<void>;
 }) {
@@ -568,9 +566,6 @@ export function MessagePage({
     return (
         <div className="page message-page">
             <div className="page-header">
-                <button className="btn btn-ghost" onClick={onBack}>
-                    ← 返回
-                </button>
                 <div className="header-title">
                     <h2>{chat.title}</h2>
                     {chat.username && (

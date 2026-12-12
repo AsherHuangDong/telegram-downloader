@@ -22,8 +22,10 @@ function stubChat(hit: SearchHit): Chat {
 
 export function ChatListPage({
     onSelect,
+    activeId = 0,
 }: {
     onSelect: (chat: Chat, messageId?: number) => void;
+    activeId?: number;
 }) {
     const [keyword, setKeyword] = useState("");
 
@@ -185,7 +187,11 @@ export function ChatListPage({
                 {items.map((chat) => (
                     <button
                         key={`${chat.type}-${chat.id}`}
-                        className="chat-item"
+                        className={
+                            chat.id === activeId
+                                ? "chat-item active"
+                                : "chat-item"
+                        }
                         onClick={() => onSelect(chat)}
                     >
                         <div
