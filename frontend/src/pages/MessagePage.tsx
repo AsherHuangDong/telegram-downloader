@@ -126,8 +126,8 @@ export function MessagePage({
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState("");
     // filter 同时决定列表显示哪些消息和「整会话下载」的类型：
-    // all=全部消息、media=全部媒体、document=视频/文件、photo=图片。
-    const [filter, setFilter] = useState("media");
+    // all=全部消息（默认）、media=全部媒体、document=视频/文件、photo=图片。
+    const [filter, setFilter] = useState("all");
     const onlyMedia = filter !== "all";
     // 整会话下载只认 all / document / photo，「全部媒体」等价于 all。
     const batchKind = filter === "media" ? "all" : filter;
