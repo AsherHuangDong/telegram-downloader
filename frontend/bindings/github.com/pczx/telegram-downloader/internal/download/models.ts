@@ -92,6 +92,66 @@ export interface ItemSpec {
 }
 
 /**
+ * PartialRecord 是一条未完成下载（断点）记录。
+ */
+export interface PartialRecord {
+    /**
+     * ID 记录 ID。
+     */
+    "id": number;
+
+    /**
+     * ChatID 所属会话 ID。
+     */
+    "chatId": number;
+
+    /**
+     * ChatName 会话名称。
+     */
+    "chatName": string;
+
+    /**
+     * MessageID 源消息 ID。
+     */
+    "messageId": number;
+
+    /**
+     * FileName 原始文件名。
+     */
+    "fileName": string;
+
+    /**
+     * SaveName 计划落盘的文件名。
+     */
+    "saveName": string;
+
+    /**
+     * Dir 下载目录。
+     */
+    "dir": string;
+
+    /**
+     * TmpPath 临时文件路径。
+     */
+    "tmpPath": string;
+
+    /**
+     * Size 文件总字节数。
+     */
+    "size": number;
+
+    /**
+     * Bytes 已连续下载的字节数。
+     */
+    "bytes": number;
+
+    /**
+     * UpdatedAt 最后更新时间。
+     */
+    "updatedAt": string;
+}
+
+/**
  * Task 是一个下载任务。
  */
 export interface Task {
@@ -174,6 +234,16 @@ export interface Task {
      * FinishedAt 完成时间。
      */
     "finishedAt": string;
+
+    /**
+     * Resumed 是否为续传任务。
+     */
+    "resumed": boolean;
+
+    /**
+     * ResumeBytes 续传起点字节数。
+     */
+    "resumeBytes": number;
 }
 
 /**

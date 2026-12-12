@@ -8,5 +8,6 @@ export {
 export type {
     FileProgress,
     ItemSpec,
+    PartialRecord,
     Task
 } from "./models.js";

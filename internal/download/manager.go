@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-faster/errors"
 	"github.com/gotd/td/tg"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/iyear/tdl/core/dcpool"
 	"github.com/iyear/tdl/core/downloader"
@@ -19,6 +20,42 @@ import (
 
 	"github.com/pczx/telegram-downloader/internal/apperr"
 )
+
+// PartialRecord 是一条未完成下载（断点）记录。
+type PartialRecord struct {
+	// ID 记录 ID。
+	ID int64 `json:"id"`
+	// ChatID 所属会话 ID。
+	ChatID int64 `json:"chatId"`
+	// ChatName 会话名称。
+	ChatName string `json:"chatName"`
+	// MessageID 源消息 ID。
+	MessageID int `json:"messageId"`
+	// FileName 原始文件名。
+	FileName string `json:"fileName"`
+	// SaveName 计划落盘的文件名。
+	SaveName string `json:"saveName"`
+	// Dir 下载目录。
+	Dir string `json:"dir"`
+	// TmpPath 临时文件路径。
+	TmpPath string `json:"tmpPath"`
+	// Size 文件总字节数。
+	Size int64 `json:"size"`
+	// Bytes 已连续下载的字节数。
+	Bytes int64 `json:"bytes"`
+	// UpdatedAt 最后更新时间。
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+// PartialStore 持久化断点记录。
+//
+// 由 store 层实现，download 包只负责调用，不关心落库细节。
+type PartialStore interface {
+	SavePartial(ctx context.Context, rec PartialRecord) (int64, error)
+	ListPartials(ctx context.Context) ([]PartialRecord, error)
+	DeletePartial(ctx context.Context, id int64) error
+	DeletePartialByTmp(ctx context.Context, tmpPath string) error
+}
 
 // ItemSpec 描述一个待下载的文件。
 type ItemSpec struct {
@@ -84,8 +121,14 @@ type Task struct {
 	StartedAt time.Time `json:"startedAt"`
 	// FinishedAt 完成时间。
 	FinishedAt time.Time `json:"finishedAt"`
+	// Resumed 是否为续传任务。
+	Resumed bool `json:"resumed"`
+	// ResumeBytes 续传起点字节数。
+	ResumeBytes int64 `json:"resumeBytes"`
 
 	cancel context.CancelFunc
+	// resume 非空表示这是一次续传任务，携带断点信息。
+	resume *PartialRecord
 }
 
 // Resolver 解析消息中的媒体信息。
@@ -111,6 +154,7 @@ type Manager struct {
 	order        []string
 	resolver     Resolver
 	history      HistoryWriter
+	partials     PartialStore
 	pool         dcpool.Pool
 	poolProvider func() dcpool.Pool
 	threads      int
@@ -123,6 +167,10 @@ type Manager struct {
 	snapshotDownloaded map[string]map[string]int64
 	// fileSpeed 记录每个任务每个文件的瞬时速度，用于汇总任务速度。
 	fileSpeed map[string]map[string]float64
+	// lastPartialSave 节流断点落库，避免每个分片都写一次 SQLite。
+	lastPartialSave map[string]time.Time
+	// activeTmp 记录正在下载的临时文件，用于把「进行中」从「可续传」列表里排除。
+	activeTmp map[string]struct{}
 }
 
 // Options 是 Manager 的构造参数。
@@ -131,6 +179,8 @@ type Options struct {
 	Resolver Resolver
 	// History 历史写入器（可为 nil）。
 	History HistoryWriter
+	// Partial 断点记录存储（可为 nil，为 nil 时退化为「中断即丢弃」）。
+	Partial PartialStore
 	// Pool DC 连接池。
 	Pool dcpool.Pool
 	// PoolProvider 在 Telegram 会话连接后获取连接池。
@@ -155,6 +205,7 @@ func NewManager(opts Options) *Manager {
 		tasks:              make(map[string]*Task),
 		resolver:           opts.Resolver,
 		history:            opts.History,
+		partials:           opts.Partial,
 		pool:               opts.Pool,
 		poolProvider:       opts.PoolProvider,
 		threads:            opts.Threads,
@@ -162,6 +213,8 @@ func NewManager(opts Options) *Manager {
 		notify:             opts.Notify,
 		snapshotDownloaded: make(map[string]map[string]int64),
 		fileSpeed:          make(map[string]map[string]float64),
+		lastPartialSave:    make(map[string]time.Time),
+		activeTmp:          make(map[string]struct{}),
 	}
 }
 
@@ -209,6 +262,11 @@ func (m *Manager) Start(ctx context.Context, dir string, items []ItemSpec) (stri
 		return "", apperr.Wrap(apperr.CodeIO, "创建下载目录失败："+dir, err)
 	}
 
+	return m.enqueue(dir, items, nil), nil
+}
+
+// enqueue 创建任务并异步执行。resume 非空表示这是一次续传。
+func (m *Manager) enqueue(dir string, items []ItemSpec, resume *PartialRecord) string {
 	m.mu.Lock()
 	m.seq++
 	taskID := "task-" + strconv.FormatInt(m.seq, 10) + "-" + strconv.FormatInt(time.Now().UnixNano()%100000, 10)
@@ -224,6 +282,11 @@ func (m *Manager) Start(ctx context.Context, dir string, items []ItemSpec) (stri
 		Total:     len(items),
 		CreatedAt: time.Now(),
 		cancel:    cancel,
+		resume:    resume,
+	}
+	if resume != nil {
+		task.Resumed = true
+		task.ResumeBytes = resume.Bytes
 	}
 	for i, item := range items {
 		task.Files[i] = FileProgress{
@@ -234,17 +297,26 @@ func (m *Manager) Start(ctx context.Context, dir string, items []ItemSpec) (stri
 			Status:    StatusPending,
 			ETA:       -1,
 		}
+		if resume != nil {
+			task.Files[i].Downloaded = resume.Bytes
+			task.Files[i].Total = resume.Size
+		}
 	}
 	m.tasks[taskID] = task
 	m.order = append(m.order, taskID)
 	m.snapshotDownloaded[taskID] = make(map[string]int64)
 	m.fileSpeed[taskID] = make(map[string]float64)
+	if resume != nil {
+		key := progressKey(resume.ChatID, resume.MessageID)
+		m.snapshotDownloaded[taskID][key] = resume.Bytes
+		task.DownloadedBytes = resume.Bytes
+	}
 	m.mu.Unlock()
 
 	// 下载在后台进行，不阻塞调用方。
 	go m.run(taskID, runCtx)
 
-	return taskID, nil
+	return taskID
 }
 
 // run 执行下载任务的完整流程。
@@ -307,14 +379,8 @@ func (m *Manager) run(taskID string, runCtx context.Context) {
 		m.onFileProgress(taskID, fp)
 	})
 
-	dl := downloader.New(downloader.Options{
-		Pool:     pool,
-		Threads:  m.threads,
-		Iter:     NewIter(elems),
-		Progress: progress,
-	})
-
-	if err = dl.Download(runCtx, m.limit); err != nil {
+	err = m.exec(runCtx, pool, taskID, elems, progress)
+	if err != nil {
 		status := StatusFailed
 		if runCtx.Err() != nil {
 			status = StatusCanceled
@@ -423,6 +489,33 @@ func (m *Manager) prepare(ctx context.Context, task *Task) ([]*Elem, error) {
 		}
 
 		saveName := ResolveSaveName(media.Name, item.CustomName, item.MessageID)
+
+		// 续传：复用已存在的临时文件，从已连续下载的位置继续。
+		if rec := task.resume; rec != nil &&
+			rec.ChatID == item.ChatID && rec.MessageID == item.MessageID {
+			elem, err := m.prepareResume(task, item, media, rec)
+			if err != nil {
+				m.onFileProgress(task.ID, FileProgress{
+					TaskID:    task.ID,
+					ChatID:    item.ChatID,
+					MessageID: item.MessageID,
+					Name:      rec.SaveName,
+					Status:    StatusFailed,
+					Error:     apperr.MessageOf(err),
+				})
+				m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
+					media.Name, rec.SaveName, filepath.Join(rec.Dir, rec.SaveName),
+					media.Size, StatusFailed, apperr.MessageOf(err))
+				continue
+			}
+			elems = append(elems, elem)
+			m.markActive(elem.Path(), true)
+			m.mu.Lock()
+			task.TotalBytes += media.Size
+			m.mu.Unlock()
+			continue
+		}
+
 		var finalPath string
 		var f *os.File
 		for attempt := 0; attempt < 1000; attempt++ {
@@ -465,11 +558,13 @@ func (m *Manager) prepare(ctx context.Context, task *Task) ([]*Elem, error) {
 			Media:     media,
 			SaveName:  saveName,
 			Handle:    f,
+			TmpPath:   filepath.Join(filepath.Dir(finalPath), saveName+TempExt),
 			TaskID:    task.ID,
 			ChatID:    item.ChatID,
 			ChatName:  item.ChatName,
 			MessageID: item.MessageID,
 		})
+		m.markActive(filepath.Join(filepath.Dir(finalPath), saveName+TempExt), true)
 
 		m.mu.Lock()
 		task.TotalBytes += media.Size
@@ -477,6 +572,335 @@ func (m *Manager) prepare(ctx context.Context, task *Task) ([]*Elem, error) {
 	}
 
 	return elems, nil
+}
+
+// prepareResume 打开已有临时文件，从断点继续。
+func (m *Manager) prepareResume(task *Task, item ItemSpec, media *tmedia.Media,
+	rec *PartialRecord) (*Elem, error) {
+	if media.Size != rec.Size {
+		return nil, apperr.New(apperr.CodeInvalidArgument,
+			"源文件大小已变化（"+DescribeSize(rec.Size)+" → "+DescribeSize(media.Size)+"），无法续传")
+	}
+
+	info, err := os.Stat(rec.TmpPath)
+	if err != nil {
+		return nil, apperr.Wrap(apperr.CodeNotFound, "断点文件已不存在，请重新下载", err)
+	}
+
+	start := rec.Bytes
+	if start > info.Size() {
+		start = info.Size()
+	}
+	// 只有整片数据可信；不足一片的尾巴丢弃重下，避免用半截分片拼文件。
+	start = (start / ChunkSize) * ChunkSize
+	if start < 0 || start > media.Size {
+		start = 0
+	}
+
+	f, err := os.OpenFile(rec.TmpPath, os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, apperr.Wrap(apperr.CodeIO, "打开断点文件失败", err)
+	}
+	if err = f.Truncate(start); err != nil {
+		_ = f.Close()
+		return nil, apperr.Wrap(apperr.CodeIO, "截断断点文件失败", err)
+	}
+
+	saveName := rec.SaveName
+	if saveName == "" {
+		saveName = ResolveSaveName(media.Name, item.CustomName, item.MessageID)
+	}
+
+	task.Resumed = true
+	task.ResumeBytes = start
+
+	return &Elem{
+		Media:     media,
+		SaveName:  saveName,
+		Handle:    f,
+		TmpPath:   rec.TmpPath,
+		TaskID:    task.ID,
+		ChatID:    item.ChatID,
+		ChatName:  item.ChatName,
+		MessageID: item.MessageID,
+		Start:     start,
+		PartialID: rec.ID,
+	}, nil
+}
+
+// exec 并发执行所有文件，limit 控制同时在下的文件数。
+//
+// 单个文件失败不会中断其他文件；只有用户取消（context.Canceled）才会整体停止。
+func (m *Manager) exec(ctx context.Context, pool dcpool.Pool, taskID string,
+	elems []*Elem, progress *Progress) error {
+	g, gctx := errgroup.WithContext(ctx)
+	sem := make(chan struct{}, m.limit)
+
+	for _, e := range elems {
+		e := e
+		g.Go(func() error {
+			select {
+			case sem <- struct{}{}:
+			case <-gctx.Done():
+				return gctx.Err()
+			}
+			defer func() { <-sem }()
+
+			progress.OnAdd(e)
+			err := m.fetchOne(gctx, pool, taskID, e, progress)
+			progress.OnDone(e, err)
+
+			if err != nil && !errors.Is(err, context.Canceled) {
+				return nil
+			}
+			return err
+		})
+	}
+
+	return g.Wait()
+}
+
+// fetchOne 下载单个文件，负责引用失效后的重新解析与有限重试。
+func (m *Manager) fetchOne(ctx context.Context, pool dcpool.Pool, taskID string,
+	e *Elem, progress *Progress) error {
+	start := e.Start
+	var lastErr error
+
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		// 每次尝试前把文件长度对齐到起点，清掉上次失败留下的半截分片。
+		if fi, statErr := e.Handle.Stat(); statErr == nil && fi.Size() != start {
+			if terr := e.Handle.Truncate(start); terr != nil {
+				return apperr.Wrap(apperr.CodeIO, "调整临时文件失败", terr)
+			}
+		}
+
+		src := newChunkSource(pool, e.Media.DC, e.Media.InputFileLoc)
+		written, err := fetchFile(ctx, src, e.Handle, e.Media.Size, start,
+			m.fileThreads(e.Media.Size), func(n int64) {
+				progress.OnDownload(e, downloader.ProgressState{
+					Downloaded: n,
+					Total:      e.Media.Size,
+				})
+				m.savePartialThrottled(taskID, e, n)
+			})
+
+		start = written
+		e.Start = written
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		if errors.Is(err, ErrFileReferenceExpired) {
+			media, rerr := m.resolver.ResolveMedia(ctx, e.ChatID, e.MessageID)
+			if rerr != nil {
+				return rerr
+			}
+			if media == nil || media.Size != e.Media.Size {
+				return apperr.New(apperr.CodeInvalidArgument,
+					"文件引用已失效且源文件已变化，请重新选择该文件")
+			}
+			e.Media = media
+			continue
+		}
+
+		if !retryable(err) {
+			return err
+		}
+	}
+
+	return lastErr
+}
+
+// fileThreads 按文件大小决定单文件并发分片数。
+func (m *Manager) fileThreads(size int64) int {
+	threads := m.threads
+	parts := int((size + ChunkSize - 1) / ChunkSize)
+	if parts < 1 {
+		return 1
+	}
+	if threads > parts {
+		threads = parts
+	}
+	if threads < 1 {
+		threads = 1
+	}
+	return threads
+}
+
+// partialOf 用元素信息构造断点记录。
+func (m *Manager) partialOf(e *Elem, bytes int64) PartialRecord {
+	return PartialRecord{
+		ID:        e.PartialID,
+		ChatID:    e.ChatID,
+		ChatName:  e.ChatName,
+		MessageID: e.MessageID,
+		FileName:  e.Media.Name,
+		SaveName:  e.SaveName,
+		Dir:       filepath.Dir(e.Path()),
+		TmpPath:   e.Path(),
+		Size:      e.Media.Size,
+		Bytes:     bytes,
+		UpdatedAt: time.Now(),
+	}
+}
+
+// savePartialThrottled 每 2 秒落一次断点，避免高频写 SQLite。
+func (m *Manager) savePartialThrottled(taskID string, e *Elem, bytes int64) {
+	if m.partials == nil {
+		return
+	}
+	m.mu.Lock()
+	last, ok := m.lastPartialSave[taskID]
+	if ok && time.Since(last) < 2*time.Second {
+		m.mu.Unlock()
+		return
+	}
+	m.lastPartialSave[taskID] = time.Now()
+	m.mu.Unlock()
+
+	id, err := m.partials.SavePartial(context.Background(), m.partialOf(e, bytes))
+	if err != nil {
+		return
+	}
+	if e.PartialID == 0 && id > 0 {
+		e.PartialID = id
+	}
+}
+
+// keepOrDropPartial 中断或失败时决定保留（可续传）还是删除临时文件。
+func (m *Manager) keepOrDropPartial(e *Elem, state FileProgress) {
+	bytes := state.Downloaded
+	if bytes < e.Start {
+		bytes = e.Start
+	}
+	bytes = (bytes / ChunkSize) * ChunkSize
+
+	if m.partials == nil || bytes <= 0 || bytes >= e.Media.Size {
+		_ = os.Remove(e.Path())
+		return
+	}
+
+	rec := m.partialOf(e, bytes)
+	id, err := m.partials.SavePartial(context.Background(), rec)
+	if err != nil {
+		// 落库失败就没法续传，删掉临时文件避免留下无主垃圾。
+		_ = os.Remove(e.Path())
+		return
+	}
+	if e.PartialID == 0 && id > 0 {
+		e.PartialID = id
+	}
+	// 保留 .tmp 与断点记录，用户在任务页可继续下载。
+}
+
+// markActive 标记/取消标记正在下载的临时文件。
+func (m *Manager) markActive(tmpPath string, active bool) {
+	if tmpPath == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if active {
+		m.activeTmp[tmpPath] = struct{}{}
+		return
+	}
+	delete(m.activeTmp, tmpPath)
+}
+
+// ListPartials 返回可续传的断点列表，临时文件已丢失的记录会被过滤。
+func (m *Manager) ListPartials() []PartialRecord {
+	if m.partials == nil {
+		return nil
+	}
+	recs, err := m.partials.ListPartials(context.Background())
+	if err != nil {
+		return nil
+	}
+	res := make([]PartialRecord, 0, len(recs))
+	m.mu.RLock()
+	active := make(map[string]struct{}, len(m.activeTmp))
+	for path := range m.activeTmp {
+		active[path] = struct{}{}
+	}
+	m.mu.RUnlock()
+	for _, rec := range recs {
+		if _, ok := active[rec.TmpPath]; ok {
+			// 正在下载的文件不是「可续传」，避免用户重复点续传。
+			continue
+		}
+		if info, statErr := os.Stat(rec.TmpPath); statErr != nil || info.IsDir() {
+			_ = m.partials.DeletePartial(context.Background(), rec.ID)
+			continue
+		}
+		res = append(res, rec)
+	}
+	return res
+}
+
+// ResumePartial 从指定断点继续下载，返回新任务 ID。
+func (m *Manager) ResumePartial(ctx context.Context, id int64) (string, error) {
+	if m.partials == nil {
+		return "", apperr.New(apperr.CodeUnknown, "断点存储未启用")
+	}
+	recs, err := m.partials.ListPartials(ctx)
+	if err != nil {
+		return "", apperr.Wrap(apperr.CodeIO, "读取断点失败", err)
+	}
+	var target *PartialRecord
+	for i := range recs {
+		if recs[i].ID == id {
+			target = &recs[i]
+			break
+		}
+	}
+	if target == nil {
+		return "", apperr.New(apperr.CodeNotFound, "断点记录不存在")
+	}
+	if _, statErr := os.Stat(target.TmpPath); statErr != nil {
+		_ = m.partials.DeletePartial(ctx, id)
+		return "", apperr.New(apperr.CodeNotFound, "断点文件已不存在，请重新下载")
+	}
+	if target.Dir == "" {
+		target.Dir = filepath.Dir(target.TmpPath)
+	}
+
+	item := ItemSpec{
+		ChatID:       target.ChatID,
+		ChatName:     target.ChatName,
+		MessageID:    target.MessageID,
+		OriginalName: target.FileName,
+	}
+	return m.enqueue(target.Dir, []ItemSpec{item}, target), nil
+}
+
+// DiscardPartial 丢弃一个断点（删除记录与临时文件）。
+func (m *Manager) DiscardPartial(id int64) error {
+	if m.partials == nil {
+		return apperr.New(apperr.CodeUnknown, "断点存储未启用")
+	}
+	recs, err := m.partials.ListPartials(context.Background())
+	if err != nil {
+		return apperr.Wrap(apperr.CodeIO, "读取断点失败", err)
+	}
+	for _, rec := range recs {
+		if rec.ID != id {
+			continue
+		}
+		if rec.TmpPath != "" {
+			_ = os.Remove(rec.TmpPath)
+		}
+		return m.partials.DeletePartial(context.Background(), id)
+	}
+	return apperr.New(apperr.CodeNotFound, "断点记录不存在")
 }
 
 // finalize 关闭文件句柄，保留完整文件并删除不完整临时文件。
@@ -535,8 +959,13 @@ func (m *Manager) finalize(taskID string, elems []*Elem, states []FileProgress, 
 			if closeErr != nil && state.Error == "" {
 				state.Error = "关闭临时文件失败：" + closeErr.Error()
 			}
-			_ = os.Remove(tmpPath)
+			m.keepOrDropPartial(e, state)
+		} else if m.partials != nil {
+			// 完成即清掉断点记录。
+			_ = m.partials.DeletePartialByTmp(context.Background(), tmpPath)
 		}
+		// 文件已经收尾，不再算「正在下载」，断点（若有）可以出现在续传列表里。
+		m.markActive(tmpPath, false)
 		state.Name = e.SaveName
 		m.onFileProgress(taskID, state)
 		m.appendHistory(task.ID, e.ChatID, e.ChatName, e.MessageID,

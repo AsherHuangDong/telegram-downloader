@@ -51,6 +51,15 @@ type Elem struct {
 	ChatName string
 	// MessageID 是源消息 ID。
 	MessageID int
+	// Start 是续传起点：临时文件中已经连续下载的字节数。
+	Start int64
+	// PartialID 是续传来源的断点记录 ID（全新下载为 0）。
+	PartialID int64
+	// TmpPath 是临时文件路径，句柄关闭后仍可读取。
+	//
+	// 不能只依赖 Handle.Name()：收尾阶段句柄已经 Close 并置空，
+	// 再取名字会直接空指针崩掉整个进程（实测踩过）。
+	TmpPath string
 
 	mu sync.Mutex
 }
@@ -74,11 +83,16 @@ func (e *Elem) Size() int64 { return e.Media.Size }
 func (e *Elem) DC() int { return e.Media.DC }
 
 // Path 返回 .tmp 文件的完整路径。
-func (e *Elem) Path() string { return e.Handle.Name() }
+func (e *Elem) Path() string {
+	if e.Handle != nil {
+		return e.Handle.Name()
+	}
+	return e.TmpPath
+}
 
 // FinalPath 返回改名后的最终路径。
 func (e *Elem) FinalPath() string {
-	return filepath.Join(filepath.Dir(e.Handle.Name()), e.SaveName)
+	return filepath.Join(filepath.Dir(e.Path()), e.SaveName)
 }
 
 // Close 关闭文件句柄。
@@ -248,18 +262,19 @@ func (p *Progress) OnAdd(elem downloader.Elem) {
 	p.mu.Lock()
 	if _, exists := p.states[key]; !exists {
 		p.states[key] = &FileProgress{
-			TaskID:    e.TaskID,
-			ChatID:    e.ChatID,
-			MessageID: e.MessageID,
-			Name:      e.SaveName,
-			Path:      e.FinalPath(),
-			Total:     e.Media.Size,
-			Status:    StatusDownloading,
-			ETA:       -1,
+			TaskID:     e.TaskID,
+			ChatID:     e.ChatID,
+			MessageID:  e.MessageID,
+			Name:       e.SaveName,
+			Path:       e.FinalPath(),
+			Total:      e.Media.Size,
+			Downloaded: e.Start,
+			Status:     StatusDownloading,
+			ETA:        -1,
 		}
 	}
 	p.elemToKey[e] = key
-	p.lastSample[key] = sample{bytes: 0, at: time.Now()}
+	p.lastSample[key] = sample{bytes: e.Start, at: time.Now()}
 	state := *p.states[key]
 	p.mu.Unlock()
 

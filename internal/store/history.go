@@ -114,13 +114,40 @@ CREATE INDEX IF NOT EXISTS idx_history_created_at ON download_history (created_a
 		return errors.Wrap(err, "create index")
 	}
 
+	// v2：未完成下载（断点续传）记录。tmp_path 唯一，
+	// 同一个临时文件在下载过程中反复 upsert 而不是每次新增。
+	const createPartial = `
+CREATE TABLE IF NOT EXISTS download_partial (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id    INTEGER NOT NULL,
+    chat_name  TEXT    NOT NULL DEFAULT '',
+    message_id INTEGER NOT NULL,
+    file_name  TEXT    NOT NULL DEFAULT '',
+    save_name  TEXT    NOT NULL DEFAULT '',
+    dir        TEXT    NOT NULL,
+    tmp_path   TEXT    NOT NULL UNIQUE,
+    size       INTEGER NOT NULL DEFAULT 0,
+    bytes      INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT    NOT NULL
+)`
+	if _, err := h.db.ExecContext(ctx, createPartial); err != nil {
+		return errors.Wrap(err, "create download_partial")
+	}
+
+	const createPartialIndex = `
+CREATE INDEX IF NOT EXISTS idx_partial_updated_at ON download_partial (updated_at DESC)`
+	if _, err := h.db.ExecContext(ctx, createPartialIndex); err != nil {
+		return errors.Wrap(err, "create partial index")
+	}
+
 	// 记录迁移版本（幂等：主键冲突即视为已执行）。
-	const version = 1
-	if _, err := h.db.ExecContext(ctx,
-		`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
-		version, time.Now().UTC().Format(time.RFC3339),
-	); err != nil {
-		return errors.Wrap(err, "record migration version")
+	for _, version := range []int{1, 2} {
+		if _, err := h.db.ExecContext(ctx,
+			`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+			version, time.Now().UTC().Format(time.RFC3339),
+		); err != nil {
+			return errors.Wrap(err, "record migration version")
+		}
 	}
 
 	return nil

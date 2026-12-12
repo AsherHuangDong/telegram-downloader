@@ -62,6 +62,7 @@ func main() {
 			Resolve: tgClient.ResolveMedia,
 		},
 		History: service.NewHistoryWriter(history),
+		Partial: service.NewPartialStore(history),
 		PoolProvider: func() dcpool.Pool {
 			return tgClient.Pool(context.Background())
 		},

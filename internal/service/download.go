@@ -81,6 +81,28 @@ func (s *DownloadService) Remove(taskID string) *ErrorPayload {
 	return nil
 }
 
+// ListPartials 返回可续传的未完成下载。
+func (s *DownloadService) ListPartials() []download.PartialRecord {
+	return s.manager.ListPartials()
+}
+
+// ResumePartial 从断点继续下载，返回新任务 ID。
+func (s *DownloadService) ResumePartial(id int64) (string, *ErrorPayload) {
+	taskID, err := s.manager.ResumePartial(context.Background(), id)
+	if err != nil {
+		return "", ptr(Failure(err))
+	}
+	return taskID, nil
+}
+
+// DiscardPartial 丢弃一个断点（删除记录与临时文件）。
+func (s *DownloadService) DiscardPartial(id int64) *ErrorPayload {
+	if err := s.manager.DiscardPartial(id); err != nil {
+		return ptr(Failure(err))
+	}
+	return nil
+}
+
 // HistoryService 暴露下载历史能力。
 type HistoryService struct {
 	history *store.History

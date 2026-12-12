@@ -30,6 +30,7 @@ export type {
     TaskStatus,
     FileProgress,
     ItemSpec,
+    PartialRecord,
 } from "../bindings/github.com/pczx/telegram-downloader/internal/download/models";
 
 export type {
@@ -136,6 +137,12 @@ export const downloads = {
         unwrapVoid(await DownloadService.Cancel(taskId)),
     remove: async (taskId: string) =>
         unwrapVoid(await DownloadService.Remove(taskId)),
+    partials: async (): Promise<downloadModels.PartialRecord[]> =>
+        (await DownloadService.ListPartials()) ?? [],
+    resumePartial: async (id: number) =>
+        unwrap(await DownloadService.ResumePartial(id), "续传失败"),
+    discardPartial: async (id: number) =>
+        unwrapVoid(await DownloadService.DiscardPartial(id)),
 };
 
 // ---- 历史 ----

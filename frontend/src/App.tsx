@@ -72,6 +72,8 @@ function App() {
                 );
             } else if (payload.task.status === "failed") {
                 setToast(`下载失败：${payload.task.error}`);
+            } else if (payload.task.status === "canceled") {
+                setToast("已取消下载，已下载的部分已保留，可在任务页继续");
             }
         });
         return () => {

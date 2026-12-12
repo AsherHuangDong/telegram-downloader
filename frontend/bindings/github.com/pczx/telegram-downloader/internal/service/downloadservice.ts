@@ -26,6 +26,13 @@ export function Cancel(taskID: string): $CancellablePromise<$models.ErrorPayload
 }
 
 /**
+ * DiscardPartial 丢弃一个断点（删除记录与临时文件）。
+ */
+export function DiscardPartial(id: number): $CancellablePromise<$models.ErrorPayload | null> {
+    return $Call.ByID(2935683641, id);
+}
+
+/**
  * Get 返回单个任务。
  */
 export function Get(taskID: string): $CancellablePromise<[download$0.Task, $models.ErrorPayload | null]> {
@@ -40,10 +47,24 @@ export function List(): $CancellablePromise<download$0.Task[] | null> {
 }
 
 /**
+ * ListPartials 返回可续传的未完成下载。
+ */
+export function ListPartials(): $CancellablePromise<download$0.PartialRecord[] | null> {
+    return $Call.ByID(2309934736);
+}
+
+/**
  * Remove 移除一个已结束的任务。
  */
 export function Remove(taskID: string): $CancellablePromise<$models.ErrorPayload | null> {
     return $Call.ByID(1423044642, taskID);
+}
+
+/**
+ * ResumePartial 从断点继续下载，返回新任务 ID。
+ */
+export function ResumePartial(id: number): $CancellablePromise<[string, $models.ErrorPayload | null]> {
+    return $Call.ByID(2743916398, id);
 }
 
 /**
