@@ -190,8 +190,17 @@ export function MessagePage({
         }
     };
 
-    const runSearch = async (query: string, offset: number, append: boolean) => {
+    const runSearch = async (
+        query: string,
+        offset: number,
+        append: boolean,
+        attempt = 0
+    ) => {
         if (searchBusy.current) {
+            // 连续输入时上一个请求还没回来，稍后重试，避免结果被丢掉。
+            if (!append && attempt < 6) {
+                setTimeout(() => runSearch(query, offset, append, attempt + 1), 200);
+            }
             return;
         }
         searchBusy.current = true;
@@ -277,7 +286,6 @@ export function MessagePage({
     const submitSearch = () => {
         const q = keyword.trim();
         if (!q) {
-            setError("请输入搜索关键词");
             return;
         }
         setActiveKeyword(q);
@@ -287,6 +295,31 @@ export function MessagePage({
         setSearchScanned(0);
         runSearch(q, 0, false);
     };
+
+    // 输入即搜：停顿 350ms 就查一次，清空输入回到历史列表。
+    useEffect(() => {
+        const q = keyword.trim();
+        const timer = setTimeout(() => {
+            if (!q) {
+                if (activeKeyword) {
+                    setActiveKeyword("");
+                    setHits([]);
+                    setSearchHasMore(false);
+                    if (messages.length === 0) {
+                        setOffsetId(0);
+                        load(0, false);
+                    }
+                }
+                return;
+            }
+            if (q === activeKeyword) {
+                return;
+            }
+            submitSearch();
+        }, 350);
+        return () => clearTimeout(timer);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [keyword]);
 
     const exitSearch = () => {
         setKeyword("");
@@ -532,20 +565,15 @@ export function MessagePage({
             <div className="search-bar">
                 <input
                     className="input"
-                    placeholder="搜索本会话消息（回车搜索）"
+                    placeholder="搜索本会话消息（输入即搜）"
                     value={keyword}
                     onChange={(e) => setKeyword(e.target.value)}
                     onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                            submitSearch();
-                        } else if (e.key === "Escape") {
+                        if (e.key === "Escape") {
                             exitSearch();
                         }
                     }}
                 />
-                <button className="btn btn-ghost" onClick={submitSearch}>
-                    搜索
-                </button>
                 {searching && (
                     <button className="btn btn-ghost" onClick={exitSearch}>
                         退出搜索
@@ -566,7 +594,11 @@ export function MessagePage({
                 {searching
                     ? hits.length === 0 &&
                       !searchLoading && (
-                          <div className="empty">没有匹配的消息</div>
+                          <div className="empty">
+                              {onlyMedia && searchScanned > 0
+                                  ? "没有匹配的媒体消息；当前只搜媒体，取消勾选「仅看媒体」可搜文本"
+                                  : "没有匹配的消息"}
+                          </div>
                       )
                     : messages.length === 0 &&
                       !loading && <div className="empty">没有消息</div>}

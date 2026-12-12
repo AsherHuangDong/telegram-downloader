@@ -194,25 +194,11 @@ body {
 
 /* ---------- 搜索 ---------- */
 
-.mode-switch {
-    display: flex;
-    gap: 6px;
-}
-
 .search-bar {
     align-items: center;
     display: flex;
     gap: 8px;
     margin-bottom: 10px;
-}
-
-.search-bar-flat {
-    flex: 1;
-    margin-bottom: 0;
-}
-
-.search-bar-flat .input {
-    flex: 1;
 }
 
 .search-bar .checkbox {
@@ -222,6 +208,32 @@ body {
 .search-bar .btn {
     flex: 0 0 auto;
     white-space: nowrap;
+}
+
+.search-bar .input {
+    flex: 1;
+}
+
+.search-bar .muted {
+    flex: 0 0 auto;
+    white-space: nowrap;
+}
+
+/* 会话页：名称匹配与消息命中之间的分隔条 */
+.list-divider {
+    align-items: center;
+    color: var(--muted);
+    display: flex;
+    font-size: 12px;
+    gap: 8px;
+    padding: 12px 4px 6px;
+}
+
+.list-divider::after {
+    background: var(--border);
+    content: "";
+    flex: 1;
+    height: 1px;
 }
 
 .hit-item {
@@ -622,6 +634,7 @@ body {
 }
 
 .search-input {
+    flex: 1;
     margin-left: auto;
     max-width: 300px;
 }
