@@ -209,6 +209,12 @@ export const chats = {
             ),
             "全局搜索消息失败"
         ),
+    /** thumb 取一条媒体的缩略图（data URI），列表里显示预览用。 */
+    thumb: async (chatId: number, messageId: number) =>
+        unwrap(
+            await ChatService.Thumb(chatId, messageId),
+            "获取预览图失败"
+        ),
 };
 
 // ---- 下载 ----

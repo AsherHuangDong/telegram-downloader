@@ -50,6 +50,15 @@ func (s *ChatService) SearchMessages(chatID int64, query string, onlyMedia bool,
 	return page, nil
 }
 
+// Thumb 返回一条消息媒体缩略图的 data URI，供列表里显示预览小图。
+func (s *ChatService) Thumb(chatID int64, messageID int) (string, *ErrorPayload) {
+	data, err := s.client.MediaThumb(context.Background(), chatID, messageID)
+	if err != nil {
+		return "", ptr(Failure(err))
+	}
+	return data, nil
+}
+
 // ListMessages 分页返回会话内的消息历史。
 // anchorID 不为 0 时以该消息为起点向前翻页（搜索结果跳转）。
 func (s *ChatService) ListMessages(chatID int64, offsetID int, limit int, onlyMedia bool,

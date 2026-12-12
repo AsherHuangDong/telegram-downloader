@@ -42,3 +42,10 @@ export function ListMessages(chatID: number, offsetID: number, limit: number, on
 export function SearchMessages(chatID: number, query: string, onlyMedia: boolean, limit: number, offsetID: number, offsetRate: number, offsetPeerID: number): $CancellablePromise<[telegram$0.SearchPage, $models.ErrorPayload | null]> {
     return $Call.ByID(3545152820, chatID, query, onlyMedia, limit, offsetID, offsetRate, offsetPeerID);
 }
+
+/**
+ * Thumb 返回一条消息媒体缩略图的 data URI，供列表里显示预览小图。
+ */
+export function Thumb(chatID: number, messageID: number): $CancellablePromise<[string, $models.ErrorPayload | null]> {
+    return $Call.ByID(2481755540, chatID, messageID);
+}

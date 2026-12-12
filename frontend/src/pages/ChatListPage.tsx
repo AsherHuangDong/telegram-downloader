@@ -229,8 +229,12 @@ export function ChatListPage({
                 {query && (
                     <div className="list-divider">
                         {hitsLoading && hits.length === 0
-                            ? "正在搜索消息…"
-                            : `消息命中 ${hits.length} 条 · 扫描 ${scanned} 条`}
+                            ? query.startsWith("#")
+                                ? `正在搜索标签 ${query}…`
+                                : "正在搜索消息…"
+                            : query.startsWith("#")
+                              ? `标签 ${query} 命中 ${hits.length} 条 · 扫描 ${scanned} 条`
+                              : `消息命中 ${hits.length} 条 · 扫描 ${scanned} 条`}
                     </div>
                 )}
 

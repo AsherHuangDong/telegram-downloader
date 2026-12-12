@@ -1,6 +1,6 @@
 ﻿// 消息页：浏览会话消息、搜索消息，勾选含媒体的消息加入下载队列。
 import {useEffect, useMemo, useRef, useState} from "react";
-import {batch, chats, dialogs} from "../api";
+import {batch, chats, dialogs, send} from "../api";
 import type {
     BatchPreview,
     Chat,
@@ -25,23 +25,138 @@ interface Selection {
 
 const PAGE_SIZE = 50;
 
+// 缩略图缓存：同一条消息的预览只向后台要一次，翻回来不重复请求。
+const thumbCache = new Map<string, string>();
+
+/** MediaThumb 延迟加载一条消息的预览小图（失败重试一次）。 */
+function MediaThumb({chatId, messageId}: {chatId: number; messageId: number}) {
+    const key = `${chatId}:${messageId}`;
+    const [src, setSrc] = useState(thumbCache.get(key) ?? "");
+    const [failed, setFailed] = useState(false);
+
+    useEffect(() => {
+        if (src || failed) {
+            return;
+        }
+        let alive = true;
+        const load = async (attempt: number) => {
+            try {
+                const data = await chats.thumb(chatId, messageId);
+                if (!alive) {
+                    return;
+                }
+                thumbCache.set(key, data);
+                setSrc(data);
+            } catch {
+                if (!alive) {
+                    return;
+                }
+                // 偶发的 RPC 抖动重试一次，还是失败就显示占位图标。
+                if (attempt === 0) {
+                    setTimeout(() => void load(1), 600);
+                    return;
+                }
+                setFailed(true);
+            }
+        };
+        void load(0);
+        return () => {
+            alive = false;
+        };
+    }, [key, chatId, messageId, src, failed]);
+
+    if (!src) {
+        return <div className="media-thumb media-thumb-empty" title="预览加载中">
+            {failed ? "🚫" : "…"}
+        </div>;
+    }
+    return <img className="media-thumb" src={src} alt="" />;
+}
+
+/** TAG_RE 抓 #标签：字母、数字、下划线，够覆盖 Telegram 的标签规则。 */
+const TAG_RE = /(#[\p{L}\p{N}_]+)/gu;
+
+/** renderText 把消息文本里的 #标签 变成可点的片段。 */
+function renderText(text: string, onTag?: (tag: string) => void) {
+    if (!onTag) {
+        return text;
+    }
+    const parts = text.split(TAG_RE);
+    return parts.map((part, i) =>
+        i % 2 === 1 ? (
+            <span
+                key={i}
+                className="tag-link"
+                title={`在这个会话里搜索 ${part}`}
+                onClick={(e) => {
+                    e.stopPropagation();
+                    onTag(part);
+                }}
+            >
+                {part}
+            </span>
+        ) : (
+            part
+        )
+    );
+}
+
+/** formatDuration 把秒数转成 mm:ss / h:mm:ss。 */
+function formatDuration(seconds: number) {
+    const s = Math.max(0, Math.round(seconds));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    const mm = String(m).padStart(h > 0 ? 2 : 1, "0");
+    const ss = String(sec).padStart(2, "0");
+    return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+/** mediaMeta 拼出「大小 · 分辨率 · 时长 · 上传时间」。 */
+function mediaMeta(media: Message["media"]) {
+    if (!media) {
+        return "";
+    }
+    const bits = [formatSize(media.size)];
+    if (media.width > 0 && media.height > 0) {
+        bits.push(`${media.width}×${media.height}`);
+    }
+    if (media.duration > 0) {
+        bits.push(formatDuration(media.duration));
+    }
+    if (media.date > 0) {
+        bits.push(formatTime(media.date));
+    }
+    return bits.join(" · ");
+}
+
 /** MessageRow 渲染一条消息（历史列表与搜索结果共用）。 */
 function MessageRow({
+    chatId,
     msg,
     sel,
     highlight,
     hint,
+    downloading,
     onToggle,
     onRename,
     onLocate,
+    onQuickDownload,
+    onForward,
+    onTag,
 }: {
+    chatId: number;
     msg: Message;
     sel?: Selection;
     highlight: boolean;
     hint?: string;
+    downloading?: boolean;
     onToggle: (msg: Message) => void;
     onRename: (messageId: number, name: string) => void;
     onLocate?: (msg: Message) => void;
+    onQuickDownload?: (msg: Message) => void;
+    onForward?: (msg: Message) => void;
+    onTag?: (tag: string) => void;
 }) {
     const className = [
         "message-item",
@@ -62,13 +177,21 @@ function MessageRow({
                 />
             </label>
 
+            {msg.hasMedia && msg.media?.hasThumb && (
+                <MediaThumb chatId={chatId} messageId={msg.id} />
+            )}
+
             <div
                 className="message-body"
                 onClick={() => onLocate?.(msg)}
                 title={hint}
             >
                 {hint && <div className="message-hint">{hint}</div>}
-                {msg.text && <div className="message-text">{msg.text}</div>}
+                {msg.text && (
+                    <div className="message-text">
+                        {renderText(msg.text, onTag)}
+                    </div>
+                )}
 
                 {msg.hasMedia && msg.media && (
                     <div className="media-row">
@@ -78,9 +201,7 @@ function MessageRow({
                         <div className="media-info">
                             <div className="media-name">{msg.media.name}</div>
                             <div className="media-meta">
-                                {formatSize(msg.media.size)}
-                                {msg.media.date > 0 &&
-                                    ` · ${formatTime(msg.media.date)}`}
+                                {mediaMeta(msg.media)}
                             </div>
                         </div>
 
@@ -98,7 +219,28 @@ function MessageRow({
                 )}
             </div>
 
-            <div className="message-time">{formatTime(msg.date)}</div>
+            <div className="message-side">
+                <div className="message-time">{formatTime(msg.date)}</div>
+                {msg.hasMedia && (
+                    <div className="message-actions">
+                        <button
+                            className="btn btn-ghost btn-xs"
+                            disabled={downloading}
+                            title="只下载这一个文件"
+                            onClick={() => onQuickDownload?.(msg)}
+                        >
+                            {downloading ? "…" : "下载"}
+                        </button>
+                        <button
+                            className="btn btn-ghost btn-xs"
+                            title="转发这条消息"
+                            onClick={() => onForward?.(msg)}
+                        >
+                            转发
+                        </button>
+                    </div>
+                )}
+            </div>
         </div>
     );
 }
@@ -138,6 +280,14 @@ export function MessagePage({
     const [preview, setPreview] = useState<BatchPreview | null>(null);
     // 当前高亮（从搜索结果跳转过来）的消息 ID。
     const [highlightId, setHighlightId] = useState(0);
+
+    // 单条下载 / 转发：quickId 是正在提交下载的消息，forwardMsg 是转发弹窗的目标消息。
+    const [quickId, setQuickId] = useState(0);
+    const [forwardMsg, setForwardMsg] = useState<Message | null>(null);
+    const [forwardTo, setForwardTo] = useState("");
+    const [forwardMode, setForwardMode] = useState("forward");
+    const [forwarding, setForwarding] = useState(false);
+    const [note, setNote] = useState("");
 
     // 搜索状态：keyword 是输入框，activeKeyword 是已提交的查询；
     // activeKeyword 非空即进入「搜索结果」模式。
@@ -507,6 +657,77 @@ export function MessagePage({
         }
     };
 
+    /** quickDownload 只下这一条，不用先勾选再点右下角。 */
+    const quickDownload = async (msg: Message) => {
+        const targetDir = dir || defaultDir;
+        if (!targetDir) {
+            setError("请先选择下载目录");
+            return;
+        }
+        if (!msg.media) {
+            return;
+        }
+        setQuickId(msg.id);
+        setError("");
+        try {
+            await onStartDownload(targetDir, [
+                {
+                    chatId: chat.id,
+                    chatName: chat.title,
+                    messageId: msg.id,
+                    originalName: msg.media.name,
+                    customName: "",
+                    caption: msg.text ?? "",
+                },
+            ]);
+            setNote(`已加入下载队列：${msg.media.name}`);
+        } catch (err) {
+            setError(errorMessage(err));
+        } finally {
+            setQuickId(0);
+        }
+    };
+
+    /** submitForward 把弹窗里选中的那一条转出去（留空 = 收藏夹）。 */
+    const submitForward = async () => {
+        if (!forwardMsg) {
+            return;
+        }
+        const target = forwardTo.trim();
+        setForwarding(true);
+        setError("");
+        try {
+            const result = await send.forward({
+                from: [{chatId: chat.id, messageId: forwardMsg.id}],
+                toRef: target,
+                mode: forwardMode,
+                silent: false,
+                dryRun: false,
+                topic: 0,
+            });
+            if (result.failed > 0) {
+                setError(`转发失败：${result.errors?.[0] ?? "未知原因"}`);
+                return;
+            }
+            setNote(target ? `已转发到 ${target}` : "已转发到收藏夹");
+            setForwardMsg(null);
+            setForwardTo("");
+        } catch (err) {
+            setError(errorMessage(err));
+        } finally {
+            setForwarding(false);
+        }
+    };
+
+    // 操作提示 4 秒后自动消失。
+    useEffect(() => {
+        if (!note) {
+            return;
+        }
+        const timer = setTimeout(() => setNote(""), 4000);
+        return () => clearTimeout(timer);
+    }, [note]);
+
     /** previewChat 先统计规模，确认后才真正入队。 */
     const previewChat = async (nextLimit = bulkLimit) => {
         if (!dir) {
@@ -651,23 +872,33 @@ export function MessagePage({
                     ? hits.map((hit) => (
                           <MessageRow
                               key={hit.message.id}
+                              chatId={chat.id}
                               msg={hit.message}
                               sel={selection[hit.message.id]}
                               highlight={false}
                               hint="点击定位到这条消息"
+                              downloading={quickId === hit.message.id}
                               onToggle={toggle}
                               onRename={rename}
                               onLocate={locate}
+                              onQuickDownload={quickDownload}
+                              onForward={setForwardMsg}
+                              onTag={(tag) => setKeyword(tag)}
                           />
                       ))
                     : messages.map((msg) => (
                           <MessageRow
                               key={msg.id}
+                              chatId={chat.id}
                               msg={msg}
                               sel={selection[msg.id]}
                               highlight={msg.id === highlightId}
+                              downloading={quickId === msg.id}
                               onToggle={toggle}
                               onRename={rename}
+                              onQuickDownload={quickDownload}
+                              onForward={setForwardMsg}
+                              onTag={(tag) => setKeyword(tag)}
                           />
                       ))}
 
@@ -679,6 +910,64 @@ export function MessagePage({
                     </div>
                 )}
             </div>
+
+            {note && <div className="toast-inline">{note}</div>}
+
+            {forwardMsg && (
+                <div
+                    className="modal-backdrop"
+                    onClick={() => setForwardMsg(null)}
+                >
+                    <div
+                        className="modal-card"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <h3>转发消息</h3>
+                        <div className="muted modal-sub">
+                            {chat.title} · 消息 {forwardMsg.id}
+                            {forwardMsg.media
+                                ? ` · ${forwardMsg.media.name}`
+                                : ""}
+                        </div>
+                        <label className="form-row">
+                            <span>目标会话</span>
+                            <input
+                                className="input"
+                                placeholder="留空 = 收藏夹，或 @用户名 / 会话 ID"
+                                value={forwardTo}
+                                onChange={(e) => setForwardTo(e.target.value)}
+                                autoFocus
+                            />
+                        </label>
+                        <label className="form-row">
+                            <span>模式</span>
+                            <select
+                                className="input"
+                                value={forwardMode}
+                                onChange={(e) => setForwardMode(e.target.value)}
+                            >
+                                <option value="forward">转发（保留来源）</option>
+                                <option value="copy">复制（不显示来源）</option>
+                            </select>
+                        </label>
+                        <div className="modal-actions">
+                            <button
+                                className="btn btn-ghost"
+                                onClick={() => setForwardMsg(null)}
+                            >
+                                取消
+                            </button>
+                            <button
+                                className="btn btn-primary"
+                                disabled={forwarding}
+                                onClick={submitForward}
+                            >
+                                {forwarding ? "发送中…" : "转发"}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
 
             {preview && (
                 <div className="batch-confirm">

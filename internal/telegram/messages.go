@@ -37,6 +37,14 @@ type MessageMedia struct {
 	Date int64 `json:"date"`
 	// Ext 扩展名（不含点，小写）。
 	Ext string `json:"ext"`
+	// Width 像素宽（取不到为 0）。
+	Width int `json:"width"`
+	// Height 像素高（取不到为 0）。
+	Height int `json:"height"`
+	// Duration 音视频时长（秒，图片与文件为 0）。
+	Duration int `json:"duration"`
+	// HasThumb 是否带服务器缩略图（用于列表里的预览图）。
+	HasThumb bool `json:"hasThumb"`
 }
 
 // Message 是一条消息的视图对象。
@@ -189,13 +197,18 @@ func messageView(m *tg.Message) (Message, bool) {
 
 	if rawMedia, ok := m.GetMedia(); ok {
 		if media, ok := tmedia.ExtractMedia(rawMedia); ok {
+			width, height, duration := mediaDims(rawMedia)
 			view.HasMedia = true
 			view.Media = &MessageMedia{
-				Kind: mediaKindOf(rawMedia),
-				Name: media.Name,
-				Size: media.Size,
-				Date: media.Date,
-				Ext:  strings.TrimPrefix(strings.ToLower(path.Ext(media.Name)), "."),
+				Kind:     mediaKindOf(rawMedia),
+				Name:     media.Name,
+				Size:     media.Size,
+				Date:     media.Date,
+				Ext:      strings.TrimPrefix(strings.ToLower(path.Ext(media.Name)), "."),
+				Width:    width,
+				Height:   height,
+				Duration: duration,
+				HasThumb: hasThumb(rawMedia),
 			}
 		}
 	}

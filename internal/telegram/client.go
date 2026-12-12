@@ -46,6 +46,10 @@ type Client struct {
 
 	// authorized 记录最近一次已知鉴权状态。
 	authorized bool
+
+	// 缩略图缓存：媒体预览体积小、重复打开会话时不该反复走 RPC。
+	thumbMu    sync.Mutex
+	thumbCache map[string]thumbEntry
 }
 
 // connectAttempt lets concurrent callers share one handshake result.

@@ -424,6 +424,26 @@ export interface MessageMedia {
      * Ext 扩展名（不含点，小写）。
      */
     "ext": string;
+
+    /**
+     * Width 像素宽（取不到为 0）。
+     */
+    "width": number;
+
+    /**
+     * Height 像素高（取不到为 0）。
+     */
+    "height": number;
+
+    /**
+     * Duration 音视频时长（秒，图片与文件为 0）。
+     */
+    "duration": number;
+
+    /**
+     * HasThumb 是否带服务器缩略图（用于列表里的预览图）。
+     */
+    "hasThumb": boolean;
 }
 
 /**
