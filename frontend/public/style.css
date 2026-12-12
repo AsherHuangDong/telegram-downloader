@@ -1744,3 +1744,168 @@ body {
 .viewer-error {
     color: #ffb4b4;
 }
+/* Phase12：消息里的图片 / 视频直接显示真实媒体（原图、视频首帧），不用服务器缩略图 */
+.media-preview {
+    background: #0b0f16;
+    display: block;
+    height: 100%;
+    object-fit: cover;
+    width: 100%;
+}
+
+.media-preview-loading {
+    align-items: center;
+    color: var(--text-dim);
+    display: flex;
+    font-size: 13px;
+    height: 100%;
+    justify-content: center;
+    width: 100%;
+}
+
+.media-thumb-inline {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    flex-shrink: 0;
+    height: 56px;
+    object-fit: cover;
+    width: 56px;
+}
+
+.media-cell video.media-preview {
+    border-radius: 8px;
+}
+
+/* 搜索结果卡片：和消息行同一套结构（预览 + 正文 + 媒体信息） */
+.hit-item {
+    gap: 10px;
+}
+
+.hit-preview-box {
+    align-items: center;
+    background: #0b0f16;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    display: flex;
+    flex-shrink: 0;
+    height: 64px;
+    justify-content: center;
+    overflow: hidden;
+    position: relative;
+    width: 64px;
+}
+
+.hit-preview {
+    height: 100%;
+    object-fit: cover;
+    width: 100%;
+}
+
+.hit-preview-icon {
+    color: var(--text-dim);
+    font-size: 16px;
+}
+
+.hit-preview-empty {
+    color: var(--text-dim);
+    font-size: 20px;
+}
+
+.hit-play {
+    align-items: center;
+    background: rgba(0, 0, 0, 0.55);
+    border-radius: 50%;
+    color: #fff;
+    display: flex;
+    font-size: 11px;
+    height: 24px;
+    justify-content: center;
+    left: 50%;
+    position: absolute;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: 24px;
+}
+
+.hit-media {
+    align-items: center;
+    display: flex;
+    font-size: 11px;
+    gap: 6px;
+    margin-top: 3px;
+    overflow: hidden;
+}
+
+.hit-media-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.hit-media-meta {
+    flex-shrink: 0;
+}
+
+/* 单文件下载弹窗里的「目录输入 + 选择」 */
+.input-with-button {
+    display: flex;
+    flex: 1;
+    gap: 8px;
+}
+
+.input-with-button .input {
+    flex: 1;
+    min-width: 0;
+}
+.hit-head .muted {
+    flex-shrink: 0;
+    font-size: 11px;
+    white-space: nowrap;
+}
+
+.hit-chat {
+    flex: 1;
+    min-width: 0;
+}
+/* Phase12：清空按钮改成真实占位的行内按钮，避免压在输入框上点不到 */
+.search-wrap .input {
+    padding-right: 11px;
+}
+
+.search-wrap .input-clear {
+    flex: 0 0 auto;
+    height: 26px;
+    margin-left: 6px;
+    position: static;
+    transform: none;
+    width: 26px;
+}
+/* Phase12：单文件消息直接用真实图片/视频首帧做大图预览，文案在图下面 */
+.media-single {
+    background: #0b0f16;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    cursor: zoom-in;
+    display: block;
+    max-height: 300px;
+    max-width: 100%;
+    overflow: hidden;
+    padding: 0;
+    position: relative;
+    width: 260px;
+}
+
+.media-single:hover {
+    border-color: var(--accent);
+}
+
+.media-single .media-preview,
+.media-single video.media-preview {
+    height: 100%;
+    object-fit: cover;
+    width: 100%;
+}
+
+.media-caption {
+    margin-top: 8px;
+}

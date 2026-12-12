@@ -26,52 +26,80 @@ interface Selection {
 
 const PAGE_SIZE = 50;
 
-// 缩略图缓存：同一条消息的预览只向后台要一次，翻回来不重复请求。
-const thumbCache = new Map<string, string>();
+// 预览地址缓存：同一个本地服务端口下地址是稳定的，翻回来不重复问后台。
+const previewUrlCache = new Map<string, string>();
 
-/** MediaThumb 延迟加载一条消息的预览小图（失败重试一次）。 */
-function MediaThumb({chatId, messageId}: {chatId: number; messageId: number}) {
-    const key = `${chatId}:${messageId}`;
-    const [src, setSrc] = useState(thumbCache.get(key) ?? "");
+/** MediaPreview 显示消息里的真实媒体：图片用原图，视频显示首帧，不用 Telegram 缩略图。 */
+function MediaPreview({
+    chatId,
+    msg,
+    className,
+}: {
+    chatId: number;
+    msg: Message;
+    className?: string;
+}) {
+    const media = msg.media!;
+    const video = media.kind === "document" && isVideoExt(media.ext);
+    const key = `${chatId}:${msg.id}`;
+    const [src, setSrc] = useState(previewUrlCache.get(key) ?? "");
     const [failed, setFailed] = useState(false);
 
     useEffect(() => {
-        if (src || failed) {
+        if (src) {
             return;
         }
         let alive = true;
-        const load = async (attempt: number) => {
+        void (async () => {
             try {
-                const data = await chats.thumb(chatId, messageId);
+                const url = await player.url(chatId, msg.id, media.name);
                 if (!alive) {
                     return;
                 }
-                thumbCache.set(key, data);
-                setSrc(data);
+                previewUrlCache.set(key, url);
+                setSrc(url);
             } catch {
-                if (!alive) {
-                    return;
+                if (alive) {
+                    setFailed(true);
                 }
-                // 偶发的 RPC 抖动重试一次，还是失败就显示占位图标。
-                if (attempt === 0) {
-                    setTimeout(() => void load(1), 600);
-                    return;
-                }
-                setFailed(true);
             }
-        };
-        void load(0);
+        })();
         return () => {
             alive = false;
         };
-    }, [key, chatId, messageId, src, failed]);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [chatId, msg.id]);
 
-    if (!src) {
-        return <div className="media-thumb media-thumb-empty" title="预览加载中">
-            {failed ? "🚫" : "…"}
-        </div>;
+    if (failed) {
+        return (
+            <span className="media-cell-icon" title="原有的预览取不到">
+                {extIcon(media.ext)}
+            </span>
+        );
     }
-    return <img className="media-thumb" src={src} alt="" />;
+    if (!src) {
+        return <div className="media-preview-loading">…</div>;
+    }
+    if (video) {
+        return (
+            <video
+                className={className ? `media-preview ${className}` : "media-preview"}
+                src={`${src}#t=0.1`}
+                preload="metadata"
+                muted
+                playsInline
+            />
+        );
+    }
+    return (
+        <img
+            className={className ? `media-preview ${className}` : "media-preview"}
+            src={src}
+            alt={media.name}
+            loading="lazy"
+            draggable={false}
+        />
+    );
 }
 
 /** isVideoExt 按扩展名判断是不是视频（决定显示播放按钮、用 <video> 渲染）。 */
@@ -407,6 +435,32 @@ function cellRatio(media: Message["media"]) {
     return Math.min(2.4, Math.max(0.8, ratio));
 }
 
+/** isImageExt 按扩展名判断是不是图片。 */
+function isImageExt(ext: string) {
+    switch ((ext || "").toLowerCase().replace(/^\./, "")) {
+        case "jpg":
+        case "jpeg":
+        case "png":
+        case "gif":
+        case "webp":
+        case "bmp":
+            return true;
+        default:
+            return false;
+    }
+}
+
+/** isVisual 判断这条媒体能不能直接当图片/视频预览（照片与视频都是）。 */
+function isVisual(media: Message["media"]) {
+    if (!media) {
+        return false;
+    }
+    if (media.kind === "photo") {
+        return true;
+    }
+    return isVideoExt(media.ext) || isImageExt(media.ext);
+}
+
 /** MediaCell 是相册里的一个格子：预览图 + 文件名。
  *  点格子打开大图/播放器，左上角小方框负责勾选，右上角悬停可单独下载。 */
 function MediaCell({
@@ -433,11 +487,7 @@ function MediaCell({
             title={`${media.name}\n${mediaMeta(media)}`}
             onClick={() => onOpen(msg)}
         >
-            {media.hasThumb ? (
-                <MediaThumb chatId={chatId} messageId={msg.id} />
-            ) : (
-                <span className="media-cell-icon">{extIcon(media.ext)}</span>
-            )}
+            <MediaPreview chatId={chatId} msg={msg} />
             {video && <span className="media-cell-play">▶</span>}
             <label
                 className="media-cell-check"
@@ -535,22 +585,6 @@ function MessageRow({
                 />
             </label>
 
-            {!multi && mediaMsgs.length === 1 && (
-                <button
-                    className="thumb-button"
-                    title="点开看大图 / 播放"
-                    onClick={() => onOpen(mediaMsgs[0])}
-                >
-                    <MediaThumb
-                        chatId={chatId}
-                        messageId={mediaMsgs[0].id}
-                    />
-                    {isVideoExt(mediaMsgs[0].media!.ext) && (
-                        <span className="thumb-play">▶</span>
-                    )}
-                </button>
-            )}
-
             <div
                 className="message-body"
                 onClick={() => onLocate?.(primary)}
@@ -614,8 +648,32 @@ function MessageRow({
                     </>
                 ) : (
                     <>
+                        {mediaMsgs.length === 1 &&
+                            isVisual(mediaMsgs[0].media!) && (
+                                <button
+                                    className="media-single"
+                                    style={{
+                                        aspectRatio: String(
+                                            cellRatio(mediaMsgs[0].media!)
+                                        ),
+                                    }}
+                                    title={`${mediaMsgs[0].media!.name}\n${mediaMeta(
+                                        mediaMsgs[0].media
+                                    )}`}
+                                    onClick={() => onOpen(mediaMsgs[0])}
+                                >
+                                    <MediaPreview
+                                        chatId={chatId}
+                                        msg={mediaMsgs[0]}
+                                    />
+                                    {isVideoExt(mediaMsgs[0].media!.ext) && (
+                                        <span className="thumb-play">▶</span>
+                                    )}
+                                </button>
+                            )}
+
                         {text && (
-                            <div className="message-text">
+                            <div className="message-text media-caption">
                                 {renderText(text, onTag)}
                             </div>
                         )}
@@ -737,6 +795,13 @@ export function MessagePage({
         msgs: Message[];
         index: number;
     } | null>(null);
+    // 单文件下载弹窗：下载一个文件前先确认「存到哪个目录」和「叫什么名字」。
+    const [dlDialog, setDlDialog] = useState<{
+        msg: Message;
+        dir: string;
+        name: string;
+    } | null>(null);
+    const [dlBusy, setDlBusy] = useState(false);
     const listRef = useRef<HTMLDivElement | null>(null);
 
     // 搜索状态：keyword 是输入框，activeKeyword 是已提交的查询；
@@ -1152,8 +1217,23 @@ export function MessagePage({
             setError("请至少选择一个文件");
             return;
         }
-        if (!dir) {
-            setError("请先选择下载目录");
+        // 只选了一个文件：走和单条下载一样的确认弹窗（选目录 + 定文件名）。
+        if (selected.length === 1) {
+            const one = selected[0];
+            const msg = sourceMsgs.find((m) => m.id === one.messageId);
+            if (msg && msg.media) {
+                setDlDialog({
+                    msg,
+                    dir: dir || defaultDir,
+                    name: one.customName || one.originalName,
+                });
+                return;
+            }
+        }
+        // 批量：用默认下载目录 + 原始文件名。
+        const targetDir = defaultDir || dir;
+        if (!targetDir) {
+            setError("请先在设置里指定默认下载目录");
             return;
         }
 
@@ -1165,10 +1245,10 @@ export function MessagePage({
                 chatName: chat.title,
                 messageId: s.messageId,
                 originalName: s.originalName,
-                customName: s.customName,
+                customName: "",
                 caption: s.caption,
             }));
-            await onStartDownload(dir, items);
+            await onStartDownload(targetDir, items);
             setSelection({});
         } catch (err) {
             setError(errorMessage(err));
@@ -1177,15 +1257,24 @@ export function MessagePage({
         }
     };
 
-    /** quickDownload 只下这一行的内容（单条或整个相册），不用先勾选再点右下角。 */
+    /** quickDownload 只下这一行的内容（单条或整个相册），不用先勾选再点右下角。
+     *  单个文件：先弹窗让用户选目录、确认文件名；多个文件（相册）：默认目录 + 原始文件名。 */
     const quickDownload = async (msgs: Message[]) => {
-        const targetDir = dir || defaultDir;
-        if (!targetDir) {
-            setError("请先选择下载目录");
-            return;
-        }
         const items = msgs.filter((m) => m.media);
         if (items.length === 0) {
+            return;
+        }
+        if (items.length === 1) {
+            setDlDialog({
+                msg: items[0],
+                dir: dir || defaultDir,
+                name: items[0].media!.name,
+            });
+            return;
+        }
+        const targetDir = defaultDir || dir;
+        if (!targetDir) {
+            setError("请先在设置里指定默认下载目录");
             return;
         }
         setQuickKey(String(msgs[0].id));
@@ -1202,15 +1291,66 @@ export function MessagePage({
                     caption: m.text ?? "",
                 }))
             );
-            setNote(
-                items.length > 1
-                    ? `已加入下载队列：${items.length} 个文件`
-                    : `已加入下载队列：${items[0].media!.name}`
-            );
+            setNote(`已加入下载队列：${items.length} 个文件`);
         } catch (err) {
             setError(errorMessage(err));
         } finally {
             setQuickKey("");
+        }
+    };
+
+    /** confirmSingleDownload 按弹窗里确认的目录与文件名下载这一个文件。 */
+    const confirmSingleDownload = async () => {
+        if (!dlDialog) {
+            return;
+        }
+        const targetDir = dlDialog.dir.trim();
+        const name = dlDialog.name.trim();
+        if (!targetDir) {
+            setError("请先选择保存目录");
+            return;
+        }
+        if (!name) {
+            setError("文件名不能为空");
+            return;
+        }
+        setDlBusy(true);
+        setError("");
+        try {
+            await onStartDownload(targetDir, [
+                {
+                    chatId: chat.id,
+                    chatName: chat.title,
+                    messageId: dlDialog.msg.id,
+                    originalName: dlDialog.msg.media!.name,
+                    customName: name === dlDialog.msg.media!.name ? "" : name,
+                    caption: dlDialog.msg.text ?? "",
+                },
+            ]);
+            setNote(`已加入下载队列：${name}`);
+            setDlDialog(null);
+        } catch (err) {
+            setError(errorMessage(err));
+        } finally {
+            setDlBusy(false);
+        }
+    };
+
+    /** pickDialogDir 在下载弹窗里选目录。 */
+    const pickDialogDir = async () => {
+        if (!dlDialog) {
+            return;
+        }
+        try {
+            const picked = await dialogs.chooseDirectory(
+                "选择保存目录",
+                dlDialog.dir || defaultDir
+            );
+            if (picked) {
+                setDlDialog({...dlDialog, dir: picked});
+            }
+        } catch (err) {
+            setError(errorMessage(err));
         }
     };
 
@@ -1259,8 +1399,8 @@ export function MessagePage({
 
     /** previewChat 先统计规模，确认后才真正入队。 */
     const previewChat = async (nextLimit = bulkLimit) => {
-        if (!dir) {
-            setError("请先选择下载目录");
+        if (!(defaultDir || dir)) {
+            setError("请先在设置里指定默认下载目录");
             return;
         }
         setBulkLoading(true);
@@ -1285,14 +1425,16 @@ export function MessagePage({
 
     /** confirmBatch 按预览结果真正入队。 */
     const confirmBatch = async () => {
-        if (!dir) {
-            setError("请先选择下载目录");
+        // 整会话批量下载：目录固定用默认目录，文件名保持原始名。
+        const targetDir = defaultDir || dir;
+        if (!targetDir) {
+            setError("请先在设置里指定默认下载目录");
             return;
         }
         setBulkLoading(true);
         setError("");
         try {
-            await onStartChat(chat.title, dir, batchKind, bulkLimit);
+            await onStartChat(chat.title, targetDir, batchKind, bulkLimit);
             setPreview(null);
         } catch (err) {
             setError(errorMessage(err));
@@ -1337,8 +1479,12 @@ export function MessagePage({
                     </select>
                     <button
                         className="btn btn-ghost"
-                        disabled={bulkLoading || !dir}
-                        title={dir ? "统计本会话媒体后批量下载" : "请先选择下载目录"}
+                        disabled={bulkLoading || !(defaultDir || dir)}
+                        title={
+                            defaultDir || dir
+                                ? `统计本会话媒体后批量下载到 ${defaultDir || dir}`
+                                : "请先在设置里指定默认下载目录"
+                        }
                         onClick={() => previewChat()}
                     >
                         {bulkLoading ? "统计中…" : "整会话下载"}
@@ -1428,6 +1574,82 @@ export function MessagePage({
             </div>
 
             {note && <div className="toast-inline">{note}</div>}
+
+            {dlDialog && (
+                <div
+                    className="modal-backdrop"
+                    onClick={() => setDlDialog(null)}
+                >
+                    <div
+                        className="modal-card"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <h3>下载文件</h3>
+                        <div className="muted modal-sub">
+                            {dlDialog.msg.media?.name}
+                            {dlDialog.msg.media
+                                ? ` · ${mediaMeta(dlDialog.msg.media)}`
+                                : ""}
+                        </div>
+                        <label className="form-row">
+                            <span>保存目录</span>
+                            <div className="input-with-button">
+                                <input
+                                    className="input"
+                                    value={dlDialog.dir}
+                                    placeholder="选择或输入保存目录"
+                                    onChange={(e) =>
+                                        setDlDialog({
+                                            ...dlDialog,
+                                            dir: e.target.value,
+                                        })
+                                    }
+                                />
+                                <button
+                                    className="btn btn-ghost"
+                                    onClick={pickDialogDir}
+                                >
+                                    选择…
+                                </button>
+                            </div>
+                        </label>
+                        <label className="form-row">
+                            <span>文件名</span>
+                            <input
+                                className="input"
+                                value={dlDialog.name}
+                                autoFocus
+                                onChange={(e) =>
+                                    setDlDialog({
+                                        ...dlDialog,
+                                        name: e.target.value,
+                                    })
+                                }
+                                onKeyDown={(e) => {
+                                    if (e.key === "Enter" && !dlBusy) {
+                                        void confirmSingleDownload();
+                                    }
+                                }}
+                            />
+                        </label>
+                        <div className="modal-actions">
+                            <button
+                                className="btn btn-ghost"
+                                onClick={() => setDlDialog(null)}
+                            >
+                                取消
+                            </button>
+                            <button
+                                className="btn btn-primary"
+                                disabled={dlBusy}
+                                onClick={confirmSingleDownload}
+                            >
+                                {dlBusy ? "加入中…" : "开始下载"}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
 
             {forwardMsgs.length > 0 && (
                 <div

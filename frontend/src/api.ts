@@ -439,7 +439,10 @@ export const serveHttp = {
 // ---- 应用内预览 / 播放 ----
 
 export const player = {
-    /** open 拿到当前这条媒体的 <img>/<video> 地址（本地 HTTP + Range）。 */
+    /** url 拿到一条媒体的原图 / 原视频地址（本地 HTTP，列表预览用）。 */
+    url: async (chatId: number, messageId: number, name: string) =>
+        unwrap(await PlayerService.URL(chatId, messageId, name), "取媒体地址失败"),
+    /** open 拿到当前这条媒体的信息与地址（预览窗口用，带准确的文件名与大小）。 */
     open: async (chatId: number, messageId: number) =>
         unwrap(await PlayerService.Open(chatId, messageId), "打开媒体失败"),
     /** stop 关掉后台预览服务，释放端口。 */

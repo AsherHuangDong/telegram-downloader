@@ -77,6 +77,26 @@ func New(resolver Resolver, pool func() dcpool.Pool) *Server {
 	return &Server{resolver: resolver, pool: pool, byKey: map[string]Entry{}}
 }
 
+// StartIdle 起一个空清单的服务，供应用内预览/播放长期使用。
+//
+// 与 Start 的区别：不要求预先给 entries（应用内预览的地址是按需拼出来的，
+// 每条媒体都不需要登记），重复调用会复用已在跑的实例。
+func (s *Server) StartIdle(port int) (Status, error) {
+	if s.resolver == nil {
+		return Status{}, apperr.New(apperr.CodeUnknown, "媒体解析器未配置")
+	}
+	if port < 0 || port > 65535 {
+		return Status{}, apperr.New(apperr.CodeInvalidArgument, "端口需在 0~65535 之间")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.srv != nil && s.baseURL != "" {
+		return s.statusLocked(), nil
+	}
+	return s.startLocked(port, nil)
+}
+
 // Start 在指定端口启动服务并注册媒体列表。
 func (s *Server) Start(port int, entries []Entry) (Status, error) {
 	if s.resolver == nil {
@@ -92,7 +112,11 @@ func (s *Server) Start(port int, entries []Entry) (Status, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.startLocked(port, entries)
+}
 
+// startLocked 启动监听并登记媒体清单（调用方需持有 s.mu）。
+func (s *Server) startLocked(port int, entries []Entry) (Status, error) {
 	// 重复启动时先停掉旧服务，避免端口占用。
 	s.stopLocked()
 
@@ -174,7 +198,18 @@ func (s *Server) statusLocked() Status {
 }
 
 func (s *Server) urlOf(e Entry) string {
-	return fmt.Sprintf("%s/dl/%d/%d/%s", s.baseURL, e.ChatID, e.MessageID, escapePath(e.Name))
+	return URLFor(s.baseURL, e.ChatID, e.MessageID, e.Name)
+}
+
+// URLFor 按「本地服务根地址 + 会话 + 消息 + 文件名」拼一条媒体地址。
+//
+// 应用内预览不预先登记清单，直接用它拼地址即可：handleFile 是按 URL 里的
+// 会话/消息现场解析媒体的，不依赖登记表。
+func URLFor(baseURL string, chatID int64, messageID int, name string) string {
+	if name == "" {
+		name = "file"
+	}
+	return fmt.Sprintf("%s/dl/%d/%d/%s", baseURL, chatID, messageID, escapePath(name))
 }
 
 // handleIndex 返回媒体清单（JSON），方便用户复制链接。

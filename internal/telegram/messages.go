@@ -198,10 +198,13 @@ func messageView(m *tg.Message) (Message, bool) {
 	if rawMedia, ok := m.GetMedia(); ok {
 		if media, ok := tmedia.ExtractMedia(rawMedia); ok {
 			width, height, duration := mediaDims(rawMedia)
+			// 照片与「无名文档」在 tdl 里是用 ID 顶替文件名的，界面和下载目录
+			// 都不该出现 5123099938165731331.jpg 这种串，统一换成可读名字。
+			name := prettyName(media.Name, rawMedia, media.Date, mimeOf(rawMedia))
 			view.HasMedia = true
 			view.Media = &MessageMedia{
 				Kind:     mediaKindOf(rawMedia),
-				Name:     media.Name,
+				Name:     name,
 				Size:     media.Size,
 				Date:     media.Date,
 				Ext:      strings.TrimPrefix(strings.ToLower(path.Ext(media.Name)), "."),

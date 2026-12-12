@@ -1,11 +1,96 @@
 // 会话列表页：一个搜索框同时匹配会话名称与消息内容，输入即搜。
 import {useEffect, useRef, useState} from "react";
-import {chats, ChatType} from "../api";
-import type {Chat, SearchHit} from "../api";
+import {chats, ChatType, player} from "../api";
+import type {Chat, Message, SearchHit} from "../api";
 import {ChatAvatar} from "../ChatAvatar";
-import {errorMessage, formatTime, isNearBottom} from "../utils";
+import {
+    errorMessage,
+    extIcon,
+    formatSize,
+    formatTime,
+    isNearBottom,
+} from "../utils";
 
 const PAGE_SIZE = 50;
+
+/** isVideoExt 按扩展名判断是不是视频（决定用 <video> 还是 <img> 渲染预览）。 */
+function isVideoExt(ext: string) {
+    switch ((ext || "").toLowerCase().replace(/^\./, "")) {
+        case "mp4":
+        case "m4v":
+        case "mov":
+        case "webm":
+        case "mkv":
+        case "avi":
+        case "ts":
+            return true;
+        default:
+            return false;
+    }
+}
+
+// 预览地址缓存：同一进程内端口稳定，同一条消息只问一次后台。
+const hitUrlCache = new Map<string, string>();
+
+/** HitPreview 用真实媒体（原图 / 视频首帧）做搜索结果里的预览。 */
+function HitPreview({chatId, msg}: {chatId: number; msg: Message}) {
+    const media = msg.media!;
+    const key = `${chatId}:${msg.id}`;
+    const [src, setSrc] = useState(hitUrlCache.get(key) ?? "");
+    const [failed, setFailed] = useState(false);
+
+    useEffect(() => {
+        if (src) {
+            return;
+        }
+        let alive = true;
+        void (async () => {
+            try {
+                const url = await player.url(chatId, msg.id, media.name);
+                if (!alive) {
+                    return;
+                }
+                hitUrlCache.set(key, url);
+                setSrc(url);
+            } catch {
+                if (alive) {
+                    setFailed(true);
+                }
+            }
+        })();
+        return () => {
+            alive = false;
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [chatId, msg.id]);
+
+    if (failed) {
+        return <span className="hit-preview-icon">{extIcon(media.ext)}</span>;
+    }
+    if (!src) {
+        return <span className="hit-preview-icon">…</span>;
+    }
+    if (isVideoExt(media.ext)) {
+        return (
+            <video
+                className="hit-preview"
+                src={`${src}#t=0.1`}
+                preload="metadata"
+                muted
+                playsInline
+            />
+        );
+    }
+    return (
+        <img
+            className="hit-preview"
+            src={src}
+            alt={media.name}
+            loading="lazy"
+            draggable={false}
+        />
+    );
+}
 
 /** stubChat 把一条全局搜索命中还原成可打开的会话。 */
 function stubChat(hit: SearchHit): Chat {
@@ -236,6 +321,22 @@ export function ChatListPage({
                         onClick={() => onSelect(stubChat(hit), hit.message.id)}
                         title="在会话里定位这条消息"
                     >
+                        {hit.message.media ? (
+                            <div className="hit-preview-box">
+                                <HitPreview
+                                    chatId={hit.chatId}
+                                    msg={hit.message}
+                                />
+                                {hit.message.media.kind === "document" &&
+                                    isVideoExt(hit.message.media.ext) && (
+                                        <span className="hit-play">▶</span>
+                                    )}
+                            </div>
+                        ) : (
+                            <div className="hit-preview-box hit-preview-empty">
+                                💬
+                            </div>
+                        )}
                         <div className="hit-main">
                             <div className="hit-head">
                                 <span className="hit-chat">{hit.chatName}</span>
@@ -247,8 +348,20 @@ export function ChatListPage({
                                 <div className="hit-text">{hit.message.text}</div>
                             )}
                             {hit.message.media && (
-                                <div className="hit-media muted">
-                                    📎 {hit.message.media.name}
+                                <div className="hit-media">
+                                    <span className="hit-media-icon">
+                                        {extIcon(hit.message.media.ext)}
+                                    </span>
+                                    <span className="hit-media-name">
+                                        {hit.message.media.name}
+                                    </span>
+                                    <span className="muted hit-media-meta">
+                                        {formatSize(hit.message.media.size)}
+                                        {hit.message.media.width > 0 &&
+                                        hit.message.media.height > 0
+                                            ? ` · ${hit.message.media.width}×${hit.message.media.height}`
+                                            : ""}
+                                    </span>
                                 </div>
                             )}
                         </div>
