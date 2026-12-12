@@ -9,6 +9,7 @@ export {
 
 export type {
     Chat,
+    DeleteRequest,
     DesktopAccount,
     ExportResult,
     ForwardRequest,
@@ -23,6 +24,8 @@ export type {
     MsgRef,
     SearchHit,
     SearchPage,
+    SendTextRequest,
+    SendTextResult,
     Status,
     UploadProgress,
     UploadRequest,

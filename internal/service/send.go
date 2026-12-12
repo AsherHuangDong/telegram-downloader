@@ -143,3 +143,21 @@ func (s *SendService) ResolveTarget(ref string) (telegram.Chat, *ErrorPayload) {
 	}
 	return chat, nil
 }
+
+// SendText 在会话里发一条文本消息（对应界面里的输入框）。
+func (s *SendService) SendText(req telegram.SendTextRequest) (telegram.SendTextResult, *ErrorPayload) {
+	result, err := s.client.SendText(context.Background(), req)
+	if err != nil {
+		return telegram.SendTextResult{}, ptr(Failure(err))
+	}
+	return result, nil
+}
+
+// DeleteMessages 删除会话里的消息，返回实际提交的条数。
+func (s *SendService) DeleteMessages(req telegram.DeleteRequest) (int, *ErrorPayload) {
+	count, err := s.client.DeleteMessages(context.Background(), req)
+	if err != nil {
+		return 0, ptr(Failure(err))
+	}
+	return count, nil
+}

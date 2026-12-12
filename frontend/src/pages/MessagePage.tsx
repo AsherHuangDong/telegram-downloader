@@ -26,6 +26,51 @@ interface Selection {
 
 const PAGE_SIZE = 50;
 
+// 每个会话的草稿与订阅状态都存在 localStorage：
+// 切会话、关窗口都不丢，符合「每个对话一个输入框」的直觉。
+const draftKey = (chatId: number) => `td.draft.${chatId}`;
+const subKey = (chatId: number) => `td.sub.${chatId}`;
+
+function readDraft(chatId: number): string {
+    try {
+        return localStorage.getItem(draftKey(chatId)) ?? "";
+    } catch {
+        return "";
+    }
+}
+
+function writeDraft(chatId: number, text: string) {
+    try {
+        if (text) {
+            localStorage.setItem(draftKey(chatId), text);
+        } else {
+            localStorage.removeItem(draftKey(chatId));
+        }
+    } catch {
+        // 隐私模式下 localStorage 可能不可用，忽略即可。
+    }
+}
+
+function readSubscription(chatId: number): boolean {
+    try {
+        return localStorage.getItem(subKey(chatId)) === "1";
+    } catch {
+        return false;
+    }
+}
+
+function writeSubscription(chatId: number, on: boolean) {
+    try {
+        if (on) {
+            localStorage.setItem(subKey(chatId), "1");
+        } else {
+            localStorage.removeItem(subKey(chatId));
+        }
+    } catch {
+        // 同上。
+    }
+}
+
 // 预览地址缓存：同一个本地服务端口下地址是稳定的，翻回来不重复问后台。
 const previewUrlCache = new Map<string, string>();
 // 缩略图地址缓存：与上面的原图地址分开存，滚动时直接复用。
@@ -650,6 +695,8 @@ function MessageRow({
     onForward,
     onTag,
     onOpen,
+    onDelete,
+    onReply,
 }: {
     chatId: number;
     grp: MessageGroup;
@@ -665,6 +712,8 @@ function MessageRow({
     onForward?: (msgs: Message[]) => void;
     onTag?: (tag: string) => void;
     onOpen: (msg: Message) => void;
+    onDelete?: (grp: MessageGroup) => void;
+    onReply?: (msg: Message) => void;
 }) {
     const msgs = grp.msgs;
     const mediaMsgs = msgs.filter((m) => m.hasMedia && m.media);
@@ -862,8 +911,8 @@ function MessageRow({
 
             <div className="message-side">
                 <div className="message-time">{formatTime(primary.date)}</div>
-                {mediaMsgs.length > 0 && (
-                    <div className="message-actions">
+                <div className="message-actions">
+                    {mediaMsgs.length > 0 && (
                         <button
                             className="btn btn-ghost btn-xs"
                             disabled={downloading}
@@ -876,6 +925,8 @@ function MessageRow({
                         >
                             {downloading ? "…" : multi ? "全部下载" : "下载"}
                         </button>
+                    )}
+                    {mediaMsgs.length > 0 && (
                         <button
                             className="btn btn-ghost btn-xs"
                             title={
@@ -887,8 +938,22 @@ function MessageRow({
                         >
                             转发
                         </button>
-                    </div>
-                )}
+                    )}
+                    <button
+                        className="btn btn-ghost btn-xs"
+                        title="回复这条消息"
+                        onClick={() => onReply?.(primary)}
+                    >
+                        回复
+                    </button>
+                    <button
+                        className="btn btn-ghost btn-xs btn-danger-text"
+                        title="删除这条消息"
+                        onClick={() => onDelete?.(grp)}
+                    >
+                        删除
+                    </button>
+                </div>
             </div>
         </div>
     );
@@ -944,6 +1009,7 @@ export function MessagePage({
     } | null>(null);
     // 单文件下载不再自建表单：直接弹系统「另存为」，目录与文件名都在系统窗口里定。
     const listRef = useRef<HTMLDivElement | null>(null);
+    const footRef = useRef<HTMLTextAreaElement | null>(null);
 
     // 搜索状态：keyword 是输入框，activeKeyword 是已提交的查询；
     // activeKeyword 非空即进入「搜索结果」模式。
@@ -953,29 +1019,49 @@ export function MessagePage({
     const [searchOffset, setSearchOffset] = useState(0);
     const [searchHasMore, setSearchHasMore] = useState(false);
     const [searchScanned, setSearchScanned] = useState(0);
+    const [searchTotal, setSearchTotal] = useState(0);
     const [searchLoading, setSearchLoading] = useState(false);
+
+    // 发送：每个会话一份草稿（存 localStorage），切换会话时互不影响。
+    const [draft, setDraft] = useState(() => readDraft(chat.id));
+    const [sending, setSending] = useState(false);
+    const [replyTo, setReplyTo] = useState<Message | null>(null);
+    const [confirmDelete, setConfirmDelete] = useState<MessageGroup | null>(null);
+    const [deleting, setDeleting] = useState(false);
+    // 订阅：开着就定时拉最新消息（每 15 秒）。
+    const [subscribed, setSubscribed] = useState(() =>
+        readSubscription(chat.id)
+    );
+    const [unread, setUnread] = useState(0);
 
     // 用 ref 挡住滚动触发的重复请求（state 更新有延迟）。
     const listBusy = useRef(false);
     const searchBusy = useRef(false);
-    // skipMediaReload 用于「程序自己改 onlyMedia」时跳过重载（定位消息用）。
+    // skipMediaReload 用于「程序自己改范围」时跳过重载（定位消息用）。
     const skipMediaReload = useRef(false);
 
-    const searching = activeKeyword !== "";
+    // 订阅轮询要用到最新消息列表，用 ref 避免把 messages 塞进 effect 依赖里反复重建定时器。
+    const messagesRef = useRef<Message[]>([]);
+    useEffect(() => {
+        messagesRef.current = messages;
+    }, [messages]);
 
-    /** matchKind 判断一条消息是否属于当前筛选类型。 */
-    const matchKind = (kind: string, msg: Message) => {
-        if (kind === "photo" || kind === "document") {
-            return msg.media?.kind === kind;
-        }
-        return true;
-    };
+    // 切会话：清空上一会话的草稿视图、回复目标、未读计数与待确认删除。
+    useEffect(() => {
+        setDraft(readDraft(chat.id));
+        setSubscribed(readSubscription(chat.id));
+        setReplyTo(null);
+        setUnread(0);
+        setConfirmDelete(null);
+    }, [chat.id]);
+
+    const searching = activeKeyword !== "";
 
     const load = async (
         nextOffset: number,
         append: boolean,
         anchorId = 0,
-        media = onlyMedia
+        listKind = filter
     ) => {
         if (listBusy.current) {
             return;
@@ -984,28 +1070,17 @@ export function MessagePage({
         setLoading(true);
         setError("");
         try {
-            let page = await chats.messages(
+            const page = await chats.messages(
                 chat.id,
                 nextOffset,
                 PAGE_SIZE,
-                media,
+                listKind,
                 anchorId
             );
-            let list = (page?.messages ?? []).filter((m) => matchKind(filter, m));
-            let oldest = page?.oldestId ?? 0;
-            let more = page?.hasMore ?? false;
-            // 按「视频/文件」「图片」筛选时，一页里可能一条都不匹配，继续往后翻几页。
-            let rounds = 0;
-            while (list.length === 0 && more && rounds < 3) {
-                page = await chats.messages(chat.id, oldest, PAGE_SIZE, media, 0);
-                list = (page?.messages ?? []).filter((m) => matchKind(filter, m));
-                oldest = page?.oldestId ?? 0;
-                more = page?.hasMore ?? false;
-                rounds++;
-            }
+            const list = page?.messages ?? [];
             setMessages((prev) => (append ? [...prev, ...list] : list));
-            setOffsetId(oldest);
-            setHasMore(more);
+            setOffsetId(page?.oldestId ?? 0);
+            setHasMore(page?.hasMore ?? false);
             if (anchorId > 0) {
                 setHighlightId(anchorId);
             }
@@ -1034,42 +1109,23 @@ export function MessagePage({
         setSearchLoading(true);
         setError("");
         try {
-            let page = await chats.search(
+            // 范围交给后端（服务端过滤器），前端不再二次过滤，
+            // 否则「图片 / 视频文件」会被前端再筛一遍，看着比官方客户端少。
+            const page = await chats.search(
                 chat.id,
                 query,
-                onlyMedia,
+                filter,
                 PAGE_SIZE,
                 offset
             );
-            let list = (page?.hits ?? []).filter((h) =>
-                matchKind(filter, h.message)
-            );
-            let oldest = page?.oldestId ?? 0;
-            let more = page?.hasMore ?? false;
-            let scanned = page?.scanned ?? 0;
-            let rounds = 0;
-            while (list.length === 0 && more && rounds < 3) {
-                page = await chats.search(
-                    chat.id,
-                    query,
-                    onlyMedia,
-                    PAGE_SIZE,
-                    oldest
-                );
-                list = (page?.hits ?? []).filter((h) =>
-                    matchKind(filter, h.message)
-                );
-                oldest = page?.oldestId ?? 0;
-                more = page?.hasMore ?? false;
-                scanned += page?.scanned ?? 0;
-                rounds++;
-            }
+            const list = page?.hits ?? [];
             setHits((prev) => (append ? [...prev, ...list] : list));
-            setSearchOffset(oldest);
-            setSearchHasMore(more);
+            setSearchOffset(page?.oldestId ?? 0);
+            setSearchHasMore(page?.hasMore ?? false);
             setSearchScanned((prev) =>
-                append ? prev + scanned : scanned
+                append ? prev + (page?.scanned ?? 0) : (page?.scanned ?? 0)
             );
+            setSearchTotal(page?.total ?? 0);
         } catch (err) {
             setError(errorMessage(err));
         } finally {
@@ -1091,7 +1147,7 @@ export function MessagePage({
         if (initialMessageId > 0 && onlyMedia) {
             skipMediaReload.current = true;
             setFilter("all");
-            load(0, false, initialMessageId, false);
+            load(0, false, initialMessageId, "all");
             return;
         }
         load(0, false, initialMessageId);
@@ -1204,7 +1260,7 @@ export function MessagePage({
         if (!msg.hasMedia && onlyMedia) {
             skipMediaReload.current = true;
             setFilter("all");
-            load(0, false, msg.id, false);
+            load(0, false, msg.id, "all");
             return;
         }
         load(0, false, msg.id);
@@ -1558,6 +1614,103 @@ export function MessagePage({
         }
     };
 
+    /** sendText 发送输入框里的内容；成功后刷新最新一页。 */
+    const sendText = async () => {
+        const text = draft.trim();
+        if (!text || sending) {
+            return;
+        }
+        setSending(true);
+        setError("");
+        try {
+            await send.text({
+                chatId: chat.id,
+                text,
+                replyTo: replyTo?.id ?? 0,
+                topic: 0,
+            });
+            setDraft("");
+            writeDraft(chat.id, "");
+            setReplyTo(null);
+            setNote("已发送");
+            if (!searching) {
+                await load(0, false);
+                if (listRef.current) {
+                    listRef.current.scrollTop = 0;
+                }
+            }
+        } catch (err) {
+            setError(errorMessage(err));
+        } finally {
+            setSending(false);
+        }
+    };
+
+    /** deleteGroup 删除整条消息（相册一次删干净）。 */
+    const deleteGroup = async (grp: MessageGroup) => {
+        const ids = grp.msgs.map((m) => m.id);
+        setDeleting(true);
+        setError("");
+        try {
+            await send.remove({
+                chatId: chat.id,
+                messageIds: ids,
+                revoke: true,
+            });
+            setMessages((prev) => prev.filter((m) => !ids.includes(m.id)));
+            setHits((prev) => prev.filter((h) => !ids.includes(h.message.id)));
+            setSelection((prev) => {
+                const next = {...prev};
+                ids.forEach((id) => delete next[id]);
+                return next;
+            });
+            setConfirmDelete(null);
+            setNote(ids.length > 1 ? `已删除 ${ids.length} 条消息` : "已删除");
+        } catch (err) {
+            setError(errorMessage(err));
+        } finally {
+            setDeleting(false);
+        }
+    };
+
+    /** toggleSubscribe 打开后每 15 秒拉一次最新消息，新消息插到顶部。 */
+    const toggleSubscribe = () => {
+        const next = !subscribed;
+        setSubscribed(next);
+        writeSubscription(chat.id, next);
+        setNote(next ? "已订阅，新消息会自动出现" : "已取消订阅");
+    };
+
+    useEffect(() => {
+        if (!subscribed) {
+            return;
+        }
+        let stopped = false;
+        const tick = async () => {
+            if (stopped || searching || sending) {
+                return;
+            }
+            try {
+                const page = await chats.messages(chat.id, 0, PAGE_SIZE, filter, 0);
+                const list = page?.messages ?? [];
+                const newest = messagesRef.current[0]?.id ?? 0;
+                const fresh = newest ? list.filter((m) => m.id > newest) : [];
+                if (fresh.length > 0) {
+                    setMessages((prev) => [...fresh, ...prev]);
+                    setUnread((prev) => prev + fresh.length);
+                }
+            } catch {
+                // 轮询失败不打扰用户，下一轮再试。
+            }
+        };
+        const timer = setInterval(tick, 15000);
+        return () => {
+            stopped = true;
+            clearInterval(timer);
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [subscribed, chat.id, filter, searching, sending]);
+
     const footerText = searching
         ? searchHasMore
             ? "滚动到底部自动加载更多结果…"
@@ -1581,6 +1734,22 @@ export function MessagePage({
                     )}
                 </div>
                 <div className="batch-controls">
+                    <button
+                        className={
+                            subscribed
+                                ? "btn btn-primary btn-sm"
+                                : "btn btn-ghost btn-sm"
+                        }
+                        title={
+                            subscribed
+                                ? "已订阅：每 15 秒自动拉取新消息"
+                                : "订阅这个会话，有新消息自动显示"
+                        }
+                        onClick={toggleSubscribe}
+                    >
+                        {subscribed ? "已订阅" : "订阅"}
+                        {unread > 0 ? ` ${unread}` : ""}
+                    </button>
                     <select
                         className="input input-sm"
                         value={filter}
@@ -1639,7 +1808,7 @@ export function MessagePage({
                     <span className="muted">
                         {searchLoading
                             ? "搜索中…"
-                            : `命中 ${hits.length} 条 · 扫描 ${searchScanned} 条`}
+                            : `${searchTotal > 0 ? `共 ${searchTotal} 条命中 · ` : ""}已载入 ${hits.length} 条 · 扫描 ${searchScanned} 条`}
                     </span>
                 )}
             </div>
@@ -1651,7 +1820,7 @@ export function MessagePage({
                     ? hits.length === 0 &&
                       !searchLoading && (
                           <div className="empty">
-                              {onlyMedia && searchScanned > 0
+                              {filter !== "all" && searchScanned > 0
                                   ? "没有匹配的媒体消息；把右上角切到「全部消息」可搜文本"
                                   : "没有匹配的消息"}
                           </div>
@@ -1676,6 +1845,13 @@ export function MessagePage({
                         onForward={setForwardMsgs}
                         onTag={searchTag}
                         onOpen={openMedia}
+                        onDelete={(g) => setConfirmDelete(g)}
+                        onReply={(m) => {
+                            setReplyTo(m);
+                            requestAnimationFrame(() =>
+                                footRef.current?.focus()
+                            );
+                        }}
                     />
                 ))}
 
@@ -1689,6 +1865,90 @@ export function MessagePage({
             </div>
 
             {note && <div className="toast-inline">{note}</div>}
+
+            <div className="composer">
+                {replyTo && (
+                    <div className="composer-reply">
+                        <span className="composer-reply-label">回复</span>
+                        <span className="composer-reply-text">
+                            {replyTo.text
+                                ? replyTo.text.slice(0, 60)
+                                : replyTo.media
+                                  ? replyTo.media.name
+                                  : `消息 ${replyTo.id}`}
+                        </span>
+                        <button
+                            className="input-clear"
+                            title="取消回复"
+                            onClick={() => setReplyTo(null)}
+                        >
+                            ×
+                        </button>
+                    </div>
+                )}
+                <div className="composer-row">
+                    <textarea
+                        ref={footRef}
+                        className="input composer-input"
+                        placeholder="发消息给这个会话（Enter 发送，Shift+Enter 换行）"
+                        value={draft}
+                        rows={1}
+                        onChange={(e) => {
+                            setDraft(e.target.value);
+                            writeDraft(chat.id, e.target.value);
+                        }}
+                        onKeyDown={(e) => {
+                            if (e.key === "Enter" && !e.shiftKey) {
+                                e.preventDefault();
+                                void sendText();
+                            }
+                        }}
+                    />
+                    <button
+                        className="btn btn-primary"
+                        disabled={sending || draft.trim() === ""}
+                        onClick={() => void sendText()}
+                    >
+                        {sending ? "发送中…" : "发送"}
+                    </button>
+                </div>
+            </div>
+
+            {confirmDelete && (
+                <div
+                    className="modal-backdrop"
+                    onClick={() => setConfirmDelete(null)}
+                >
+                    <div
+                        className="modal-card"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <h3>删除消息</h3>
+                        <div className="muted modal-sub">
+                            将从 {chat.title} 删除{" "}
+                            {confirmDelete.msgs.length > 1
+                                ? `这 ${confirmDelete.msgs.length} 条消息`
+                                : `消息 ${confirmDelete.msgs[0].id}`}
+                            ，同时删除对方那边的副本，不可恢复。
+                        </div>
+                        <div className="modal-actions">
+                            <button
+                                className="btn btn-ghost"
+                                onClick={() => setConfirmDelete(null)}
+                            >
+                                取消
+                            </button>
+                            <button
+                                className="btn btn-danger"
+                                disabled={deleting}
+                                onClick={() => void deleteGroup(confirmDelete)}
+                            >
+                                {deleting ? "删除中…" : "删除"}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
 
             {forwardMsgs.length > 0 && (
                 <div

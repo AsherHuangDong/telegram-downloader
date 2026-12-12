@@ -82,6 +82,26 @@ export enum ChatType {
 };
 
 /**
+ * DeleteRequest 是删除消息的参数。
+ */
+export interface DeleteRequest {
+    /**
+     * ChatID 目标会话 ID。
+     */
+    "chatId": number;
+
+    /**
+     * MessageIDs 要删除的消息 ID 列表。
+     */
+    "messageIds": number[] | null;
+
+    /**
+     * Revoke 是否同时删除对方 / 其他成员那边的副本（默认 true）。
+     */
+    "revoke": boolean | null;
+}
+
+/**
  * DesktopAccount 是从 Telegram Desktop 目录中解析出的一个账号。
  */
 export interface DesktopAccount {
@@ -536,6 +556,11 @@ export interface SearchPage {
     "nextPeerId": number;
 
     /**
+     * NextPeerKind 全局搜索下一夜的会话类型。
+     */
+    "nextPeerKind": string;
+
+    /**
      * NextOffsetID 全局搜索的下一页游标。
      */
     "nextOffsetId": number;
@@ -544,6 +569,56 @@ export interface SearchPage {
      * Scanned 服务端本页实际返回的原始条数（用于解释过滤后变少）。
      */
     "scanned": number;
+
+    /**
+     * Total 服务端报告的命中总数（拿不到时为 0）。
+     */
+    "total": number;
+}
+
+/**
+ * SendTextRequest 是发一条纯文本消息的参数。
+ */
+export interface SendTextRequest {
+    /**
+     * ChatID 目标会话 ID。
+     */
+    "chatId": number;
+
+    /**
+     * Text 消息正文（支持 Telegram 的 Markdown 子集，由服务端解析）。
+     */
+    "text": string;
+
+    /**
+     * ReplyTo 回复哪条消息；0 表示普通消息。
+     */
+    "replyTo": number;
+
+    /**
+     * Topic 话题 / 论坛分区的顶层消息 ID；0 表示主区。
+     */
+    "topic": number;
+}
+
+/**
+ * SendTextResult 是发送结果。
+ */
+export interface SendTextResult {
+    /**
+     * ChatID 目标会话 ID。
+     */
+    "chatId": number;
+
+    /**
+     * MessageID 新消息 ID。
+     */
+    "messageId": number;
+
+    /**
+     * Date 服务端时间戳。
+     */
+    "date": number;
 }
 
 /**

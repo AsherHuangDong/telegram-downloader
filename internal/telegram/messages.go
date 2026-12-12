@@ -73,8 +73,10 @@ type MessageQuery struct {
 	OffsetID int `json:"offsetId"`
 	// Limit 返回条数上限，<=0 时使用默认值 50。
 	Limit int `json:"limit"`
-	// OnlyMedia 只返回带媒体的消息。
+	// OnlyMedia 只返回带媒体的消息（旧调用方式，等价于 Kind=media）。
 	OnlyMedia bool `json:"onlyMedia"`
+	// Kind 列表范围：all / media / photo / document。
+	Kind string `json:"kind"`
 	// AnchorID 定位消息 ID：非 0 时以这条消息为起点向前翻页（搜索结果跳转用）。
 	AnchorID int `json:"anchorId"`
 }
@@ -126,61 +128,78 @@ func (c *Client) ListMessages(ctx context.Context, q MessageQuery) (MessagePage,
 		offsetID--
 	}
 
-	result, err := api.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
-		Peer:       inputPeer,
-		OffsetID:   offsetID,
-		Limit:      limit,
-		OffsetDate: 0,
-		AddOffset:  0,
-		MaxID:      0,
-		MinID:      0,
-		Hash:       0,
-	})
-	if err != nil {
-		return MessagePage{}, apperr.Wrap(apperr.CodeNetwork, "获取消息历史失败", err)
-	}
+	page := MessagePage{Messages: make([]Message, 0, limit)}
+	seen := make(map[int]struct{}, limit)
+	kind := normalizeKind(q.Kind, q.OnlyMedia)
 
-	var raw []tg.MessageClass
-	switch r := result.(type) {
-	case *tg.MessagesMessages:
-		raw = r.Messages
-	case *tg.MessagesMessagesSlice:
-		raw = r.Messages
-	case *tg.MessagesChannelMessages:
-		raw = r.Messages
-	default:
-		return MessagePage{}, apperr.New(apperr.CodeNetwork, "服务器返回了未知的消息类型")
-	}
-
-	page := MessagePage{Messages: make([]Message, 0, len(raw))}
-	for _, msg := range raw {
-		m, ok := msg.(*tg.Message)
-		if !ok {
-			continue
-		}
-		// 顺手缓存原始消息：后面要缩略图 / 清晰度时就不用再走一次 RPC。
-		c.cacheMessage(q.ChatID, m)
-
-		view, ok := messageView(m)
-		if !ok {
-			continue
-		}
-		if q.OnlyMedia && !view.HasMedia {
-			continue
+	// 勾了「全部媒体 / 视频文件 / 图片」时，一页 50 条里可能只有几条带媒体。
+	// 只取一页会让用户以为「消息只有这么点」，所以按需继续向前翻，凑够 limit 条。
+	for round := 0; round < maxSearchRounds && len(page.Messages) < limit; round++ {
+		result, err := api.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
+			Peer:       inputPeer,
+			OffsetID:   offsetID,
+			Limit:      limit,
+			OffsetDate: 0,
+			AddOffset:  0,
+			MaxID:      0,
+			MinID:      0,
+			Hash:       0,
+		})
+		if err != nil {
+			return MessagePage{}, apperr.Wrap(apperr.CodeNetwork, "获取消息历史失败", err)
 		}
 
-		page.Messages = append(page.Messages, view)
-	}
-
-	// 找出本页最旧一条（原始顺序里最后一条就是最旧的）。
-	if len(raw) > 0 {
-		if last, ok := raw[len(raw)-1].(*tg.Message); ok {
-			page.OldestID = last.ID
+		var raw []tg.MessageClass
+		switch r := result.(type) {
+		case *tg.MessagesMessages:
+			raw = r.Messages
+		case *tg.MessagesMessagesSlice:
+			raw = r.Messages
+		case *tg.MessagesChannelMessages:
+			raw = r.Messages
+		default:
+			return MessagePage{}, apperr.New(apperr.CodeNetwork, "服务器返回了未知的消息类型")
 		}
-	}
 
-	// 结果数量达到 limit 说明可能还有更多。
-	page.HasMore = len(raw) >= limit && page.OldestID > 0
+		lastID := 0
+		stop := false
+		for _, msg := range raw {
+			m, ok := msg.(*tg.Message)
+			if !ok {
+				continue
+			}
+			lastID = m.ID
+			// 顺手缓存原始消息：后面要缩略图 / 清晰度时就不用再走一次 RPC。
+			c.cacheMessage(q.ChatID, m)
+
+			view, ok := messageView(m)
+			if !ok {
+				continue
+			}
+			if !searchMatches(kind, view) {
+				continue
+			}
+			if _, dup := seen[m.ID]; dup {
+				continue
+			}
+			seen[m.ID] = struct{}{}
+			page.Messages = append(page.Messages, view)
+			if len(page.Messages) >= limit {
+				stop = true
+				break
+			}
+		}
+
+		if lastID == 0 {
+			break
+		}
+		page.OldestID = lastID
+		page.HasMore = len(raw) >= limit
+		if stop || !page.HasMore {
+			break
+		}
+		offsetID = lastID
+	}
 
 	return page, nil
 }

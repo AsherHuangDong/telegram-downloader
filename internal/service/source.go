@@ -251,6 +251,43 @@ func (s *SourceService) StartFromJSON(paths []string, dir string, expandGroup bo
 	return BatchResult{TaskID: taskID, Count: len(items)}, nil
 }
 
+// StartItems 把界面上勾选好的条目直接加入下载队列。
+//
+// dir 为默认保存目录；items 里带 TargetPath 的条目按用户指定的完整路径落盘
+// （单个文件「另存为」走这条路），其余条目仍按 dir + 原名保存。
+func (s *SourceService) StartItems(dir string, items []download.ItemSpec) (BatchResult, *ErrorPayload) {
+	clean := make([]download.ItemSpec, 0, len(items))
+	needsDir := false
+	for _, item := range items {
+		if item.ChatID == 0 || item.MessageID <= 0 {
+			continue
+		}
+		if strings.TrimSpace(item.TargetPath) == "" {
+			needsDir = true
+		}
+		clean = append(clean, item)
+	}
+	if len(clean) == 0 {
+		return BatchResult{}, ptr(Failuref(apperr.CodeNotFound, "没有勾选要下载的文件"))
+	}
+
+	dir = strings.TrimSpace(dir)
+	if needsDir && dir == "" {
+		return BatchResult{}, ptr(Failuref(apperr.CodeInvalidArgument, "请先选择下载目录"))
+	}
+	if needsDir {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return BatchResult{}, ptr(Failuref(apperr.CodeIO, "创建下载目录失败："+err.Error()))
+		}
+	}
+
+	taskID, err := s.manager.Start(context.Background(), dir, clean)
+	if err != nil {
+		return BatchResult{}, ptr(Failure(err))
+	}
+	return BatchResult{TaskID: taskID, Count: len(clean)}, nil
+}
+
 // expandLinkItems 把相册里的单条链接扩展成整组。
 func (s *SourceService) expandLinkItems(ctx context.Context, items []telegram.LinkItem) ([]telegram.LinkItem, error) {
 	byChat := make(map[int64][]telegram.LinkItem)

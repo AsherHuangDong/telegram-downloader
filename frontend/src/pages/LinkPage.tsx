@@ -5,7 +5,13 @@
 //   - 导出消息（tdl chat export）
 import {useEffect, useMemo, useState} from "react";
 import {dialogs, exporter, links} from "../api";
-import type {JSONInspect, LinkPreview, MessageExportResult} from "../api";
+import type {
+    ItemSpec,
+    JSONInspect,
+    LinkItem,
+    LinkPreview,
+    MessageExportResult,
+} from "../api";
 import {errorMessage, formatSize} from "../utils";
 
 type Section = "link" | "json" | "export";
@@ -90,30 +96,101 @@ function LinkSection({dir}: {dir: string}) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
     const [ok, setOk] = useState("");
+    // 勾选状态：键为 chatId-messageId，默认全选，用户可以取消不想下的那几个。
+    const [picked, setPicked] = useState<Record<string, boolean>>({});
+    const [oneBusy, setOneBusy] = useState("");
+
+    const keyOf = (item: LinkItem) => `${item.chatId}-${item.messageId}`;
+
+    /** toItem 把链接预览条目变成下载条目（保留原文件名）。 */
+    const toItem = (item: LinkItem): ItemSpec => ({
+        chatId: item.chatId,
+        chatName: item.chatName,
+        messageId: item.messageId,
+        originalName: item.fileName || `file_${item.messageId}`,
+        customName: "",
+        caption: item.caption ?? "",
+    });
 
     const runPreview = async () => {
         setBusy(true);
         setError("");
         setOk("");
         try {
-            setPreview(await links.preview(raw, expandGroup));
+            const result = await links.preview(raw, expandGroup);
+            setPreview(result);
+            const next: Record<string, boolean> = {};
+            (result.items ?? []).forEach((item) => {
+                next[keyOf(item)] = true;
+            });
+            setPicked(next);
         } catch (err) {
             setError(errorMessage(err));
             setPreview(null);
+            setPicked({});
         } finally {
             setBusy(false);
         }
     };
 
+    const items = preview?.items ?? [];
+    const chosen = items.filter((item) => picked[keyOf(item)]);
+    const chosenBytes = chosen.reduce((sum, item) => sum + (item.size ?? 0), 0);
+    const allPicked = items.length > 0 && chosen.length === items.length;
+
+    const toggleAll = () => {
+        const next: Record<string, boolean> = {};
+        items.forEach((item) => {
+            next[keyOf(item)] = !allPicked;
+        });
+        setPicked(next);
+    };
+
+    /** saveOneLink 下载单个文件：弹系统「另存为」，默认原文件名，可改目录和文件名。 */
+    const saveOneLink = async (item: LinkItem) => {
+        setError("");
+        setOk("");
+        setOneBusy(keyOf(item));
+        try {
+            const target = await dialogs.saveFile(
+                "保存文件",
+                dir,
+                toItem(item).originalName
+            );
+            if (!target) {
+                return; // 用户取消
+            }
+            const sep = target.includes("\\") ? "\\" : "/";
+            const at = target.lastIndexOf(sep);
+            const folder = at > 0 ? target.slice(0, at) : dir;
+            const name = at >= 0 ? target.slice(at + 1) : target;
+            const res = await links.startItems(folder, [
+                {...toItem(item), targetPath: target} as ItemSpec,
+            ]);
+            setOk(`已加入下载队列：${name}（${res.count} 个文件）`);
+        } catch (err) {
+            setError(errorMessage(err));
+        } finally {
+            setOneBusy("");
+        }
+    };
+
+    /** runStart 只下勾选的那些，默认目录 + 原文件名。 */
     const runStart = async () => {
+        if (chosen.length === 0) {
+            setError("请至少勾选一个文件");
+            return;
+        }
+        if (!dir) {
+            setError("请先选择下载目录");
+            return;
+        }
         setBusy(true);
         setError("");
         setOk("");
         try {
-            const res = await links.start(raw, dir, expandGroup, newestFirst);
-            setOk(
-                `已创建下载任务：${res.count} 个文件，共 ${formatSize(res.bytes)}`
-            );
+            const res = await links.startItems(dir, chosen.map(toItem));
+            setOk(`已创建下载任务：${res.count} 个文件，共 ${formatSize(chosenBytes)}`);
         } catch (err) {
             setError(errorMessage(err));
         } finally {
@@ -194,10 +271,14 @@ function LinkSection({dir}: {dir: string}) {
                 </button>
                 <button
                     className="btn btn-primary"
-                    disabled={busy || raw.trim() === ""}
+                    disabled={busy || items.length === 0 || chosen.length === 0}
                     onClick={runStart}
                 >
-                    开始下载
+                    {busy
+                        ? "处理中…"
+                        : items.length > 0
+                          ? `下载勾选的 ${chosen.length} 个`
+                          : "开始下载"}
                 </button>
             </div>
 
@@ -208,13 +289,42 @@ function LinkSection({dir}: {dir: string}) {
                 <div className="settings-card">
                     <div className="tool-summary">
                         共 {preview.count} 个文件 · {formatSize(preview.bytes)}
+                        {items.length > 0 && (
+                            <>
+                                {" "}
+                                · 已选 {chosen.length} 个（
+                                {formatSize(chosenBytes)}）
+                            </>
+                        )}
+                        {items.length > 0 && (
+                            <button
+                                className="btn btn-ghost btn-xs"
+                                style={{marginLeft: 10}}
+                                onClick={toggleAll}
+                            >
+                                {allPicked ? "取消全选" : "全选"}
+                            </button>
+                        )}
                     </div>
                     <div className="history-list">
-                        {(preview.items ?? []).map((item) => (
+                        {items.map((item) => (
                             <div
                                 className="history-item"
-                                key={`${item.chatId}-${item.messageId}`}
+                                key={keyOf(item)}
                             >
+                                <label className="history-check">
+                                    <input
+                                        type="checkbox"
+                                        checked={!!picked[keyOf(item)]}
+                                        onChange={(e) =>
+                                            setPicked((prev) => ({
+                                                ...prev,
+                                                [keyOf(item)]:
+                                                    e.target.checked,
+                                            }))
+                                        }
+                                    />
+                                </label>
                                 <div className="history-main">
                                     <div className="history-name">
                                         {item.fileName || `消息 ${item.messageId}`}
@@ -228,6 +338,14 @@ function LinkSection({dir}: {dir: string}) {
                                             : ""}
                                     </div>
                                 </div>
+                                <button
+                                    className="btn btn-ghost btn-sm"
+                                    disabled={oneBusy === keyOf(item)}
+                                    title="选择目录和文件名后下载这一个"
+                                    onClick={() => void saveOneLink(item)}
+                                >
+                                    {oneBusy === keyOf(item) ? "…" : "下载"}
+                                </button>
                             </div>
                         ))}
                     </div>

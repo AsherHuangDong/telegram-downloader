@@ -14,6 +14,10 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wails
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
+import * as download$0 from "../download/models.js";
+
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
 import * as $models from "./models.js";
 
 /**
@@ -35,6 +39,16 @@ export function PreviewLinks(raw: string, expandGroup: boolean): $CancellablePro
  */
 export function StartFromJSON(paths: string[] | null, dir: string, expandGroup: boolean, newestFirst: boolean): $CancellablePromise<[$models.BatchResult, $models.ErrorPayload | null]> {
     return $Call.ByID(4098923591, paths, dir, expandGroup, newestFirst);
+}
+
+/**
+ * StartItems 把界面上勾选好的条目直接加入下载队列。
+ * 
+ * dir 为默认保存目录；items 里带 TargetPath 的条目按用户指定的完整路径落盘
+ * （单个文件「另存为」走这条路），其余条目仍按 dir + 原名保存。
+ */
+export function StartItems(dir: string, items: download$0.ItemSpec[] | null): $CancellablePromise<[$models.BatchResult, $models.ErrorPayload | null]> {
+    return $Call.ByID(1518539979, dir, items);
 }
 
 /**

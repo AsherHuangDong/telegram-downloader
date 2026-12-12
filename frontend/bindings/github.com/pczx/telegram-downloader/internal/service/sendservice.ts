@@ -26,6 +26,13 @@ export function CollectFiles(paths: string[] | null, includes: string[] | null, 
 }
 
 /**
+ * DeleteMessages 删除会话里的消息，返回实际提交的条数。
+ */
+export function DeleteMessages(req: telegram$0.DeleteRequest): $CancellablePromise<[number, $models.ErrorPayload | null]> {
+    return $Call.ByID(1577752715, req);
+}
+
+/**
  * Forward 执行转发/复制。
  */
 export function Forward(req: telegram$0.ForwardRequest): $CancellablePromise<[telegram$0.ForwardResult, $models.ErrorPayload | null]> {
@@ -50,6 +57,13 @@ export function ParseTargets(raw: string): $CancellablePromise<[$models.TargetPr
  */
 export function ResolveTarget(ref: string): $CancellablePromise<[telegram$0.Chat, $models.ErrorPayload | null]> {
     return $Call.ByID(1956532493, ref);
+}
+
+/**
+ * SendText 在会话里发一条文本消息（对应界面里的输入框）。
+ */
+export function SendText(req: telegram$0.SendTextRequest): $CancellablePromise<[telegram$0.SendTextResult, $models.ErrorPayload | null]> {
+    return $Call.ByID(4166872725, req);
 }
 
 /**

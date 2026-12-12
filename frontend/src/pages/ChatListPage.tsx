@@ -85,11 +85,13 @@ export function ChatListPage({
     const [cursor, setCursor] = useState({
         offsetRate: 0,
         offsetPeerId: 0,
+        offsetPeerKind: "",
         offsetId: 0,
     });
     const [hitsHasMore, setHitsHasMore] = useState(false);
     const [hitsLoading, setHitsLoading] = useState(false);
     const [scanned, setScanned] = useState(0);
+    const [searchTotal, setSearchTotal] = useState(0);
     const hitsBusy = useRef(false);
 
     const loadChats = async (nextOffset: number, query: string, append: boolean) => {
@@ -113,7 +115,12 @@ export function ChatListPage({
 
     const runSearch = async (
         query: string,
-        next: {offsetRate: number; offsetPeerId: number; offsetId: number},
+        next: {
+            offsetRate: number;
+            offsetPeerId: number;
+            offsetPeerKind: string;
+            offsetId: number;
+        },
         append: boolean,
         attempt = 0
     ) => {
@@ -127,16 +134,19 @@ export function ChatListPage({
         hitsBusy.current = true;
         setHitsLoading(true);
         try {
-            const page = await chats.searchGlobal(query, false, PAGE_SIZE, next);
+            // 全局搜索固定搜「全部消息」，范围在会话内再筛。
+            const page = await chats.searchGlobal(query, "all", PAGE_SIZE, next);
             const list = page?.hits ?? [];
             setHits((prev) => (append ? [...prev, ...list] : list));
             setCursor({
                 offsetRate: page?.nextRate ?? 0,
                 offsetPeerId: page?.nextPeerId ?? 0,
+                offsetPeerKind: page?.nextPeerKind ?? "",
                 offsetId: page?.nextOffsetId ?? 0,
             });
             setHitsHasMore(page?.hasMore ?? false);
             setScanned((prev) => (append ? prev + (page?.scanned ?? 0) : (page?.scanned ?? 0)));
+            setSearchTotal(page?.total ?? 0);
         } catch (err) {
             setError(errorMessage(err));
         } finally {
@@ -157,6 +167,7 @@ export function ChatListPage({
                 setHits([]);
                 setHitsHasMore(false);
                 setScanned(0);
+                setSearchTotal(0);
                 return;
             }
             if (q === activeKeyword) {
@@ -166,8 +177,12 @@ export function ChatListPage({
             setHits([]);
             setHitsHasMore(false);
             setScanned(0);
-            setCursor({offsetRate: 0, offsetPeerId: 0, offsetId: 0});
-            runSearch(q, {offsetRate: 0, offsetPeerId: 0, offsetId: 0}, false);
+            setCursor({offsetRate: 0, offsetPeerId: 0, offsetPeerKind: "", offsetId: 0});
+            runSearch(
+                q,
+                {offsetRate: 0, offsetPeerId: 0, offsetPeerKind: "", offsetId: 0},
+                false
+            );
         }, 350);
         return () => clearTimeout(timer);
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -264,8 +279,8 @@ export function ChatListPage({
                                 ? `正在搜索标签 ${query}…`
                                 : "正在搜索消息…"
                             : query.startsWith("#")
-                              ? `标签 ${query} 命中 ${hits.length} 条 · 扫描 ${scanned} 条`
-                              : `消息命中 ${hits.length} 条 · 扫描 ${scanned} 条`}
+                              ? `标签 ${query} 命中 ${searchTotal > 0 ? searchTotal : hits.length} 条 · 扫描 ${scanned} 条`
+                              : `消息命中 ${searchTotal > 0 ? searchTotal : hits.length} 条 · 扫描 ${scanned} 条`}
                     </div>
                 )}
 

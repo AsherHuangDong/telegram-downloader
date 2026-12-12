@@ -158,7 +158,7 @@ export const chats = {
         chatId: number,
         offsetId: number,
         limit: number,
-        onlyMedia: boolean,
+        kind: string,
         anchorId = 0
     ) =>
         unwrap(
@@ -166,16 +166,16 @@ export const chats = {
                 chatId,
                 offsetId,
                 limit,
-                onlyMedia,
+                kind,
                 anchorId
             ),
             "获取消息失败"
         ),
-    /** search 搜索本会话的消息；offsetId 传上一页的 oldestId。 */
+    /** search 搜索本会话的消息；kind 为 all / media / photo / document。 */
     search: async (
         chatId: number,
         query: string,
-        onlyMedia: boolean,
+        kind: string,
         limit: number,
         offsetId: number
     ) =>
@@ -183,30 +183,37 @@ export const chats = {
             await ChatService.SearchMessages(
                 chatId,
                 query,
-                onlyMedia,
+                kind,
                 limit,
                 offsetId,
                 0,
-                0
+                0,
+                ""
             ),
             "搜索消息失败"
         ),
-    /** searchGlobal 在全部会话里搜索；首页游标全传 0。 */
+    /** searchGlobal 在全部会话里搜索；首页游标全传空值。 */
     searchGlobal: async (
         query: string,
-        onlyMedia: boolean,
+        kind: string,
         limit: number,
-        cursor: {offsetRate: number; offsetPeerId: number; offsetId: number}
+        cursor: {
+            offsetRate: number;
+            offsetPeerId: number;
+            offsetPeerKind: string;
+            offsetId: number;
+        }
     ) =>
         unwrap(
             await ChatService.SearchMessages(
                 0,
                 query,
-                onlyMedia,
+                kind,
                 limit,
                 cursor.offsetId,
                 cursor.offsetRate,
-                cursor.offsetPeerId
+                cursor.offsetPeerId,
+                cursor.offsetPeerKind
             ),
             "全局搜索消息失败"
         ),
@@ -382,6 +389,12 @@ export const links = {
             await SourceService.StartLinks(raw, dir, expandGroup, newestFirst),
             "从链接下载失败"
         ),
+    /** startItems 把用户勾选好的条目加入下载队列（dir 为默认目录）。 */
+    startItems: async (dir: string, items: downloadModels.ItemSpec[]) =>
+        unwrap(
+            await SourceService.StartItems(dir, items),
+            "从选中文件开始下载失败"
+        ),
     /** inspectJSON 解析官方客户端 / 本应用导出的 JSON。 */
     inspectJSON: async (paths: string[]) =>
         unwrap(await SourceService.InspectJSON(paths), "解析 JSON 失败"),
@@ -433,6 +446,12 @@ export const send = {
         ),
     resolveTarget: async (ref: string) =>
         unwrap(await SendService.ResolveTarget(ref), "无法解析目标会话"),
+    /** text 在会话里发一条文本消息。 */
+    text: async (req: telegramModels.SendTextRequest) =>
+        unwrap(await SendService.SendText(req), "发送消息失败"),
+    /** remove 删除会话里的消息，返回提交条数。 */
+    remove: async (req: telegramModels.DeleteRequest) =>
+        unwrap(await SendService.DeleteMessages(req), "删除消息失败"),
 };
 
 // ---- 本地 HTTP 服务（tdl --serve） ----

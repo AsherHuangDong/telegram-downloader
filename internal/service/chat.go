@@ -31,18 +31,22 @@ func (s *ChatService) ListChats(offset int, limit int, search string) ([]telegra
 
 // SearchMessages 搜索消息：chatID 为 0 时在全部会话里搜，否则只搜该会话。
 //
-// offsetRate / offsetPeerID / offsetID 是「全部会话」搜索的翻页游标，
-// 首页全传 0；会话内搜索只用 offsetID。
-func (s *ChatService) SearchMessages(chatID int64, query string, onlyMedia bool, limit int,
-	offsetID int, offsetRate int, offsetPeerID int64) (telegram.SearchPage, *ErrorPayload) {
+// kind 取值 all / media / photo / document；photo 与 document 交给服务端过滤器，
+// 结果与官方客户端一致，media 由本地按页扫描后筛。
+//
+// offsetRate / offsetPeerID / offsetPeerKind / offsetID 是「全部会话」搜索的翻页游标，
+// 首页全传零值；会话内搜索只用 offsetID。
+func (s *ChatService) SearchMessages(chatID int64, query string, kind string, limit int,
+	offsetID int, offsetRate int, offsetPeerID int64, offsetPeerKind string) (telegram.SearchPage, *ErrorPayload) {
 	page, err := s.client.SearchMessages(context.Background(), telegram.SearchQuery{
-		ChatID:       chatID,
-		Query:        query,
-		OnlyMedia:    onlyMedia,
-		Limit:        limit,
-		OffsetID:     offsetID,
-		OffsetRate:   offsetRate,
-		OffsetPeerID: offsetPeerID,
+		ChatID:         chatID,
+		Query:          query,
+		Kind:           kind,
+		Limit:          limit,
+		OffsetID:       offsetID,
+		OffsetRate:     offsetRate,
+		OffsetPeerID:   offsetPeerID,
+		OffsetPeerKind: offsetPeerKind,
 	})
 	if err != nil {
 		return telegram.SearchPage{}, ptr(Failure(err))
@@ -70,14 +74,14 @@ func (s *ChatService) Thumb(chatID int64, messageID int) (string, *ErrorPayload)
 
 // ListMessages 分页返回会话内的消息历史。
 // anchorID 不为 0 时以该消息为起点向前翻页（搜索结果跳转）。
-func (s *ChatService) ListMessages(chatID int64, offsetID int, limit int, onlyMedia bool,
+func (s *ChatService) ListMessages(chatID int64, offsetID int, limit int, kind string,
 	anchorID int) (telegram.MessagePage, *ErrorPayload) {
 	page, err := s.client.ListMessages(context.Background(), telegram.MessageQuery{
-		ChatID:    chatID,
-		OffsetID:  offsetID,
-		Limit:     limit,
-		OnlyMedia: onlyMedia,
-		AnchorID:  anchorID,
+		ChatID:   chatID,
+		OffsetID: offsetID,
+		Limit:    limit,
+		Kind:     kind,
+		AnchorID: anchorID,
 	})
 	if err != nil {
 		return telegram.MessagePage{}, ptr(Failure(err))
