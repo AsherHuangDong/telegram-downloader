@@ -2,8 +2,10 @@ package telegram
 
 import (
 	"context"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gotd/td/telegram/peers"
 	"github.com/gotd/td/tg"
@@ -45,8 +47,14 @@ type SearchHit struct {
 	ChatID int64 `json:"chatId"`
 	// ChatName 会话显示名。
 	ChatName string `json:"chatName"`
+	// ChatKind 会话实体类型（user / chat / channel），翻页与取相册时要用。
+	ChatKind string `json:"chatKind"`
 	// Message 命中的消息。
 	Message Message `json:"message"`
+	// Album 这条消息所属相册的全部消息（含它自己，按消息 ID 升序）。
+	// 服务端搜索只返回「文字里含关键词」的那一条，相册里另外几张图/视频
+	// 没有文字就搜不到，必须按 grouped_id 补回来，否则结果里只剩一张。
+	Album []Message `json:"album"`
 }
 
 // SearchPage 是一页搜索结果。
@@ -166,6 +174,9 @@ func (c *Client) SearchMessages(ctx context.Context, q SearchQuery) (SearchPage,
 		return page, err
 	}
 
+	// 命中落在相册里时，把同组其它图片/视频补回来（服务端只会命中带文字的那条）。
+	c.attachAlbums(ctx, manager, &page)
+
 	// 兜底：查询形如「#标签」但一条都没命中时，去掉 # 再搜一次。
 	if len(page.Hits) == 0 && strings.HasPrefix(keyword, "#") {
 		alt := strings.TrimPrefix(keyword, "#")
@@ -180,6 +191,7 @@ func (c *Client) SearchMessages(ctx context.Context, q SearchQuery) (SearchPage,
 				altPage, altErr = c.searchInChat(ctx, manager, alt, kind, altQuery, limit)
 			}
 			if altErr == nil {
+				c.attachAlbums(ctx, manager, &altPage)
 				return altPage, nil
 			}
 		}
@@ -229,7 +241,7 @@ func (c *Client) scanMessages(ctx context.Context, manager *peers.Manager,
 			if !ok || !view.HasMedia {
 				continue
 			}
-			page.Hits = append(page.Hits, SearchHit{ChatID: chatID, ChatName: name, Message: view})
+			page.Hits = append(page.Hits, SearchHit{ChatID: chatID, ChatName: name, ChatKind: inputPeerKind(inputPeer), Message: view})
 			if len(page.Hits) >= limit {
 				cursor = msg.ID
 				stop = true
@@ -301,7 +313,7 @@ func (c *Client) searchInChat(ctx context.Context, manager *peers.Manager,
 				continue
 			}
 			seen[msg.ID] = struct{}{}
-			page.Hits = append(page.Hits, SearchHit{ChatID: q.ChatID, ChatName: chatName, Message: view})
+			page.Hits = append(page.Hits, SearchHit{ChatID: q.ChatID, ChatName: chatName, ChatKind: inputPeerKind(inputPeer), Message: view})
 			if len(page.Hits) >= limit {
 				cursor = msg.ID
 				stop = true
@@ -396,7 +408,7 @@ func (c *Client) searchGlobal(ctx context.Context, manager *peers.Manager,
 			if name == "" {
 				name = "会话 " + strconv.FormatInt(lastPeerID, 10)
 			}
-			page.Hits = append(page.Hits, SearchHit{ChatID: lastPeerID, ChatName: name, Message: view})
+			page.Hits = append(page.Hits, SearchHit{ChatID: lastPeerID, ChatName: name, ChatKind: lastPeerKind, Message: view})
 			if len(page.Hits) >= limit {
 				page.HasMore = true
 				page.NextRate = sliceNextRate
@@ -463,6 +475,89 @@ func peerKind(p tg.PeerClass) string {
 		return "channel"
 	default:
 		return ""
+	}
+}
+
+// inputPeerKind 把 InputPeer 变成同一套字符串类型。
+func inputPeerKind(p tg.InputPeerClass) string {
+	switch p.(type) {
+	case *tg.InputPeerUser:
+		return "user"
+	case *tg.InputPeerChat:
+		return "chat"
+	case *tg.InputPeerChannel:
+		return "channel"
+	default:
+		return ""
+	}
+}
+
+// attachAlbums 给命中消息补上完整相册。
+//
+// 一页结果里最多补 maxAlbumExpand 组、最多花 albumBudget：
+// 多一条命中就多一次 RPC，条数不设上限会把搜索拖成几十秒。
+func (c *Client) attachAlbums(ctx context.Context, manager *peers.Manager, page *SearchPage) {
+	if len(page.Hits) == 0 {
+		return
+	}
+	const maxAlbumExpand = 20
+	const albumBudget = 3 * time.Second
+	start := time.Now()
+
+	done := make(map[string]struct{})
+	peerCache := make(map[string]tg.InputPeerClass)
+	expanded := 0
+
+	for i := range page.Hits {
+		hit := &page.Hits[i]
+		gid := hit.Message.GroupedID
+		if gid == 0 {
+			continue
+		}
+		key := strconv.FormatInt(hit.ChatID, 10) + ":" + strconv.Itoa(gid)
+		if _, ok := done[key]; ok {
+			continue
+		}
+		done[key] = struct{}{}
+		if expanded >= maxAlbumExpand || time.Since(start) > albumBudget {
+			break
+		}
+
+		peerKey := strconv.FormatInt(hit.ChatID, 10) + "/" + hit.ChatKind
+		peer, ok := peerCache[peerKey]
+		if !ok {
+			p, perr := resolvePeerKind(ctx, manager, hit.ChatID, hit.ChatKind)
+			if perr != nil {
+				continue
+			}
+			peer = p
+			peerCache[peerKey] = p
+		}
+
+		window, werr := c.albumWindow(ctx, peer, hit.Message.ID, hit.Message.Date)
+		if werr != nil {
+			continue
+		}
+		expanded++
+
+		album := make([]Message, 0, len(window))
+		for _, item := range window {
+			m, ok := item.(*tg.Message)
+			if !ok {
+				continue
+			}
+			g, ok := m.GetGroupedID()
+			if !ok || int(g) != gid {
+				continue
+			}
+			if view, ok := messageView(m); ok {
+				album = append(album, view)
+			}
+		}
+		if len(album) > 1 {
+			sort.SliceStable(album, func(a, b int) bool { return album[a].ID < album[b].ID })
+			hit.Album = album
+		}
 	}
 }
 

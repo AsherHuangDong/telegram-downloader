@@ -91,11 +91,13 @@ func (c *Client) albumWindow(ctx context.Context, peer tg.InputPeerClass,
 		return nil, apperr.New(apperr.CodeNotLoggedIn, "尚未连接到 Telegram，请先登录")
 	}
 
-	// 相册最多 10 条，取 20 条足够覆盖；OffsetID 为排他上界，+1 把目标本身包进来。
+	// 相册最多 10 条，而且文案通常挂在「第一条」（ID 最小）上，
+	// 其余几张的 ID 更大。所以上界要往后放 10 条，才能把整组都包进来；
+	// OffsetID 是排他上界，-1 那侧无需处理，向下多取 20 条足够覆盖同组。
 	result, err := api.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
 		Peer:     peer,
-		OffsetID: messageID + 1,
-		Limit:    20,
+		OffsetID: messageID + 11,
+		Limit:    30,
 	})
 	if err != nil {
 		return nil, apperr.Wrap(apperr.CodeNetwork, "读取相册消息失败", err)

@@ -1284,9 +1284,31 @@ export function MessagePage({
     const selected = useMemo(() => Object.values(selection), [selection]);
 
     // 相册（同一 groupedId 的连续消息）合成一行显示。
+    // 搜索命中落在相册里时，后端把同组其它媒体放在 hit.album，这里按相册展开。
+    const hitMsgs = useMemo(() => {
+        const out: Message[] = [];
+        const seenGroup = new Set<number>();
+        for (const hit of hits) {
+            const album = hit.album ?? [];
+            const gid = hit.message.groupedId;
+            if (album.length > 1) {
+                if (gid && seenGroup.has(gid)) {
+                    continue;
+                }
+                if (gid) {
+                    seenGroup.add(gid);
+                }
+                out.push(...album);
+                continue;
+            }
+            out.push(hit.message);
+        }
+        return out;
+    }, [hits]);
+
     const sourceMsgs = useMemo(
-        () => (searching ? hits.map((h) => h.message) : messages),
-        [hits, messages, searching]
+        () => (searching ? hitMsgs : messages),
+        [hitMsgs, messages, searching]
     );
     const groups = useMemo(() => groupMessages(sourceMsgs), [sourceMsgs]);
 
@@ -1310,9 +1332,9 @@ export function MessagePage({
 
     // 当前页里所有含媒体的消息，用于「本页全选」。
     const pageMediaIds = useMemo(() => {
-        const source = searching ? hits.map((h) => h.message) : messages;
+        const source = searching ? hitMsgs : messages;
         return source.filter((m) => m.hasMedia && m.media).map((m) => m.id);
-    }, [messages, hits, searching]);
+    }, [messages, hitMsgs, searching]);
 
     const allPageSelected =
         pageMediaIds.length > 0 && pageMediaIds.every((id) => selection[id]);
@@ -1325,7 +1347,7 @@ export function MessagePage({
                 return next;
             }
             const next = {...prev};
-            const source = searching ? hits.map((h) => h.message) : messages;
+            const source = searching ? hitMsgs : messages;
             source.forEach((msg) => {
                 if (!msg.hasMedia || !msg.media || next[msg.id]) {
                     return;

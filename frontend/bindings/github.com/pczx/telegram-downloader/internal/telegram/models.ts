@@ -521,9 +521,21 @@ export interface SearchHit {
     "chatName": string;
 
     /**
+     * ChatKind 会话实体类型（user / chat / channel），翻页与取相册时要用。
+     */
+    "chatKind": string;
+
+    /**
      * Message 命中的消息。
      */
     "message": Message;
+
+    /**
+     * Album 这条消息所属相册的全部消息（含它自己，按消息 ID 升序）。
+     * 服务端搜索只返回「文字里含关键词」的那一条，相册里另外几张图/视频
+     * 没有文字就搜不到，必须按 grouped_id 补回来，否则结果里只剩一张。
+     */
+    "album": Message[] | null;
 }
 
 /**
