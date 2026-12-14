@@ -755,7 +755,19 @@ function MessageRow({
 
             <div
                 className="message-body"
-                onClick={() => onLocate?.(primary)}
+                onClick={(e) => {
+                    // 输入框（自定义文件名）和已选行里的点击不能冒泡成「定位到这条消息」，
+                    // 否则在搜索结果里点一下重命名就会把列表刷掉。
+                    const el = e.target as HTMLElement;
+                    if (
+                        el.closest(
+                            "input, textarea, .group-selected, .media-rename-row"
+                        )
+                    ) {
+                        return;
+                    }
+                    onLocate?.(primary);
+                }}
                 title={hint}
             >
                 {hint && <div className="message-hint">{hint}</div>}

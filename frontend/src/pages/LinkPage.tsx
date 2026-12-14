@@ -90,7 +90,7 @@ export function LinkPage({defaultDir}: {defaultDir: string}) {
 
 function LinkSection({dir}: {dir: string}) {
     const [raw, setRaw] = useState("");
-    const [expandGroup, setExpandGroup] = useState(true);
+    const [expandGroup, setExpandGroup] = useState(false);
     const [newestFirst, setNewestFirst] = useState(true);
     const [preview, setPreview] = useState<LinkPreview | null>(null);
     const [busy, setBusy] = useState(false);
@@ -224,7 +224,7 @@ function LinkSection({dir}: {dir: string}) {
                     <div className="settings-label">
                         <div>整组下载相册</div>
                         <div className="settings-hint">
-                            链接指向相册里的一张时，把同组其它图片/视频一起下（tdl --group）
+                            默认只下链接指向的那一个文件；开启后预览和下载都会带上同组其它图片/视频（tdl --group）
                         </div>
                     </div>
                     <div className="settings-control">
@@ -297,13 +297,18 @@ function LinkSection({dir}: {dir: string}) {
                             </>
                         )}
                         {items.length > 0 && (
-                            <button
-                                className="btn btn-ghost btn-xs"
-                                style={{marginLeft: 10}}
-                                onClick={toggleAll}
+                            <label
+                                className="checkbox"
+                                style={{marginLeft: 12, verticalAlign: "middle"}}
+                                title="勾选后下载全部列出的文件"
                             >
-                                {allPicked ? "取消全选" : "全选"}
-                            </button>
+                                <input
+                                    type="checkbox"
+                                    checked={allPicked}
+                                    onChange={toggleAll}
+                                />
+                                全选
+                            </label>
                         )}
                     </div>
                     <div className="history-list">
@@ -364,7 +369,7 @@ function LinkSection({dir}: {dir: string}) {
 function JSONSection({dir}: {dir: string}) {
     const [paths, setPaths] = useState<string[]>([]);
     const [inspect, setInspect] = useState<JSONInspect | null>(null);
-    const [expandGroup, setExpandGroup] = useState(true);
+    const [expandGroup, setExpandGroup] = useState(false);
     const [newestFirst, setNewestFirst] = useState(true);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
@@ -438,7 +443,7 @@ function JSONSection({dir}: {dir: string}) {
                     <div className="settings-label">
                         <div>整组下载相册</div>
                         <div className="settings-hint">
-                            导出记录命中相册时补齐同组文件
+                            默认只下 JSON 里记录的那几条；开启后命中相册会补齐同组文件
                         </div>
                     </div>
                     <div className="settings-control">
