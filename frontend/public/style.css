@@ -2102,3 +2102,22 @@ body {
     flex-wrap: wrap;
     justify-content: flex-end;
 }
+
+/* ---------- 工具页 / 设置页：整页纵向滚动（内容多时不再被裁掉） ---------- */
+
+.page.tool-page,
+.page.settings-page {
+    overflow-y: auto;
+    padding-bottom: 28px;
+}
+
+.page.tool-page > *,
+.page.settings-page > * {
+    flex: 0 0 auto;
+}
+
+/* 工具页里的历史列表跟随整页滚动，不再自己撑一块内滚动 */
+.page.tool-page .history-list {
+    flex: 0 0 auto;
+    overflow: visible;
+}
