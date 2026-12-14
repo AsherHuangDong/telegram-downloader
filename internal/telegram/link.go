@@ -259,7 +259,9 @@ func (c *Client) PreviewLink(ctx context.Context, raw string) (LinkItem, error) 
 	}
 	if raw, ok := msg.GetMedia(); ok {
 		if media, ok := tmedia.ExtractMedia(raw); ok {
-			item.FileName = media.Name
+			// 与消息列表、下载落盘使用同一个名字来源（上传时的文件名，
+			// 缺文件名时按类型 + 时间生成），预览里显示什么就下载成什么。
+			item.FileName = prettyName(media.Name, raw, media.Date, mimeOf(raw))
 			item.Size = media.Size
 			item.MediaKind = mediaKindOf(raw)
 		}

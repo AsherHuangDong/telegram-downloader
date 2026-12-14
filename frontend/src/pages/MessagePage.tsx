@@ -1443,8 +1443,20 @@ export function MessagePage({
         }
     };
 
-    /** saveOne 下载单个文件：弹系统「另存为」对话框选目录和文件名，再按该路径下载。 */
-    const saveOne = async (msg: Message) => {
+    /** withExt 给自定义文件名补上扩展名：用户只打「测试」也能落成 测试.mp4。 */
+    const withExt = (name: string, ext: string) => {
+        const trimmed = name.trim();
+        if (!trimmed || !ext) {
+            return trimmed;
+        }
+        return /\.[A-Za-z0-9]{1,8}$/.test(trimmed)
+            ? trimmed
+            : `${trimmed}.${ext}`;
+    };
+
+    /** saveOne 下载单个文件：弹系统「另存为」对话框选目录和文件名，再按该路径下载。
+     *  customName 优先于原始文件名，作为对话框里的默认名字。 */
+    const saveOne = async (msg: Message, customName = "") => {
         const media = msg.media;
         if (!media) {
             return;
@@ -1452,7 +1464,13 @@ export function MessagePage({
         setError("");
         setQuickKey(String(msg.id));
         try {
-            const target = await dialogs.saveFile("保存文件", dir || defaultDir, media.name);
+            const preferred =
+                withExt(customName, media.ext) || media.name;
+            const target = await dialogs.saveFile(
+                "保存文件",
+                dir || defaultDir,
+                preferred
+            );
             if (!target) {
                 return; // 用户取消
             }
@@ -1490,7 +1508,7 @@ export function MessagePage({
             const one = selected[0];
             const msg = sourceMsgs.find((m) => m.id === one.messageId);
             if (msg && msg.media) {
-                await saveOne(msg);
+                await saveOne(msg, one.customName);
                 return;
             }
         }
@@ -1509,7 +1527,7 @@ export function MessagePage({
                 chatName: chat.title,
                 messageId: s.messageId,
                 originalName: s.originalName,
-                customName: "",
+                customName: s.customName,
                 caption: s.caption,
             }));
             await onStartDownload(targetDir, items);
@@ -1529,7 +1547,7 @@ export function MessagePage({
             return;
         }
         if (items.length === 1) {
-            await saveOne(items[0]);
+            await saveOne(items[0], selection[items[0].id]?.customName ?? "");
             return;
         }
         const targetDir = defaultDir || dir;
@@ -1547,7 +1565,7 @@ export function MessagePage({
                     chatName: chat.title,
                     messageId: m.id,
                     originalName: m.media!.name,
-                    customName: "",
+                    customName: selection[m.id]?.customName ?? "",
                     caption: m.text ?? "",
                 }))
             );
