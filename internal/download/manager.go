@@ -140,6 +140,11 @@ type Task struct {
 	resumes map[string]*PartialRecord
 	// pausing 表示这次中断是用户点了暂停（而不是取消），收尾时要落成 paused。
 	pausing bool
+	// resuming 表示用户已经点了继续、正在等上一轮收尾结束。
+	// 这段时间里旧 run 结尾的 paused 结果要丢掉，否则会把刚恢复的任务打回「已暂停」。
+	resuming bool
+	// runDone 在每轮 run 结束时关闭，继续时要等它，避免和旧的一轮抢同一个 .tmp。
+	runDone chan struct{}
 	// lastProgress 最近一次收到文件进度的时刻，用于心跳时判断速度是否已经过期。
 	lastProgress time.Time
 	// speedSamples 是最近几秒的（累计字节, 时刻）采样，用于算窗口平均速度。
@@ -176,12 +181,13 @@ const speedWindow = 10 * time.Second
 //
 // 分子分母取同一段样点区间（最早样点 → 最新样点），读数才不会在两次落盘之间
 // 一秒一秒往下掉；真断流（6 秒没有新字节）直接归零。
-func windowSpeed(samples []speedSample, now time.Time) float64 {
-	if len(samples) < 2 {
+func windowSpeed(samples []speedSample, current int64, now time.Time) float64 {
+	if len(samples) == 0 {
 		return 0
 	}
-	last := samples[len(samples)-1]
-	if last.At.Before(now.Add(-6 * time.Second)) {
+	// 最新样点都老过整个窗口，说明这段时间根本没有新字节落盘：直接归零，
+	// 别拿很久以前的样点算出一个「看起来还在跑」的读数。
+	if now.Sub(samples[len(samples)-1].At) > speedWindow {
 		return 0
 	}
 	base := samples[0]
@@ -191,15 +197,13 @@ func windowSpeed(samples []speedSample, now time.Time) float64 {
 			break
 		}
 	}
-	span := last.At.Sub(base.At)
-	if span < time.Second {
-		// 样点太密先用跨度兜一下，避免几百毫秒的增量算出夸张读数。
-		span = now.Sub(base.At)
-	}
+	span := now.Sub(base.At)
 	if span < time.Second {
 		return 0
 	}
-	delta := last.Bytes - base.Bytes
+	// 用「当前累计字节」而不是最后一个样点：分片落盘之间会有几次不带字节增量的
+	// 回调，样点停在原地会让读数一秒一跳地掉到 0（用户看到的「在跑但速度是 0」）。
+	delta := current - base.Bytes
 	if delta <= 0 {
 		return 0
 	}
@@ -332,7 +336,7 @@ func (m *Manager) monitorLoop() {
 			snap := cloneTask(task)
 			// 速度按窗口平均算；真卡住时窗口里的字节不再增长，会自动滑到 0。
 			if task.Status == TaskRunning {
-				snap.Speed = windowSpeed(task.speedSamples, now)
+				snap.Speed = windowSpeed(task.speedSamples, task.DownloadedBytes, now)
 				if snap.Speed <= 0 {
 					snap.ETA = -1
 					for i := range snap.Files {
@@ -508,9 +512,27 @@ func (m *Manager) enqueue(dir string, items []ItemSpec, resume *PartialRecord) s
 	m.mu.Unlock()
 
 	// 下载在后台进行，不阻塞调用方。
-	go m.run(taskID, runCtx)
+	m.startRun(taskID, runCtx)
 
 	return taskID
+}
+
+// startRun 重启一轮下载，并在结束时关闭 runDone 供「继续」等待。
+//
+// 必须等上一轮真正退出后再开新的一轮：两轮同时持有同一个 .tmp 会互相覆盖，
+// 旧的一轮收尾时还会把任务状态改回 paused。
+func (m *Manager) startRun(taskID string, runCtx context.Context) {
+	done := make(chan struct{})
+	m.mu.Lock()
+	if task := m.tasks[taskID]; task != nil {
+		task.runDone = done
+	}
+	m.mu.Unlock()
+
+	go func() {
+		defer close(done)
+		m.run(taskID, runCtx)
+	}()
 }
 
 // run 执行下载任务的完整流程。
@@ -1332,34 +1354,33 @@ func spaceError(required, free int64, dir string) error {
 		DescribeSize(required), dir, DescribeSize(free)))
 }
 
-// RetryFailed 把任务里失败的条目重新入队，返回新任务 ID。
+// RetryFailed 在当前任务卡里重试失败的条目，不新建任务。
 //
-// 只重下失败项：已完成的文件不重复下载，也不会覆盖已落盘的成品。
-func (m *Manager) RetryFailed(ctx context.Context, taskID string) (string, error) {
-	m.mu.RLock()
-	task := m.tasks[taskID]
-	if task == nil {
-		m.mu.RUnlock()
-		return "", apperr.New(apperr.CodeNotFound, "任务不存在")
+// 只重下失败项：已完成的文件不重复下载，也不会覆盖已落盘的成品。任务卡里
+// 的进度条原地重置后继续走，用户看到的是同一张卡从失败恢复，而不是又冒出
+// 一张内容相同的新卡（之前那样点两次重试就会堆出好几张重复卡片）。
+func (m *Manager) RetryFailed(ctx context.Context, taskID string) error {
+	m.mu.Lock()
+	task, ok := m.tasks[taskID]
+	if !ok {
+		m.mu.Unlock()
+		return apperr.New(apperr.CodeNotFound, "任务不存在")
 	}
-	dir, status := task.Dir, task.Status
-	items := append([]ItemSpec(nil), task.Items...)
-	files := append([]FileProgress(nil), task.Files...)
-	m.mu.RUnlock()
-
-	if status == TaskRunning || status == TaskPending {
-		return "", apperr.New(apperr.CodeBusy, "任务还在进行中，请等待结束或先取消")
+	if task.Status == TaskRunning || task.Status == TaskPending {
+		m.mu.Unlock()
+		return apperr.New(apperr.CodeBusy, "任务还在进行中，请等待结束或先取消")
 	}
-
-	byKey := make(map[string]ItemSpec, len(items))
-	for _, it := range items {
+	byKey := make(map[string]ItemSpec, len(task.Items))
+	for _, it := range task.Items {
 		byKey[progressKey(it.ChatID, it.MessageID)] = it
 	}
-	retry := failedItems(files, byKey)
+	retry := failedItems(task.Files, byKey)
+	m.mu.Unlock()
+
 	if len(retry) == 0 {
-		return "", apperr.New(apperr.CodeInvalidArgument, "这个任务没有失败的条目")
+		return apperr.New(apperr.CodeInvalidArgument, "这个任务没有失败的条目")
 	}
-	return m.enqueue(dir, retry, nil), nil
+	return m.restart(taskID, retry)
 }
 
 // failedItems 从任务的条目里挑出状态为失败的那些。
@@ -1376,15 +1397,21 @@ func failedItems(files []FileProgress, byKey map[string]ItemSpec) []ItemSpec {
 	return retry
 }
 
-// RetryFile 只重试任务里的一个文件（按会话 + 消息 ID 定位）。
-func (m *Manager) RetryFile(ctx context.Context, taskID string, chatID int64, messageID int) (string, error) {
-	m.mu.RLock()
-	task := m.tasks[taskID]
-	if task == nil {
-		m.mu.RUnlock()
-		return "", apperr.New(apperr.CodeNotFound, "任务不存在")
+// RetryFile 在当前任务卡里只重试一个文件（按会话 + 消息 ID 定位）。
+//
+// 和 RetryFailed 一样留在原任务里：新建任务会让同一张卡变成两张，
+// 而且新卡只含一个条目，原卡的失败状态还挂着，看着像没重试成功。
+func (m *Manager) RetryFile(ctx context.Context, taskID string, chatID int64, messageID int) error {
+	m.mu.Lock()
+	task, ok := m.tasks[taskID]
+	if !ok {
+		m.mu.Unlock()
+		return apperr.New(apperr.CodeNotFound, "任务不存在")
 	}
-	dir, status := task.Dir, task.Status
+	if task.Status == TaskRunning || task.Status == TaskPending {
+		m.mu.Unlock()
+		return apperr.New(apperr.CodeBusy, "任务还在进行中，请等待结束或先取消")
+	}
 	var target *ItemSpec
 	for i := range task.Items {
 		if task.Items[i].ChatID == chatID && task.Items[i].MessageID == messageID {
@@ -1393,15 +1420,12 @@ func (m *Manager) RetryFile(ctx context.Context, taskID string, chatID int64, me
 			break
 		}
 	}
-	m.mu.RUnlock()
+	m.mu.Unlock()
 
 	if target == nil {
-		return "", apperr.New(apperr.CodeNotFound, "任务里没有这个文件")
+		return apperr.New(apperr.CodeNotFound, "任务里没有这个文件")
 	}
-	if status == TaskRunning || status == TaskPending {
-		return "", apperr.New(apperr.CodeBusy, "任务还在进行中，请等待结束或先取消")
-	}
-	return m.enqueue(dir, []ItemSpec{*target}, nil), nil
+	return m.restart(taskID, []ItemSpec{*target})
 }
 
 // ClearFinished 移除所有已结束（完成 / 失败 / 取消）的任务。
@@ -1611,7 +1635,7 @@ func (m *Manager) onFileProgress(taskID string, fp FileProgress) {
 	if len(task.speedSamples) > maxSpeedSamples {
 		task.speedSamples = task.speedSamples[len(task.speedSamples)-maxSpeedSamples:]
 	}
-	task.Speed = windowSpeed(task.speedSamples, now)
+	task.Speed = windowSpeed(task.speedSamples, task.DownloadedBytes, now)
 
 	// 汇总 ETA：剩余字节 / 汇总速度。
 	if task.Speed > 0 && task.TotalBytes > task.DownloadedBytes {
@@ -1693,6 +1717,12 @@ func (m *Manager) finish(taskID string, status TaskStatus, errMsg string) {
 	m.mu.Lock()
 	task := m.tasks[taskID]
 	if task == nil {
+		m.mu.Unlock()
+		return
+	}
+	if task.resuming && status == TaskPaused {
+		// 用户已经点了继续，这一轮是被暂停打断的旧 run，收尾不要再改状态，
+		// 否则会把刚恢复成「下载中」的任务打回「已暂停」。
 		m.mu.Unlock()
 		return
 	}
@@ -1794,18 +1824,51 @@ func (m *Manager) ResumeTask(taskID string) error {
 		m.mu.Unlock()
 		return apperr.New(apperr.CodeInvalidArgument, "任务未暂停，无需继续")
 	}
-	originItems := append([]ItemSpec(nil), task.Items...)
-	done := make(map[string]bool, len(task.Files))
+	finished := make(map[string]bool, len(task.Files))
 	for _, f := range task.Files {
 		if f.Status == StatusCompleted {
-			done[progressKey(f.ChatID, f.MessageID)] = true
+			finished[progressKey(f.ChatID, f.MessageID)] = true
 		}
 	}
-	// 先把状态切回「下载中」并立刻推一次快照，再去扫磁盘断点。
-	// 扫断点要遍历目录，放在状态切换之前的话界面会卡在「已暂停 / 排队中」上，
+	items := make([]ItemSpec, 0, len(task.Items))
+	for _, item := range task.Items {
+		if !finished[progressKey(item.ChatID, item.MessageID)] {
+			items = append(items, item)
+		}
+	}
+	m.mu.Unlock()
+
+	if len(items) == 0 {
+		// 所有文件其实都已经下完，只差收尾。
+		m.finish(taskID, TaskCompleted, "")
+		return nil
+	}
+	return m.restart(taskID, items)
+}
+
+// restart 原地重启任务：同一个任务 ID、同一张任务卡，只是把 items 这批文件再跑一遍。
+//
+// 暂停后继续、失败重试都走这里。先等上一轮真正退出再扫磁盘断点——两轮同时写
+// 同一个 .tmp 会互相覆盖；但等待要有上限，旧的一轮卡在网络读上时不能把「继续」拖死。
+func (m *Manager) restart(taskID string, items []ItemSpec) error {
+	m.mu.Lock()
+	task, ok := m.tasks[taskID]
+	if !ok {
+		m.mu.Unlock()
+		return apperr.New(apperr.CodeNotFound, "任务不存在")
+	}
+	if task.Status == TaskRunning || task.Status == TaskPending {
+		m.mu.Unlock()
+		return apperr.New(apperr.CodeBusy, "任务还在进行中，请等待结束或先取消")
+	}
+	prevRun := task.runDone
+	// 先把状态切回「下载中」并立刻推一次快照，再去等上一轮退出、扫磁盘断点。
+	// 扫断点要遍历目录，放在状态切换之前的话界面会卡在「已暂停 / 失败」上，
 	// 这就是之前点了继续却要愣一会儿才动的原因。
 	task.Status = TaskRunning
 	task.pausing = false
+	// resuming 期间旧 run 的 paused 收尾要丢掉，否则刚恢复的任务会被打回「已暂停」。
+	task.resuming = prevRun != nil
 	task.Error = ""
 	task.Speed = 0
 	task.ETA = 0
@@ -1815,75 +1878,85 @@ func (m *Manager) ResumeTask(taskID string) error {
 	m.mu.Unlock()
 	m.notifyWithFile(snapshot, nil)
 
-	// 断点按「会话 + 消息」索引；没有断点的条目退化成整文件重下。
-	resumes := make(map[string]*PartialRecord)
-	var resumeBytes int64
-	if m.partials != nil {
-		if recs, err := m.partials.ListPartials(context.Background()); err == nil {
-			for i := range recs {
-				rec := recs[i]
-				key := progressKey(rec.ChatID, rec.MessageID)
-				if _, exists := resumes[key]; exists {
-					continue
-				}
-				if info, statErr := os.Stat(rec.TmpPath); statErr != nil || info.IsDir() {
-					continue
-				}
-				r := rec
-				resumes[key] = &r
-				resumeBytes += rec.Bytes
+	wanted := make(map[string]bool, len(items))
+	for _, item := range items {
+		wanted[progressKey(item.ChatID, item.MessageID)] = true
+	}
+	items = append([]ItemSpec(nil), items...)
+
+	go func() {
+		// 等上一轮真正退出：两轮同时写同一个 .tmp 会互相覆盖。
+		if prevRun != nil {
+			select {
+			case <-prevRun:
+			case <-time.After(5 * time.Second):
 			}
 		}
-	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-
-	m.mu.Lock()
-	if task.Status != TaskRunning || task.pausing {
-		m.mu.Unlock()
-		cancel()
-		return apperr.New(apperr.CodeBusy, "任务状态已变化，无法继续")
-	}
-	items := make([]ItemSpec, 0, len(originItems))
-	for _, item := range originItems {
-		if done[progressKey(item.ChatID, item.MessageID)] {
-			continue
+		// 断点按「会话 + 消息」索引；没有断点的条目退化成整文件重下。
+		resumes := make(map[string]*PartialRecord)
+		var resumeBytes int64
+		if m.partials != nil {
+			if recs, err := m.partials.ListPartials(context.Background()); err == nil {
+				for i := range recs {
+					rec := recs[i]
+					key := progressKey(rec.ChatID, rec.MessageID)
+					if !wanted[key] {
+						continue
+					}
+					if _, exists := resumes[key]; exists {
+						continue
+					}
+					if info, statErr := os.Stat(rec.TmpPath); statErr != nil || info.IsDir() {
+						continue
+					}
+					r := rec
+					resumes[key] = &r
+					resumeBytes += rec.Bytes
+				}
+			}
 		}
-		items = append(items, item)
-	}
-	if len(items) == 0 {
-		// 所有文件其实都已经下完，只差收尾。
-		task.pausing = false
+
+		ctx, cancel := context.WithCancel(context.Background())
+
+		m.mu.Lock()
+		if task.Status != TaskRunning {
+			// 等待期间又被暂停/取消了，这轮重启作废。
+			task.resuming = false
+			m.mu.Unlock()
+			cancel()
+			return
+		}
+		task.resuming = false
+		task.Items = items
+		// 不能留 len(items) 个零值占位：onFileProgress 按「会话 + 消息」查找，
+		// 查不到会追加，界面上就会多出一行 0 B 的空文件名。
+		task.Files = make([]FileProgress, 0, len(items))
+		task.Total = len(items)
+		task.Completed = 0
+		task.Failed = 0
+		task.TotalBytes = 0
+		task.DownloadedBytes = 0
+		task.Resumed = task.Resumed || resumeBytes > 0
+		task.ResumeBytes = resumeBytes
+		task.cancel = cancel
+		task.resumes = resumes
+		// 重新累计字节，旧的采样必须清掉，否则增量会被判成 0。
+		m.snapshotDownloaded[taskID] = make(map[string]int64)
+		m.fileSpeed[taskID] = make(map[string]float64)
+		// 速度采样也要清：它记的是上一轮的累计字节，重启后累计值归零，
+		// 新旧样点一比就是负数，会被钳成 0 B/s，界面上一直显示 0 速度。
+		task.speedSamples = nil
+		task.lastProgress = time.Time{}
 		m.mu.Unlock()
-		cancel()
-		m.finish(taskID, TaskCompleted, "")
-		return nil
-	}
 
-	task.Items = items
-	// 不能留 len(items) 个零值占位：onFileProgress 按「会话 + 消息」查找，
-	// 查不到会追加，界面上就会多出一行 0 B 的空文件名。
-	task.Files = make([]FileProgress, 0, len(items))
-	task.Total = len(items)
-	task.Completed = 0
-	task.Failed = 0
-	task.TotalBytes = 0
-	task.DownloadedBytes = 0
-	task.Resumed = true
-	task.ResumeBytes = resumeBytes
-	task.cancel = cancel
-	task.resumes = resumes
-	// 第二轮重新累计字节，旧的采样必须清掉，否则增量会被判成 0。
-	m.snapshotDownloaded[taskID] = make(map[string]int64)
-	m.fileSpeed[taskID] = make(map[string]float64)
-	m.mu.Unlock()
+		// 空窗期不该被算成「欠下的额度」，否则一恢复就突发。
+		if limiter := m.limiter(); limiter != nil {
+			limiter.Reset()
+		}
 
-	// 暂停期间的空白时间不该被算成「欠下的额度」，否则一继续就突发。
-	if limiter := m.limiter(); limiter != nil {
-		limiter.Reset()
-	}
-
-	go m.run(taskID, ctx)
+		m.startRun(taskID, ctx)
+	}()
 	return nil
 }
 
@@ -1899,13 +1972,19 @@ func (m *Manager) PauseAll() int {
 	}
 	m.mu.RUnlock()
 
+	n := 0
 	for _, id := range ids {
-		_ = m.Pause(id)
+		if err := m.Pause(id); err == nil {
+			n++
+		}
 	}
-	return len(ids)
+	return n
 }
 
 // ResumeAll 继续全部已暂停的任务，返回继续的数量。
+//
+// 暂停了多少就该继续多少：别在循环里跳过「正在等待上一轮收尾」的任务，
+// 那些任务上一刻刚被 ResumeTask 标成下载中，skip 掉就永远不会再启动。
 func (m *Manager) ResumeAll() int {
 	m.mu.RLock()
 	ids := make([]string, 0, len(m.order))
@@ -1917,9 +1996,22 @@ func (m *Manager) ResumeAll() int {
 	m.mu.RUnlock()
 
 	n := 0
+	var failed []string
 	for _, id := range ids {
-		if err := m.ResumeTask(id); err == nil {
-			n++
+		if err := m.ResumeTask(id); err != nil {
+			failed = append(failed, id)
+			continue
+		}
+		n++
+	}
+	// 「全部继续」只要点了就得把能继续的都继续上：偶发失败通常只是上一轮
+	// 还没退干净，稍等一拍再补一次，别让用户看着一半任务还停在「已暂停」。
+	if len(failed) > 0 {
+		time.Sleep(150 * time.Millisecond)
+		for _, id := range failed {
+			if err := m.ResumeTask(id); err == nil {
+				n++
+			}
 		}
 	}
 	return n

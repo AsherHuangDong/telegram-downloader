@@ -102,22 +102,20 @@ func (s *DownloadService) ResumeAll() int {
 	return s.manager.ResumeAll()
 }
 
-// RetryFailed 把任务里失败的条目重新入队，返回新任务 ID。
-func (s *DownloadService) RetryFailed(taskID string) (string, *ErrorPayload) {
-	newID, err := s.manager.RetryFailed(context.Background(), taskID)
-	if err != nil {
-		return "", ptr(Failure(err))
+// RetryFailed 在当前任务卡里重试失败的条目（不新建任务）。
+func (s *DownloadService) RetryFailed(taskID string) *ErrorPayload {
+	if err := s.manager.RetryFailed(context.Background(), taskID); err != nil {
+		return ptr(Failure(err))
 	}
-	return newID, nil
+	return nil
 }
 
-// RetryFile 只重试任务里的单个文件，返回新任务 ID。
-func (s *DownloadService) RetryFile(taskID string, chatID int64, messageID int) (string, *ErrorPayload) {
-	newID, err := s.manager.RetryFile(context.Background(), taskID, chatID, messageID)
-	if err != nil {
-		return "", ptr(Failure(err))
+// RetryFile 在当前任务卡里只重试一个文件（不新建任务）。
+func (s *DownloadService) RetryFile(taskID string, chatID int64, messageID int) *ErrorPayload {
+	if err := s.manager.RetryFile(context.Background(), taskID, chatID, messageID); err != nil {
+		return ptr(Failure(err))
 	}
-	return newID, nil
+	return nil
 }
 
 // ClearFinished 清理所有已结束的任务，返回清理数量。

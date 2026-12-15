@@ -49,7 +49,7 @@ func TestWindowSpeedSparseSamples(t *testing.T) {
 		{Bytes: 7 << 20, At: now.Add(-3400 * time.Millisecond)},
 		{Bytes: 8 << 20, At: now},
 	}
-	got := windowSpeed(samples, now)
+	got := windowSpeed(samples, 8 << 20, now)
 	// 6.8 秒内进了 2 MB
 	want := float64(2<<20) / 6.8
 	if got < want*0.9 || got > want*1.1 {
@@ -57,23 +57,32 @@ func TestWindowSpeedSparseSamples(t *testing.T) {
 	}
 }
 
-// TestWindowSpeedHoldsBetweenChunks 两次落盘之间的几秒里，读数不能一秒一秒往下掉。
+// TestWindowSpeedHoldsBetweenChunks 两次落盘之间的几秒里，读数按窗口平均平滑衰减，
+// 不能一秒一秒地掉到 0（分块间隔 1~3 秒是限速下载的常态，归零会让人以为卡住了）。
 func TestWindowSpeedHoldsBetweenChunks(t *testing.T) {
 	start := time.Now()
 	samples := []speedSample{
 		{Bytes: 10 << 20, At: start},
 		{Bytes: 11 << 20, At: start.Add(3 * time.Second)},
 	}
-	first := windowSpeed(samples, start.Add(3*time.Second))
-	for i := 1; i <= 3; i++ {
-		now := start.Add(3*time.Second + time.Duration(i)*time.Second)
-		got := windowSpeed(samples, now)
-		if got != first {
-			t.Fatalf("speed drifted from %.0f to %.0f after %ds idle", first, got, i)
-		}
-	}
+	first := windowSpeed(samples, 11 << 20, start.Add(3*time.Second))
 	if first < 300*1024 || first > 380*1024 {
 		t.Fatalf("speed = %.0f B/s, want about 341 KB/s", first)
+	}
+	for i := 1; i <= 3; i++ {
+		now := start.Add(3*time.Second + time.Duration(i)*time.Second)
+		got := windowSpeed(samples, 11 << 20, now)
+		// 窗口里没有新字节，平均速度只会往下走，但绝不应该是 0。
+		if got <= 0 {
+			t.Fatalf("speed dropped to 0 after %ds idle, want a decaying average", i)
+		}
+		if got > first {
+			t.Fatalf("speed went up from %.0f to %.0f with no new bytes", first, got)
+		}
+	}
+	// 样点老过整个窗口之后才允许归零。
+	if got := windowSpeed(samples, 11 << 20, start.Add(30*time.Second)); got != 0 {
+		t.Fatalf("speed = %.0f B/s after the window expired, want 0", got)
 	}
 }
 
@@ -84,13 +93,13 @@ func TestWindowSpeedStalled(t *testing.T) {
 		{Bytes: 1 << 20, At: now.Add(-12 * time.Second)},
 		{Bytes: 2 << 20, At: now.Add(-8 * time.Second)},
 	}
-	if got := windowSpeed(samples, now); got != 0 {
+	if got := windowSpeed(samples, 2 << 20, now); got != 0 {
 		t.Fatalf("stalled windowSpeed = %.0f, want 0", got)
 	}
-	if got := windowSpeed(nil, now); got != 0 {
+	if got := windowSpeed(nil, 0, now); got != 0 {
 		t.Fatalf("empty windowSpeed = %.0f, want 0", got)
 	}
-	if got := windowSpeed([]speedSample{{Bytes: 9 << 20, At: now}}, now); got != 0 {
+	if got := windowSpeed([]speedSample{{Bytes: 9 << 20, At: now}}, 9 << 20, now); got != 0 {
 		t.Fatalf("single sample windowSpeed = %.0f, want 0", got)
 	}
 }

@@ -1,6 +1,7 @@
 package download
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -92,7 +93,7 @@ func TestWindowSpeedAveragesAcrossChunks(t *testing.T) {
 		{Bytes: 7 << 20, At: now.Add(-3400 * time.Millisecond)},
 		{Bytes: 8 << 20, At: now},
 	}
-	got := windowSpeed(samples, now)
+	got := windowSpeed(samples, 8<<20, now)
 	want := float64(1<<20) / 3.4 // 约 308 KB/s
 	if got < want*0.85 || got > want*1.15 {
 		t.Fatalf("windowSpeed = %.0f B/s, want about %.0f B/s", got, want)
@@ -103,12 +104,89 @@ func TestWindowSpeedAveragesAcrossChunks(t *testing.T) {
 		{Bytes: 8 << 20, At: now.Add(-30 * time.Second)},
 		{Bytes: 8 << 20, At: now.Add(-10 * time.Second)},
 	}
-	if got = windowSpeed(stalled, now); got != 0 {
+	if got = windowSpeed(stalled, 8<<20, now); got != 0 {
 		t.Fatalf("windowSpeed on stalled task = %.1f B/s, want 0", got)
 	}
 
 	// 刚开始：跨度只有几百毫秒，不能拿它算出夸张读数。
-	if got = windowSpeed([]speedSample{{At: now.Add(-100 * time.Millisecond)}, {At: now}}, now); got != 0 {
+	if got = windowSpeed([]speedSample{{At: now.Add(-100 * time.Millisecond)}, {At: now}}, 0, now); got != 0 {
 		t.Fatalf("windowSpeed on fresh task = %.1f B/s, want 0", got)
+	}
+}
+
+// TestRetryFailedReusesTask 验证「重试失败项」留在原任务卡里，不再新建任务。
+func TestRetryFailedReusesTask(t *testing.T) {
+	m := NewManager(Options{})
+	const id = "task-retry"
+	done := make(chan struct{})
+	close(done)
+
+	m.tasks[id] = &Task{
+		ID:       id,
+		Dir:      t.TempDir(),
+		Status:   TaskFailed,
+		Total:    2,
+		Failed:   1,
+		runDone:  done,
+		Items:   []ItemSpec{{ChatID: 1, MessageID: 10, OriginalName: "a.jpg"}, {ChatID: 1, MessageID: 11, OriginalName: "b.jpg"}},
+		Files:   []FileProgress{{ChatID: 1, MessageID: 10, Status: StatusCompleted}, {ChatID: 1, MessageID: 11, Status: StatusFailed}},
+	}
+	m.order = []string{id}
+
+	if err := m.RetryFailed(context.Background(), id); err != nil {
+		t.Fatalf("RetryFailed: %v", err)
+	}
+	if len(m.order) != 1 || m.order[0] != id {
+		t.Fatalf("order = %v, want the original task only", m.order)
+	}
+	if got := m.tasks[id]; got.Status != TaskRunning {
+		t.Fatalf("status = %s, want running", got.Status)
+	}
+
+	// 重启流程在 goroutine 里重建条目，等它把「只重试失败的那一条」装回去。
+	// （这里没有注入下载连接，run 会立刻以「连接未就绪」收尾，所以只看条目本身。）
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		task := m.tasks[id]
+		if len(task.Items) == 1 && task.Total == 1 {
+			if task.Items[0].MessageID != 11 {
+				t.Fatalf("retried item = %+v, want message 11", task.Items[0])
+			}
+			if len(task.Files) > 1 {
+				t.Fatalf("files = %+v, want at most 1 entry", task.Files)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("retry did not rebuild items: %+v", m.tasks[id])
+}
+
+// TestResumeAllResumesEveryPausedTask 验证「全部继续」会把每个暂停的任务都拉起来。
+func TestResumeAllResumesEveryPausedTask(t *testing.T) {
+	m := NewManager(Options{})
+	ids := []string{"t1", "t2", "t3"}
+	for i, id := range ids {
+		done := make(chan struct{})
+		close(done)
+		m.tasks[id] = &Task{
+			ID:      id,
+			Dir:     t.TempDir(),
+			Status:  TaskPaused,
+			Total:   1,
+			runDone: done,
+			Items:   []ItemSpec{{ChatID: int64(i + 1), MessageID: 1, OriginalName: "x.jpg"}},
+			Files:   []FileProgress{{ChatID: int64(i + 1), MessageID: 1, Status: StatusPaused}},
+		}
+		m.order = append(m.order, id)
+	}
+
+	if got := m.ResumeAll(); got != len(ids) {
+		t.Fatalf("ResumeAll = %d, want %d", got, len(ids))
+	}
+	for _, id := range ids {
+		if st := m.tasks[id].Status; st == TaskPaused {
+			t.Fatalf("task %s still paused after ResumeAll", id)
+		}
 	}
 }

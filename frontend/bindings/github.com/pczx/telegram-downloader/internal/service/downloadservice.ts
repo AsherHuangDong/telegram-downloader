@@ -103,16 +103,16 @@ export function ResumeTask(taskID: string): $CancellablePromise<$models.ErrorPay
 }
 
 /**
- * RetryFailed 把任务里失败的条目重新入队，返回新任务 ID。
+ * RetryFailed 在当前任务卡里重试失败的条目（不新建任务）。
  */
-export function RetryFailed(taskID: string): $CancellablePromise<[string, $models.ErrorPayload | null]> {
+export function RetryFailed(taskID: string): $CancellablePromise<$models.ErrorPayload | null> {
     return $Call.ByID(1734192289, taskID);
 }
 
 /**
- * RetryFile 只重试任务里的单个文件，返回新任务 ID。
+ * RetryFile 在当前任务卡里只重试一个文件（不新建任务）。
  */
-export function RetryFile(taskID: string, chatID: number, messageID: number): $CancellablePromise<[string, $models.ErrorPayload | null]> {
+export function RetryFile(taskID: string, chatID: number, messageID: number): $CancellablePromise<$models.ErrorPayload | null> {
     return $Call.ByID(1063166522, taskID, chatID, messageID);
 }
 

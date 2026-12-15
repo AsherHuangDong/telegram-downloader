@@ -256,12 +256,9 @@ export const downloads = {
     discardPartial: async (id: number) =>
         unwrapVoid(await DownloadService.DiscardPartial(id)),
     retryFailed: async (taskId: string) =>
-        unwrap(await DownloadService.RetryFailed(taskId), "重试失败项失败"),
+        unwrapVoid(await DownloadService.RetryFailed(taskId)),
     retryFile: async (taskId: string, chatId: number, messageId: number) =>
-        unwrap(
-            await DownloadService.RetryFile(taskId, chatId, messageId),
-            "重试文件失败"
-        ),
+        unwrapVoid(await DownloadService.RetryFile(taskId, chatId, messageId)),
     clearFinished: async (): Promise<number> =>
         (await DownloadService.ClearFinished()) ?? 0,
 };

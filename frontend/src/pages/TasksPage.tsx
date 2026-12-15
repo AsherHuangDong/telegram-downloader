@@ -194,6 +194,9 @@ export function TasksPage({
             const n = await downloads.resumeAll();
             if (n === 0) {
                 setError("没有已暂停的任务");
+            } else if (n < ids.length) {
+                // 漏掉的任务会一直停在「已暂停」，直接说出来，别让人以为点过了。
+                setError(`还有 ${ids.length - n} 个任务没能继续，请再点一次「全部继续」`);
             }
             onRefresh();
         } catch (err) {
@@ -211,19 +214,35 @@ export function TasksPage({
     };
 
     const retryFailed = async (taskId: string) => {
+        // 原地重试：还是这张卡，状态先乐观切回「下载中」，进度从 0 重新累计，
+        // 记住的旧百分比要清掉，否则会显示上一轮失败前的进度。
+        delete lastKnown.current[taskId];
+        setOverride([taskId], "running");
         try {
             await downloads.retryFailed(taskId);
             onRefresh();
         } catch (err) {
+            setOverrides((prev) => {
+                const next = {...prev};
+                delete next[taskId];
+                return next;
+            });
             setError(errorMessage(err));
         }
     };
 
     const retryFile = async (taskId: string, chatId: number, messageId: number) => {
+        delete lastKnown.current[taskId];
+        setOverride([taskId], "running");
         try {
             await downloads.retryFile(taskId, chatId, messageId);
             onRefresh();
         } catch (err) {
+            setOverrides((prev) => {
+                const next = {...prev};
+                delete next[taskId];
+                return next;
+            });
             setError(errorMessage(err));
         }
     };
