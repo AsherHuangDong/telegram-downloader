@@ -1753,12 +1753,29 @@ func (m *Manager) Pause(taskID string) error {
 		return apperr.New(apperr.CodeInvalidArgument, "任务已结束，无法暂停")
 	}
 	task.pausing = true
+	// 立刻把状态切到 paused 并推一次快照。
+	//
+	// 只是 cancel 的话，界面要等当前分片写完、run 走到收尾才看到「已暂停」——
+	// 低速限流或大分片时能拖好几秒，用户的感觉就是「点了暂停没反应」。
+	task.Status = TaskPaused
+	task.Speed = 0
+	task.ETA = -1
+	task.Error = ""
+	for i := range task.Files {
+		switch task.Files[i].Status {
+		case StatusDownloading, StatusPending:
+			task.Files[i].Status = StatusPaused
+			task.Files[i].Speed = 0
+		}
+	}
 	cancel := task.cancel
+	snapshot := cloneTask(task)
 	m.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
+	m.notifyWithFile(snapshot, nil)
 	return nil
 }
 
@@ -1778,7 +1795,25 @@ func (m *Manager) ResumeTask(taskID string) error {
 		return apperr.New(apperr.CodeInvalidArgument, "任务未暂停，无需继续")
 	}
 	originItems := append([]ItemSpec(nil), task.Items...)
+	done := make(map[string]bool, len(task.Files))
+	for _, f := range task.Files {
+		if f.Status == StatusCompleted {
+			done[progressKey(f.ChatID, f.MessageID)] = true
+		}
+	}
+	// 先把状态切回「下载中」并立刻推一次快照，再去扫磁盘断点。
+	// 扫断点要遍历目录，放在状态切换之前的话界面会卡在「已暂停 / 排队中」上，
+	// 这就是之前点了继续却要愣一会儿才动的原因。
+	task.Status = TaskRunning
+	task.pausing = false
+	task.Error = ""
+	task.Speed = 0
+	task.ETA = 0
+	task.StartedAt = time.Now()
+	task.FinishedAt = time.Time{}
+	snapshot := cloneTask(task)
 	m.mu.Unlock()
+	m.notifyWithFile(snapshot, nil)
 
 	// 断点按「会话 + 消息」索引；没有断点的条目退化成整文件重下。
 	resumes := make(map[string]*PartialRecord)
@@ -1804,16 +1839,10 @@ func (m *Manager) ResumeTask(taskID string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	m.mu.Lock()
-	if task.Status != TaskPaused {
+	if task.Status != TaskRunning || task.pausing {
 		m.mu.Unlock()
 		cancel()
 		return apperr.New(apperr.CodeBusy, "任务状态已变化，无法继续")
-	}
-	done := make(map[string]bool, len(task.Files))
-	for _, f := range task.Files {
-		if f.Status == StatusCompleted {
-			done[progressKey(f.ChatID, f.MessageID)] = true
-		}
 	}
 	items := make([]ItemSpec, 0, len(originItems))
 	for _, item := range originItems {
@@ -1831,7 +1860,6 @@ func (m *Manager) ResumeTask(taskID string) error {
 		return nil
 	}
 
-	task.Status = TaskPending
 	task.Items = items
 	// 不能留 len(items) 个零值占位：onFileProgress 按「会话 + 消息」查找，
 	// 查不到会追加，界面上就会多出一行 0 B 的空文件名。
@@ -1841,17 +1869,10 @@ func (m *Manager) ResumeTask(taskID string) error {
 	task.Failed = 0
 	task.TotalBytes = 0
 	task.DownloadedBytes = 0
-	task.Speed = 0
-	task.ETA = 0
-	task.speedSamples = nil
-	task.Error = ""
 	task.Resumed = true
 	task.ResumeBytes = resumeBytes
-	task.pausing = false
 	task.cancel = cancel
 	task.resumes = resumes
-	task.StartedAt = time.Now()
-	task.FinishedAt = time.Time{}
 	// 第二轮重新累计字节，旧的采样必须清掉，否则增量会被判成 0。
 	m.snapshotDownloaded[taskID] = make(map[string]int64)
 	m.fileSpeed[taskID] = make(map[string]float64)
@@ -1862,7 +1883,6 @@ func (m *Manager) ResumeTask(taskID string) error {
 		limiter.Reset()
 	}
 
-	m.notifyTask(taskID)
 	go m.run(taskID, ctx)
 	return nil
 }

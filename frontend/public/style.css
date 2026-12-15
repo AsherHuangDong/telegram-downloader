@@ -1531,7 +1531,8 @@ body {
     background: var(--bg-elevated);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius);
-    bottom: 22px;
+    /* 抬高一点，别盖住会话底部那条「开始下载」操作栏。 */
+    bottom: 78px;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
     color: var(--text);
     cursor: pointer;

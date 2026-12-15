@@ -42,6 +42,15 @@ function App() {
     const [jumpMessageId, setJumpMessageId] = useState(0);
     const [tasks, setTasks] = useState<Task[]>([]);
     const [toast, setToast] = useState("");
+
+    // 提示条自己消失：之前要手点，不点就一直挂在右下角，正好压住「开始下载」这种主按钮。
+    useEffect(() => {
+        if (!toast) {
+            return;
+        }
+        const timer = window.setTimeout(() => setToast(""), 4000);
+        return () => window.clearTimeout(timer);
+    }, [toast]);
     const [clock, setClock] = useState("");
     // 设置里的默认下载目录，作为会话页的初始目录。
     const [defaultDir, setDefaultDir] = useState("");
