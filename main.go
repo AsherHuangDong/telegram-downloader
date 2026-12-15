@@ -79,6 +79,10 @@ func main() {
 		SubfolderByChat: false,
 	})
 
+	// 上次没下完的文件直接还原成「已暂停」的任务卡：重开客户端点一下
+	// 「全部继续」就能接着下，不用再去断点列表里一个个点。
+	dlManager.RestoreResumable()
+
 	// 对话框服务需要 Wails 应用实例，构造后再注入。
 	dialogService := service.NewDialogService(nil)
 

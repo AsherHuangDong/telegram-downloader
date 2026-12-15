@@ -2,6 +2,8 @@ package download
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -122,12 +124,12 @@ func TestRetryFailedReusesTask(t *testing.T) {
 	close(done)
 
 	m.tasks[id] = &Task{
-		ID:       id,
-		Dir:      t.TempDir(),
-		Status:   TaskFailed,
-		Total:    2,
-		Failed:   1,
-		runDone:  done,
+		ID:      id,
+		Dir:     t.TempDir(),
+		Status:  TaskFailed,
+		Total:   2,
+		Failed:  1,
+		runDone: done,
 		Items:   []ItemSpec{{ChatID: 1, MessageID: 10, OriginalName: "a.jpg"}, {ChatID: 1, MessageID: 11, OriginalName: "b.jpg"}},
 		Files:   []FileProgress{{ChatID: 1, MessageID: 10, Status: StatusCompleted}, {ChatID: 1, MessageID: 11, Status: StatusFailed}},
 	}
@@ -188,5 +190,128 @@ func TestResumeAllResumesEveryPausedTask(t *testing.T) {
 		if st := m.tasks[id].Status; st == TaskPaused {
 			t.Fatalf("task %s still paused after ResumeAll", id)
 		}
+	}
+}
+
+// memPartials 是 PartialStore 的内存实现，给断点还原的测试用。
+type memPartials struct {
+	recs []PartialRecord
+	seq  int64
+}
+
+func (p *memPartials) SavePartial(ctx context.Context, rec PartialRecord) (int64, error) {
+	p.seq++
+	rec.ID = p.seq
+	p.recs = append(p.recs, rec)
+	return rec.ID, nil
+}
+
+func (p *memPartials) ListPartials(ctx context.Context) ([]PartialRecord, error) {
+	return append([]PartialRecord(nil), p.recs...), nil
+}
+
+func (p *memPartials) DeletePartial(ctx context.Context, id int64) error {
+	kept := p.recs[:0]
+	for _, rec := range p.recs {
+		if rec.ID != id {
+			kept = append(kept, rec)
+		}
+	}
+	p.recs = kept
+	return nil
+}
+
+func (p *memPartials) DeletePartialByTmp(ctx context.Context, tmpPath string) error {
+	kept := p.recs[:0]
+	for _, rec := range p.recs {
+		if rec.TmpPath != tmpPath {
+			kept = append(kept, rec)
+		}
+	}
+	p.recs = kept
+	return nil
+}
+
+// TestRestoreResumableGroupsPausedTasks 验证重开客户端后，
+// 磁盘上的断点会按「会话 + 目录」还原成普通的「已暂停」任务卡，
+// 这样「全部继续」一条命令就能把它们全拉起来，不用逐个点。
+func TestRestoreResumableGroupsPausedTasks(t *testing.T) {
+	dir := t.TempDir()
+	tmp := func(name string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write tmp: %v", err)
+		}
+		return path
+	}
+
+	store := &memPartials{recs: []PartialRecord{
+		{ID: 1, ChatID: 10, ChatName: "A", MessageID: 100, FileName: "a.mp4", Dir: "C:/dl", TmpPath: tmp("1.tmp"), Bytes: 50, Size: 100},
+		{ID: 2, ChatID: 10, ChatName: "A", MessageID: 101, FileName: "b.mp4", Dir: "C:/dl", TmpPath: tmp("2.tmp"), Bytes: 10, Size: 20},
+		{ID: 3, ChatID: 11, ChatName: "B", MessageID: 200, FileName: "c.mp4", Dir: "C:/dl2", TmpPath: tmp("3.tmp"), Bytes: 1, Size: 2},
+		{ID: 4, ChatID: 12, ChatName: "C", MessageID: 300, FileName: "gone.mp4", Dir: "C:/dl3", TmpPath: filepath.Join(dir, "missing.tmp")},
+	}}
+	m := NewManager(Options{Partial: store})
+
+	if got := m.RestoreResumable(); got != 2 {
+		t.Fatalf("RestoreResumable = %d, want 2", got)
+	}
+	tasks := m.List()
+	if len(tasks) != 2 {
+		t.Fatalf("tasks = %d, want 2", len(tasks))
+	}
+	for _, task := range tasks {
+		if task.Status != TaskPaused {
+			t.Fatalf("task %s status = %s, want paused", task.ID, task.Status)
+		}
+	}
+	first := tasks[0]
+	if first.Total != 2 || first.DownloadedBytes != 60 || first.TotalBytes != 120 {
+		t.Fatalf("grouped task = %+v, want 2 items / 60 of 120", first)
+	}
+	if len(first.Files) != 2 || first.Files[0].Status != StatusPaused {
+		t.Fatalf("files = %+v, want 2 paused entries", first.Files)
+	}
+	// 临时文件已经不在的那条断点应该被顺手清掉。
+	if len(store.recs) != 3 {
+		t.Fatalf("partials left = %d, want 3", len(store.recs))
+	}
+
+	// 再跑一次不能把同一批断点重复还原成第二张卡。
+	if got := m.RestoreResumable(); got != 0 {
+		t.Fatalf("second RestoreResumable = %d, want 0", got)
+	}
+	if got := len(m.List()); got != 2 {
+		t.Fatalf("tasks after second restore = %d, want 2", got)
+	}
+}
+
+// TestRemovePausedTaskDropsPartials 验证删掉「已暂停」的卡会连断点一起清掉，
+// 否则重开客户端它又会长回来。
+func TestRemovePausedTaskDropsPartials(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "1.tmp")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write tmp: %v", err)
+	}
+	store := &memPartials{recs: []PartialRecord{
+		{ID: 1, ChatID: 10, MessageID: 100, FileName: "a.mp4", Dir: "C:/dl", TmpPath: path, Bytes: 5, Size: 10},
+	}}
+	m := NewManager(Options{Partial: store})
+	if got := m.RestoreResumable(); got != 1 {
+		t.Fatalf("RestoreResumable = %d, want 1", got)
+	}
+	id := m.List()[0].ID
+	if err := m.Remove(id); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if len(store.recs) != 0 {
+		t.Fatalf("partials left = %d, want 0", len(store.recs))
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("tmp file still there: %v", err)
+	}
+	if got := len(m.List()); got != 0 {
+		t.Fatalf("tasks = %d, want 0", got)
 	}
 }

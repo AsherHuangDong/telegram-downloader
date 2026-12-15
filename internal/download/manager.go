@@ -256,9 +256,9 @@ type Manager struct {
 	activeTmp map[string]struct{}
 
 	// cfgMu 保护运行期可调整的下载参数（分片数、同时文件数、限速、目录规则）。
-	cfgMu        sync.RWMutex
-	speed        *rateLimiter
-	subfolder    bool
+	cfgMu     sync.RWMutex
+	speed     *rateLimiter
+	subfolder bool
 	// 对齐 tdl 的高级选项：文件名模板、扩展名过滤、同名跳过、扩展名纠正。
 	template   string
 	include    []string
@@ -1230,6 +1230,93 @@ func (m *Manager) markActive(tmpPath string, active bool) {
 	delete(m.activeTmp, tmpPath)
 }
 
+// RestoreResumable 把磁盘上还留着的断点还原成「已暂停」的任务卡，返回还原的任务数。
+//
+// 以前断点只在任务页底部单列一块「可续传」，重开客户端要一个个点「继续下载」。
+// 现在启动时直接还原成正常任务卡（状态 paused、进度用 .tmp 已落盘的字节），
+// 于是「全部继续」一条命令就能把所有没下完的接着下。
+// 按「会话 + 目录」分组，同一个会话的断点落在一张卡里，避免几十张单文件卡。
+func (m *Manager) RestoreResumable() int {
+	if m.partials == nil {
+		return 0
+	}
+	recs, err := m.partials.ListPartials(context.Background())
+	if err != nil || len(recs) == 0 {
+		return 0
+	}
+
+	groups := make(map[string][]PartialRecord)
+	order := make([]string, 0, len(recs))
+	for _, rec := range recs {
+		if info, statErr := os.Stat(rec.TmpPath); statErr != nil || info.IsDir() {
+			// 临时文件早就没了，这条断点没有续传价值，顺手清掉。
+			_ = m.partials.DeletePartial(context.Background(), rec.ID)
+			continue
+		}
+		key := strconv.FormatInt(rec.ChatID, 10) + "|" + rec.Dir
+		if _, ok := groups[key]; !ok {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], rec)
+	}
+
+	restored := make([]Task, 0, len(order))
+	m.mu.Lock()
+	for _, key := range order {
+		list := groups[key]
+		id := "resume-" + strings.NewReplacer("|", "-", ":", "", "\\", "-", "/", "-").Replace(key)
+		if _, exists := m.tasks[id]; exists {
+			continue
+		}
+		task := &Task{
+			ID:        id,
+			Status:    TaskPaused,
+			Dir:       list[0].Dir,
+			CreatedAt: time.Now(),
+			Resumed:   true,
+			ETA:       -1,
+			Items:     make([]ItemSpec, 0, len(list)),
+			Files:     make([]FileProgress, 0, len(list)),
+		}
+		for _, rec := range list {
+			task.Items = append(task.Items, ItemSpec{
+				ChatID:       rec.ChatID,
+				ChatName:     rec.ChatName,
+				MessageID:    rec.MessageID,
+				OriginalName: rec.FileName,
+			})
+			name := rec.SaveName
+			if name == "" {
+				name = rec.FileName
+			}
+			task.Files = append(task.Files, FileProgress{
+				TaskID:     id,
+				ChatID:     rec.ChatID,
+				MessageID:  rec.MessageID,
+				Name:       name,
+				Downloaded: rec.Bytes,
+				Total:      rec.Size,
+				Status:     StatusPaused,
+			})
+			task.DownloadedBytes += rec.Bytes
+			task.TotalBytes += rec.Size
+			task.ResumeBytes += rec.Bytes
+		}
+		task.Total = len(task.Items)
+		m.tasks[id] = task
+		m.order = append(m.order, id)
+		m.snapshotDownloaded[id] = make(map[string]int64)
+		m.fileSpeed[id] = make(map[string]float64)
+		restored = append(restored, cloneTask(task))
+	}
+	m.mu.Unlock()
+
+	for _, task := range restored {
+		m.notifyWithFile(task, nil)
+	}
+	return len(restored)
+}
+
 // ListPartials 返回可续传的断点列表，临时文件已丢失的记录会被过滤。
 func (m *Manager) ListPartials() []PartialRecord {
 	if m.partials == nil {
@@ -2045,15 +2132,18 @@ func (m *Manager) List() []Task {
 // Remove 移除一个已结束的任务。
 func (m *Manager) Remove(taskID string) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	task, ok := m.tasks[taskID]
 	if !ok {
+		m.mu.Unlock()
 		return apperr.New(apperr.CodeNotFound, "任务不存在")
 	}
 	if task.Status == TaskRunning || task.Status == TaskPending {
+		m.mu.Unlock()
 		return apperr.New(apperr.CodeBusy, "任务仍在运行，无法移除")
 	}
+	paused := task.Status == TaskPaused
+	items := append([]ItemSpec(nil), task.Items...)
 	delete(m.tasks, taskID)
 	delete(m.snapshotDownloaded, taskID)
 	delete(m.fileSpeed, taskID)
@@ -2063,7 +2153,36 @@ func (m *Manager) Remove(taskID string) error {
 			break
 		}
 	}
+	m.mu.Unlock()
+
+	// 「已暂停」的卡背后就是磁盘上的断点：删卡顺手把断点一起清掉，
+	// 否则重开客户端它又会以「已暂停」的样子长回来。
+	if paused {
+		m.discardPartialsOf(items)
+	}
 	return nil
+}
+
+// discardPartialsOf 删掉这些条目对应的断点记录与临时文件。
+func (m *Manager) discardPartialsOf(items []ItemSpec) {
+	if m.partials == nil || len(items) == 0 {
+		return
+	}
+	wanted := make(map[string]bool, len(items))
+	for _, it := range items {
+		wanted[progressKey(it.ChatID, it.MessageID)] = true
+	}
+	recs, err := m.partials.ListPartials(context.Background())
+	if err != nil {
+		return
+	}
+	for _, rec := range recs {
+		if !wanted[progressKey(rec.ChatID, rec.MessageID)] {
+			continue
+		}
+		_ = m.partials.DeletePartial(context.Background(), rec.ID)
+		_ = os.Remove(rec.TmpPath)
+	}
 }
 
 func cloneTask(task *Task) Task {

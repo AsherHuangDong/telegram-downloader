@@ -1,7 +1,7 @@
 // 下载任务页：实时展示任务与逐文件进度。
 import {useEffect, useRef, useState} from "react";
 import {dialogs, downloads} from "../api";
-import type {PartialRecord, Task} from "../api";
+import type {Task} from "../api";
 import {errorMessage, formatEta, formatSize, formatSpeed} from "../utils";
 
 const STATUS_TEXT: Record<string, string> = {
@@ -22,8 +22,6 @@ export function TasksPage({
     onRefresh: () => void;
 }) {
     const [error, setError] = useState("");
-    const [partials, setPartials] = useState<PartialRecord[]>([]);
-    const pageRef = useRef<HTMLDivElement>(null);
     // 本地乐观状态：点了暂停/继续立刻改界面，不等后端把当前分片写完再推事件。
     const [overrides, setOverrides] = useState<Record<string, string>>({});
     const statusOf = (t: Task) => overrides[t.id] ?? t.status;
@@ -93,42 +91,10 @@ export function TasksPage({
         });
     }, [tasks]);
 
-    const loadPartials = () => {
-        downloads
-            .partials()
-            .then(setPartials)
-            .catch((err) => setError(errorMessage(err)));
-    };
-
     useEffect(() => {
         // 页面挂载时拉一次全量，实时更新靠事件推送。
         downloads.list().catch((err) => setError(errorMessage(err)));
-        loadPartials();
-        // 断点列表没有事件推送，页面打开期间定时刷新。
-        const timer = setInterval(loadPartials, 3000);
-        return () => clearInterval(timer);
     }, []);
-
-    const resume = async (id: number) => {
-        try {
-            await downloads.resumePartial(id);
-            loadPartials();
-            onRefresh();
-            // 新任务排在最上面，断点卡又多又长时直接滚回去，别让人以为没反应。
-            pageRef.current?.scrollTo({top: 0, behavior: "smooth"});
-        } catch (err) {
-            setError(errorMessage(err));
-        }
-    };
-
-    const discard = async (id: number) => {
-        try {
-            await downloads.discardPartial(id);
-            loadPartials();
-        } catch (err) {
-            setError(errorMessage(err));
-        }
-    };
 
     const cancel = async (taskId: string) => {
         try {
@@ -267,27 +233,8 @@ export function TasksPage({
         }
     };
 
-    const ownedKeys = new Set(
-        tasks
-            .filter((t) => {
-                const st = statusOf(t);
-                return st === "running" || st === "pending" || st === "paused";
-            })
-            .flatMap((t) => [
-                // 刚点「继续」时后端还没重建文件列表，要靠 items 兜住这份断点，
-                // 否则断点卡会有一瞬间和任务卡同时出现（两条进度条闪一下）。
-                ...(t.items ?? []).map((i) => `${i.chatId}:${i.messageId}`),
-                ...(t.files ?? []).map((f) => `${f.chatId}:${f.messageId}`),
-            ])
-    );
-    // 正在跑或暂停中的任务自己就带着这份进度，断点卡里不能再列一遍：
-    // 继续之后任务状态变回「下载中」，断点卡若同时出现，界面就是两条进度条闪一下。
-    const visiblePartials = partials.filter(
-        (p) => !ownedKeys.has(`${p.chatId}:${p.messageId}`)
-    );
-
     return (
-        <div className="page tasks-page" ref={pageRef}>
+        <div className="page tasks-page">
             <div className="page-header">
                 <h2>下载任务</h2>
                 <div className="header-actions">
@@ -330,73 +277,7 @@ export function TasksPage({
 
             {error && <div className="alert alert-error">{error}</div>}
 
-            {visiblePartials.length > 0 && (
-                <div className="task-card partial-card">
-                    <div className="task-head">
-                        <div className="task-title">
-                            <span className="status status-canceled">可续传</span>
-                            <span>
-                                有 {visiblePartials.length} 个未完成下载，继续会从已下载的位置接着下
-                            </span>
-                        </div>
-                    </div>
-                    <div className="task-files">
-                        {visiblePartials.map((item) => {
-                            const percent =
-                                item.size > 0
-                                    ? Math.min(
-                                          100,
-                                          Math.round((item.bytes / item.size) * 100)
-                                      )
-                                    : 0;
-                            return (
-                                <div className="file-progress" key={item.id}>
-                                    <div className="file-progress-head">
-                                        <div
-                                            className="file-progress-name"
-                                            title={item.saveName || item.fileName}
-                                        >
-                                            <span>{item.saveName || item.fileName}</span>
-                                        </div>
-                                        <div className="task-actions">
-                                            <button
-                                                className="btn btn-primary btn-sm"
-                                                onClick={() => resume(item.id)}
-                                            >
-                                                继续下载
-                                            </button>
-                                            <button
-                                                className="btn btn-ghost btn-sm"
-                                                onClick={() => discard(item.id)}
-                                            >
-                                                删除断点
-                                            </button>
-                                        </div>
-                                    </div>
-                                    <div className="progress-bar progress-bar-file">
-                                        <div
-                                            className="progress-fill"
-                                            style={{width: `${percent}%`}}
-                                        />
-                                    </div>
-                                    <div className="file-progress-stats">
-                                        <span>
-                                            {formatSize(item.bytes)} /{" "}
-                                            {formatSize(item.size)}
-                                        </span>
-                                        <span>{percent}%</span>
-                                        <span className="task-dir" title={item.chatName}>
-                                            {item.chatName || "未知会话"}
-                                        </span>
-                                    </div>
-                                </div>
-                            );
-                        })}
-                    </div>
-                </div>
-            )}
-
-            {tasks.length === 0 && visiblePartials.length === 0 && (
+            {tasks.length === 0 && (
                 <div className="empty">还没有下载任务</div>
             )}
 
