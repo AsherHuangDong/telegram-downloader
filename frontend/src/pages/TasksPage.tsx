@@ -22,6 +22,13 @@ export function TasksPage({
     onRefresh: () => void;
 }) {
     const [error, setError] = useState("");
+    // 单文件重试的两份行内状态：正在请求的按钮、上一次请求失败的原因。
+    // 之前只把错误放进页头那条提示里，用户视线在任务卡中间时根本看不到，
+    // 点了没变化，体感就是「重试这个按钮坏了」。
+    const [retrying, setRetrying] = useState<Record<string, boolean>>({});
+    const [rowError, setRowError] = useState<Record<string, string>>({});
+    const rowKey = (taskId: string, chatId: number, messageId: number) =>
+        `${taskId}:${chatId}:${messageId}`;
     // 本地乐观状态：点了暂停/继续立刻改界面，不等后端把当前分片写完再推事件。
     const [overrides, setOverrides] = useState<Record<string, string>>({});
     const statusOf = (t: Task) => overrides[t.id] ?? t.status;
@@ -198,6 +205,16 @@ export function TasksPage({
     };
 
     const retryFile = async (taskId: string, chatId: number, messageId: number) => {
+        const key = rowKey(taskId, chatId, messageId);
+        setRetrying((prev) => ({...prev, [key]: true}));
+        setRowError((prev) => {
+            if (!prev[key]) {
+                return prev;
+            }
+            const next = {...prev};
+            delete next[key];
+            return next;
+        });
         delete lastKnown.current[taskId];
         setOverride([taskId], "running");
         try {
@@ -209,7 +226,16 @@ export function TasksPage({
                 delete next[taskId];
                 return next;
             });
-            setError(errorMessage(err));
+            // 错误既要挂在这一行上（用户正盯着它），也留在页头提示里。
+            const msg = errorMessage(err);
+            setRowError((prev) => ({...prev, [key]: msg}));
+            setError(msg);
+        } finally {
+            setRetrying((prev) => {
+                const next = {...prev};
+                delete next[key];
+                return next;
+            });
         }
     };
 
@@ -467,10 +493,19 @@ export function TasksPage({
                                                     >
                                                         <span>{file.name}</span>
                                                     </div>
-                                                    {fileFailed && (
+                                                    {file.status === "failed" && (
                                                         <div className="task-actions">
                                                             <button
                                                                 className="btn btn-ghost btn-sm"
+                                                                disabled={
+                                                                    retrying[
+                                                                        rowKey(
+                                                                            task.id,
+                                                                            file.chatId,
+                                                                            file.messageId
+                                                                        )
+                                                                    ]
+                                                                }
                                                                 onClick={() =>
                                                                     retryFile(
                                                                         task.id,
@@ -479,11 +514,38 @@ export function TasksPage({
                                                                     )
                                                                 }
                                                             >
-                                                                重试此文件
+                                                                {retrying[
+                                                                    rowKey(
+                                                                        task.id,
+                                                                        file.chatId,
+                                                                        file.messageId
+                                                                    )
+                                                                ]
+                                                                    ? "重试中…"
+                                                                    : "重试此文件"}
                                                             </button>
                                                         </div>
                                                     )}
                                                 </div>
+                                                {rowError[
+                                                    rowKey(
+                                                        task.id,
+                                                        file.chatId,
+                                                        file.messageId
+                                                    )
+                                                ] && (
+                                                    <div className="file-row-error">
+                                                        {
+                                                            rowError[
+                                                                rowKey(
+                                                                    task.id,
+                                                                    file.chatId,
+                                                                    file.messageId
+                                                                )
+                                                            ]
+                                                        }
+                                                    </div>
+                                                )}
                                                 <div className="file-progress-stats">
                                                     {fileRunning ? (
                                                         <>

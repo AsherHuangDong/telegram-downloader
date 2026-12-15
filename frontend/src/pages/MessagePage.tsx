@@ -1370,6 +1370,12 @@ export function MessagePage({
         setActiveKeyword("");
         setHits([]);
         setSearchHasMore(false);
+        // 退出搜索要回到历史消息。之前只清了关键词：如果这次会话是从搜索命中点进来的
+        // （或消息还没加载过），列表本来就是空的，退出后就只剩「没有消息」。
+        if (messagesRef.current.length === 0) {
+            setOffsetId(0);
+            load(0, false, 0, filter);
+        }
     };
 
     /** locate 从搜索结果跳回历史列表，并以该消息为起点。 */

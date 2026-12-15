@@ -143,6 +143,14 @@ type Task struct {
 	// resuming 表示用户已经点了继续、正在等上一轮收尾结束。
 	// 这段时间里旧 run 结尾的 paused 结果要丢掉，否则会把刚恢复的任务打回「已暂停」。
 	resuming bool
+	// retryQueue 是「任务还在跑的时候用户点了重试」的那些条目。
+	// 当前这一轮结束后紧接着重跑它们：同样的任务卡、同样的条目，
+	// 既不打断正在下载的文件，也不会让点击看起来毫无反应。
+	retryQueue []ItemSpec
+	// runItems 是本轮要跑的条目。单文件重试时它只是 Items 的一个子集：
+	// Items 保留整批文件，下一轮只跑这一条——否则重试过一次以后 Items 被替换成
+	// 只剩一条，再去重试同卡里别的失败文件就会「任务里没有这个文件」，点了没反应。
+	runItems []ItemSpec
 	// runDone 在每轮 run 结束时关闭，继续时要等它，避免和旧的一轮抢同一个 .tmp。
 	runDone chan struct{}
 	// lastProgress 最近一次收到文件进度的时刻，用于心跳时判断速度是否已经过期。
@@ -535,8 +543,14 @@ func (m *Manager) startRun(taskID string, runCtx context.Context) {
 	}()
 }
 
-// run 执行下载任务的完整流程。
+// run 执行一轮下载，结束后把排队中的「重试此文件」接着跑掉。
 func (m *Manager) run(taskID string, runCtx context.Context) {
+	m.runOnce(taskID, runCtx)
+	m.drainRetryQueue(taskID)
+}
+
+// runOnce 执行下载任务的完整流程。
+func (m *Manager) runOnce(taskID string, runCtx context.Context) {
 	m.mu.Lock()
 	task := m.tasks[taskID]
 	if task == nil {
@@ -717,6 +731,24 @@ func (m *Manager) settlePending(taskID string, status, message string) {
 	}
 }
 
+// mergeItems 把 extra 里还没出现过的条目追加到 base 后面（按会话 + 消息去重）。
+func mergeItems(base, extra []ItemSpec) []ItemSpec {
+	out := append([]ItemSpec(nil), base...)
+	seen := make(map[string]bool, len(out))
+	for _, it := range out {
+		seen[progressKey(it.ChatID, it.MessageID)] = true
+	}
+	for _, it := range extra {
+		key := progressKey(it.ChatID, it.MessageID)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, it)
+	}
+	return out
+}
+
 // prepare 并发解析媒体信息并创建 .tmp 文件。
 //
 // 批量任务动辄几百个文件，逐个 ResolveMedia 会慢到界面像卡死，
@@ -741,7 +773,11 @@ func (m *Manager) abortResult(taskID string) (TaskStatus, string, string) {
 	return TaskCanceled, StatusCanceled, "下载已取消"
 }
 func (m *Manager) prepare(ctx context.Context, task *Task) ([]*Elem, error) {
-	items := task.Items
+	// 单文件重试只跑 runItems，整批首跑用 Items。
+	items := task.runItems
+	if len(items) == 0 {
+		items = task.Items
+	}
 	results := make([]*Elem, len(items))
 
 	const workers = 4
@@ -1495,10 +1531,6 @@ func (m *Manager) RetryFile(ctx context.Context, taskID string, chatID int64, me
 		m.mu.Unlock()
 		return apperr.New(apperr.CodeNotFound, "任务不存在")
 	}
-	if task.Status == TaskRunning || task.Status == TaskPending {
-		m.mu.Unlock()
-		return apperr.New(apperr.CodeBusy, "任务还在进行中，请等待结束或先取消")
-	}
 	var target *ItemSpec
 	for i := range task.Items {
 		if task.Items[i].ChatID == chatID && task.Items[i].MessageID == messageID {
@@ -1507,12 +1539,69 @@ func (m *Manager) RetryFile(ctx context.Context, taskID string, chatID int64, me
 			break
 		}
 	}
-	m.mu.Unlock()
-
 	if target == nil {
+		m.mu.Unlock()
 		return apperr.New(apperr.CodeNotFound, "任务里没有这个文件")
 	}
+	if task.Status == TaskRunning || task.Status == TaskPending {
+		// 任务还在跑：直接拒绝的话前端只能弹一句「任务还在进行中」，
+		// 用户点完看不到任何变化，就是「重试没反应」。
+		// 这里改成排队：这一轮结束后立刻接着重跑这一条，并把该行标成「排队中」，
+		// 点击立刻有反馈，也不用打断正在下载的其它文件。
+		task.retryQueue = append(task.retryQueue, *target)
+		m.mu.Unlock()
+		m.onFileProgress(taskID, FileProgress{
+			TaskID:    taskID,
+			ChatID:    chatID,
+			MessageID: messageID,
+			Name:      target.OriginalName,
+			Status:    StatusPending,
+			Error:     "已排队，本轮结束后自动重试",
+		})
+		return nil
+	}
+	m.mu.Unlock()
+
 	return m.restart(taskID, []ItemSpec{*target})
+}
+
+// takeRetryQueue 取走排队中的重试条目（有的话）。
+func (m *Manager) takeRetryQueue(taskID string) []ItemSpec {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	task := m.tasks[taskID]
+	if task == nil || len(task.retryQueue) == 0 {
+		return nil
+	}
+	items := task.retryQueue
+	task.retryQueue = nil
+	return items
+}
+
+// drainRetryQueue 在当前这一轮结束后接着跑排队中的重试。
+//
+// 只在本轮正常收尾（失败/完成）时接管：用户中途暂停或取消，就不该再自己跑起来。
+func (m *Manager) drainRetryQueue(taskID string) {
+	items := m.takeRetryQueue(taskID)
+	if len(items) == 0 {
+		return
+	}
+	m.mu.RLock()
+	task := m.tasks[taskID]
+	status := TaskStatus("")
+	pausing := false
+	if task != nil {
+		status = task.Status
+		pausing = task.pausing
+	}
+	m.mu.RUnlock()
+	if task == nil || pausing || (status != TaskFailed && status != TaskCompleted) {
+		return
+	}
+	if err := m.restart(taskID, items); err != nil {
+		// 重启失败（比如用户刚好又点了暂停）就把行状态还原成失败，别一直挂着「排队中」。
+		m.settlePending(taskID, StatusFailed, "重试没有启动："+apperr.MessageOf(err))
+	}
 }
 
 // ClearFinished 移除所有已结束（完成 / 失败 / 取消）的任务。
@@ -2015,7 +2104,9 @@ func (m *Manager) restart(taskID string, items []ItemSpec) error {
 			return
 		}
 		task.resuming = false
-		task.Items = items
+		// Items 保留整批（重试过的文件之后还能再单独重试），本轮只跑 items 这一批。
+		task.Items = mergeItems(task.Items, items)
+		task.runItems = items
 		// 不能留 len(items) 个零值占位：onFileProgress 按「会话 + 消息」查找，
 		// 查不到会追加，界面上就会多出一行 0 B 的空文件名。
 		task.Files = make([]FileProgress, 0, len(items))

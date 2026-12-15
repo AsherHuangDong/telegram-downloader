@@ -150,9 +150,13 @@ func TestRetryFailedReusesTask(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		task := m.tasks[id]
-		if len(task.Items) == 1 && task.Total == 1 {
-			if task.Items[0].MessageID != 11 {
-				t.Fatalf("retried item = %+v, want message 11", task.Items[0])
+		if len(task.runItems) == 1 && task.Total == 1 {
+			if task.runItems[0].MessageID != 11 {
+				t.Fatalf("retried item = %+v, want message 11", task.runItems[0])
+			}
+			// 整批条目要留着：同卡里另一个文件之后再点重试还得找得到它。
+			if len(task.Items) != 2 {
+				t.Fatalf("items = %+v, want the whole batch kept", task.Items)
 			}
 			if len(task.Files) > 1 {
 				t.Fatalf("files = %+v, want at most 1 entry", task.Files)
@@ -313,5 +317,105 @@ func TestRemovePausedTaskDropsPartials(t *testing.T) {
 	}
 	if got := len(m.List()); got != 0 {
 		t.Fatalf("tasks = %d, want 0", got)
+	}
+}
+
+// TestRetryFileQueuesWhileRunning 验证任务还在下载时点「重试此文件」不会报错，
+// 而是排进队列并立刻把该行标成「排队中」——否则前端只能弹一句看不到的提示，
+// 用户以为按钮坏了。
+func TestRetryFileQueuesWhileRunning(t *testing.T) {
+	m := NewManager(Options{})
+	const id = "task-running"
+	m.tasks[id] = &Task{
+		ID:      id,
+		Dir:     t.TempDir(),
+		Status:  TaskRunning,
+		Total:   2,
+		Failed:  1,
+		runDone: make(chan struct{}),
+		Items: []ItemSpec{
+			{ChatID: 1, MessageID: 10, OriginalName: "a.jpg"},
+			{ChatID: 1, MessageID: 11, OriginalName: "b.jpg"},
+		},
+		Files: []FileProgress{
+			{ChatID: 1, MessageID: 10, Status: StatusCompleted},
+			{ChatID: 1, MessageID: 11, Status: StatusFailed},
+		},
+	}
+	m.order = []string{id}
+	// onFileProgress 会写这两张按任务分组的表，正常流程由 Add/startRun 建好。
+	m.snapshotDownloaded[id] = make(map[string]int64)
+	m.fileSpeed[id] = make(map[string]float64)
+
+	if err := m.RetryFile(context.Background(), id, 1, 11); err != nil {
+		t.Fatalf("RetryFile while running: %v", err)
+	}
+	task := m.tasks[id]
+	if len(task.retryQueue) != 1 || task.retryQueue[0].MessageID != 11 {
+		t.Fatalf("retryQueue = %+v, want message 11", task.retryQueue)
+	}
+	if task.Status != TaskRunning {
+		t.Fatalf("status = %s, want running", task.Status)
+	}
+	var row *FileProgress
+	for i := range task.Files {
+		if task.Files[i].MessageID == 11 {
+			row = &task.Files[i]
+		}
+	}
+	if row == nil || row.Status != StatusPending {
+		t.Fatalf("row = %+v, want pending", row)
+	}
+}
+
+// TestRetryFileRejectsUnknownFile 验证文件不在任务里时给出明确错误。
+func TestRetryFileRejectsUnknownFile(t *testing.T) {
+	m := NewManager(Options{})
+	const id = "task-nofile"
+	m.tasks[id] = &Task{ID: id, Dir: t.TempDir(), Status: TaskFailed, Items: []ItemSpec{{ChatID: 1, MessageID: 10}}}
+	m.order = []string{id}
+	if err := m.RetryFile(context.Background(), id, 9, 99); err == nil {
+		t.Fatal("RetryFile on unknown file: want error")
+	}
+}
+
+// TestMergeItemsKeepsWholeBatch 验证单文件重试不会把整批条目挤掉：
+// 之前 restart 直接把 Items 换成「只重试的那一条」，同卡里另一个失败文件
+// 再点重试就报「任务里没有这个文件」，前端只把错误塞进页头，看着就是没反应。
+func TestMergeItemsKeepsWholeBatch(t *testing.T) {
+	base := []ItemSpec{{ChatID: 1, MessageID: 10}, {ChatID: 1, MessageID: 11}}
+	got := mergeItems(base, []ItemSpec{{ChatID: 1, MessageID: 11}, {ChatID: 1, MessageID: 12}})
+	if len(got) != 3 || got[2].MessageID != 12 {
+		t.Fatalf("mergeItems = %+v, want 10,11,12", got)
+	}
+	if len(base) != 2 {
+		t.Fatalf("mergeItems changed the input slice: %+v", base)
+	}
+}
+
+// TestRetryFileFindsItemAfterSingleRetry 验证重试过一条之后，另一条仍然能找到。
+func TestRetryFileFindsItemAfterSingleRetry(t *testing.T) {
+	m := NewManager(Options{})
+	const id = "task-twise"
+	done := make(chan struct{})
+	close(done)
+	m.tasks[id] = &Task{
+		ID:       id,
+		Dir:      t.TempDir(),
+		Status:   TaskFailed,
+		runDone:  done,
+		runItems: []ItemSpec{{ChatID: 1, MessageID: 11}},
+		Items:    []ItemSpec{{ChatID: 1, MessageID: 10}, {ChatID: 1, MessageID: 11}},
+		Files: []FileProgress{
+			{ChatID: 1, MessageID: 10, Status: StatusFailed},
+			{ChatID: 1, MessageID: 11, Status: StatusFailed},
+		},
+	}
+	m.order = []string{id}
+	m.snapshotDownloaded[id] = make(map[string]int64)
+	m.fileSpeed[id] = make(map[string]float64)
+
+	if err := m.RetryFile(context.Background(), id, 1, 10); err != nil {
+		t.Fatalf("RetryFile on the other failed file: %v", err)
 	}
 }
