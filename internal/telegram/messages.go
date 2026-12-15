@@ -123,7 +123,10 @@ func (c *Client) ListMessages(ctx context.Context, q MessageQuery) (MessagePage,
 	// anchorID 不为 0 时改成「从这条消息开始」，让跳转到的消息排在最上面。
 	offsetID := q.OffsetID
 	if q.AnchorID > 0 {
-		offsetID = q.AnchorID + 1
+		// 定位到某条消息时，相册里其它成员的 ID 往往比这条更大（更新），
+		// 只往前取会把同组消息全部漏掉，表现就是「搜到的相册只显示一张」。
+		// 往新的方向多留 10 条（相册上限就是 10 张），保证整组都在这一页里。
+		offsetID = q.AnchorID + 11
 	} else if offsetID != 0 {
 		offsetID--
 	}

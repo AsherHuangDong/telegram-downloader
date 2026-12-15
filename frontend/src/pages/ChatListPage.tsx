@@ -302,23 +302,39 @@ export function ChatListPage({
                             {hit.message.text && (
                                 <div className="hit-text">{hit.message.text}</div>
                             )}
-                            {hit.message.media && (
-                                <div className="hit-media">
-                                    <span className="hit-media-icon">
-                                        {extIcon(hit.message.media.ext)}
-                                    </span>
-                                    <span className="hit-media-name">
-                                        {hit.message.media.name}
-                                    </span>
-                                    <span className="muted hit-media-meta">
-                                        {formatSize(hit.message.media.size)}
-                                        {hit.message.media.width > 0 &&
-                                        hit.message.media.height > 0
-                                            ? ` · ${hit.message.media.width}×${hit.message.media.height}`
-                                            : ""}
-                                    </span>
-                                </div>
-                            )}
+                            {hit.message.media && (() => {
+                                // 相册命中：左栏也把同组文件数报出来，避免看起来只有一张。
+                                const album = (hit.album ?? []).filter(
+                                    (m) => m.media
+                                );
+                                const files =
+                                    album.length > 1 ? album : [hit.message];
+                                const bytes = files.reduce(
+                                    (sum, m) => sum + (m.media?.size ?? 0),
+                                    0
+                                );
+                                const first = files[0].media!;
+                                return (
+                                    <div className="hit-media">
+                                        <span className="hit-media-icon">
+                                            {extIcon(first.ext)}
+                                        </span>
+                                        <span className="hit-media-name">
+                                            {first.name}
+                                            {files.length > 1
+                                                ? ` 等 ${files.length} 个文件`
+                                                : ""}
+                                        </span>
+                                        <span className="muted hit-media-meta">
+                                            {formatSize(bytes)}
+                                            {first.width > 0 &&
+                                            first.height > 0
+                                                ? ` · ${first.width}×${first.height}`
+                                                : ""}
+                                        </span>
+                                    </div>
+                                );
+                            })()}
                         </div>
                     </button>
                 ))}
