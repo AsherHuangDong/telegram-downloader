@@ -270,10 +270,14 @@ export function TasksPage({
                                     {formatSize(task.downloadedBytes)} /{" "}
                                     {formatSize(task.totalBytes)}
                                 </span>
-                                <span>{percent}%</span>
+                                <span className="stat-percent">{percent}%</span>
                                 {running && (
                                     <>
-                                        <span>{formatSpeed(task.speed)}</span>
+                                        <span className="stat-speed">
+                                            {task.speed > 0
+                                                ? formatSpeed(task.speed)
+                                                : "0 B/s"}
+                                        </span>
                                         <span>
                                             剩余{" "}
                                             {formatEta(task.eta)}
@@ -336,20 +340,23 @@ export function TasksPage({
                                                     </div>
                                                 )}
                                             </div>
-                                            <div className="progress-bar progress-bar-file">
-                                                <div
-                                                    className="progress-fill"
-                                                    style={{width: `${filePercent}%`}}
-                                                />
-                                            </div>
                                             <div className="file-progress-stats">
-                                                <span>{formatSize(file.downloaded)} / {formatSize(file.total)}</span>
-                                                <span>{filePercent}%</span>
-                                                {file.status === "downloading" && (
+                                                {file.status === "downloading" ? (
                                                     <>
-                                                        <span>{formatSpeed(file.speed)}</span>
+                                                        <span>
+                                                            {formatSize(file.downloaded)} /{" "}
+                                                            {formatSize(file.total)}
+                                                        </span>
+                                                        <span>{filePercent}%</span>
+                                                        <span>
+                                                            {file.speed > 0
+                                                                ? formatSpeed(file.speed)
+                                                                : "0 B/s"}
+                                                        </span>
                                                         <span>剩余 {formatEta(file.eta)}</span>
                                                     </>
+                                                ) : (
+                                                    <span>{formatSize(file.total || file.downloaded)}</span>
                                                 )}
                                             </div>
                                             {file.error && (

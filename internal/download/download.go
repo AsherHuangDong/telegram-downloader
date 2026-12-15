@@ -240,6 +240,11 @@ type sample struct {
 	at    time.Time
 }
 
+// speedSampleWindow 是速度采样的最小间隔。
+//
+// 比这更近的回调只更新字节数、不重算速度，避免读数抖动。
+const speedSampleWindow = 250 * time.Millisecond
+
 // NewProgress 创建进度处理器。
 func NewProgress(onUpdate func(FileProgress)) *Progress {
 	return &Progress{
@@ -316,16 +321,27 @@ func (p *Progress) OnDownload(elem downloader.Elem, st downloader.ProgressState)
 	}
 
 	// 计算速度：与上次采样的差值除以时间差。
+	//
+	// 采样窗口 250ms + 指数平滑：分块回调可能几十毫秒一次，直接拿相邻两次
+	// 差值算速度会剧烈抖动（一会儿 80MB/s 一会儿 3MB/s），界面上就是
+	// 「数字乱跳、进度不跟手」。这里固定按窗口采样再做一次平滑，读数稳定。
 	now := time.Now()
 	if prev, ok := p.lastSample[key]; ok {
-		if elapsed := now.Sub(prev.at).Seconds(); elapsed > 0 {
+		if elapsed := now.Sub(prev.at); elapsed >= speedSampleWindow {
 			delta := downloaded - prev.bytes
 			if delta >= 0 {
-				state.Speed = float64(delta) / elapsed
+				inst := float64(delta) / elapsed.Seconds()
+				if state.Speed > 0 {
+					state.Speed = state.Speed*0.6 + inst*0.4
+				} else {
+					state.Speed = inst
+				}
 			}
+			p.lastSample[key] = sample{bytes: downloaded, at: now}
 		}
+	} else {
+		p.lastSample[key] = sample{bytes: downloaded, at: now}
 	}
-	p.lastSample[key] = sample{bytes: downloaded, at: now}
 
 	// 计算 ETA。
 	if state.Speed > 0 && state.Total > state.Downloaded {

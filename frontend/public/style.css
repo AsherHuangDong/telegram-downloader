@@ -2121,3 +2121,44 @@ body {
     flex: 0 0 auto;
     overflow: visible;
 }
+
+/* ---------- Phase19：每个任务只留一条进度条，读数要跟手 ---------- */
+
+/* 进度条做平滑过渡：后端按分块回调（约 200ms 一次）更新，
+   宽度直接跳变会显得一顿一顿，加线性过渡后视觉上连续。 */
+.tasks-page .progress-bar {
+    height: 10px;
+    overflow: hidden;
+}
+
+.tasks-page .progress-bar .progress-fill {
+    transition: width 0.28s linear;
+}
+
+/* 任务级统计一行读完：已下载 / 总量 · 百分比 · 实时速度 · 剩余 · 完成数 */
+.tasks-page .task-stats {
+    align-items: center;
+    gap: 14px;
+}
+
+.tasks-page .task-stats .stat-speed {
+    color: var(--accent, #4f8cff);
+    font-variant-numeric: tabular-nums;
+}
+
+.tasks-page .task-stats .stat-percent {
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    min-width: 40px;
+}
+
+/* 文件行不再各画一条进度条，只做紧凑的信息行 */
+.tasks-page .file-progress {
+    border-top: 1px dashed rgba(255, 255, 255, 0.06);
+    padding-top: 6px;
+}
+
+.tasks-page .file-progress-stats {
+    font-variant-numeric: tabular-nums;
+    gap: 12px;
+}

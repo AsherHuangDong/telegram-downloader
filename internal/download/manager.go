@@ -135,6 +135,8 @@ type Task struct {
 	cancel context.CancelFunc
 	// resume 非空表示这是一次续传任务，携带断点信息。
 	resume *PartialRecord
+	// lastProgress 最近一次收到文件进度的时刻，用于心跳时判断速度是否已经过期。
+	lastProgress time.Time
 }
 
 // Resolver 解析消息中的媒体信息。
@@ -175,6 +177,10 @@ type Manager struct {
 	fileSpeed map[string]map[string]float64
 	// lastPartialSave 节流断点落库，避免每个分片都写一次 SQLite。
 	lastPartialSave map[string]time.Time
+	// lastEmit 节流进度事件推送：分块回调很密，全部推给前端会把 UI 拖卡。
+	lastEmit map[string]time.Time
+	// pendingFlush 标记某个任务是否已有一次「尾随补发」在排队。
+	pendingFlush map[string]bool
 	// activeTmp 记录正在下载的临时文件，用于把「进行中」从「可续传」列表里排除。
 	activeTmp map[string]struct{}
 
@@ -218,7 +224,7 @@ func NewManager(opts Options) *Manager {
 	if opts.Limit <= 0 {
 		opts.Limit = 3
 	}
-	return &Manager{
+	m := &Manager{
 		tasks:              make(map[string]*Task),
 		resolver:           opts.Resolver,
 		history:            opts.History,
@@ -231,8 +237,47 @@ func NewManager(opts Options) *Manager {
 		snapshotDownloaded: make(map[string]map[string]int64),
 		fileSpeed:          make(map[string]map[string]float64),
 		lastPartialSave:    make(map[string]time.Time),
+		lastEmit:           make(map[string]time.Time),
+		pendingFlush:       make(map[string]bool),
 		activeTmp:          make(map[string]struct{}),
 		speed:              newRateLimiter(0),
+	}
+	go m.monitorLoop()
+	return m
+}
+
+// monitorLoop 每秒给「进行中」的任务补发一次快照。
+//
+// 分块事件有可能因为节流、WebView 繁忙或消息积压而没送到界面上，界面就会
+// 停在旧数字上（用户看到的就是「进度不实时、卡在 54%」）。这个心跳不依赖
+// 下载回调，只要任务还在跑就每秒把真实进度推一次，保证界面最多滞后 1 秒。
+func (m *Manager) monitorLoop() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		now := time.Now()
+		m.mu.RLock()
+		var snaps []Task
+		for _, task := range m.tasks {
+			if task.Status != TaskRunning && task.Status != TaskPending {
+				continue
+			}
+			snap := cloneTask(task)
+			// 超过 2 秒没收到任何分块：速度按 0 显示，避免界面一直挂着旧速率。
+			if task.Status == TaskRunning && !task.lastProgress.IsZero() &&
+				now.Sub(task.lastProgress) > 2*time.Second {
+				snap.Speed = 0
+				snap.ETA = -1
+				for i := range snap.Files {
+					snap.Files[i].Speed = 0
+				}
+			}
+			snaps = append(snaps, snap)
+		}
+		m.mu.RUnlock()
+		for i := range snaps {
+			m.notifyWithFile(snaps[i], nil)
+		}
 	}
 }
 
@@ -1395,6 +1440,7 @@ func (m *Manager) onFileProgress(taskID string, fp FileProgress) {
 	if !found {
 		task.Files = append(task.Files, fp)
 	}
+	task.lastProgress = time.Now()
 
 	switch fp.Status {
 	case StatusCompleted:
@@ -1445,9 +1491,44 @@ func (m *Manager) onFileProgress(taskID string, fp FileProgress) {
 		task.ETA = -1
 	}
 
+	// 节流：进行中的进度事件最多每 200ms 推一次，状态变化（完成/失败/取消）立即推。
+	//
+	// 分块写入可能十几毫秒一次，全部透传到前端会让 React 每帧都在整体替换
+	// 任务对象，界面表现为「数字乱跳、进度条一顿一顿」。200ms 既够实时，
+	// 又不会压垮渲染。被丢掉的那次不直接扔：留一次「尾随补发」，保证窗口
+	// 结束时界面拿到的是最新状态，不会停在旧数字上。
+	var flushAfter time.Duration
+	skip := false
+	if fp.Status == StatusDownloading {
+		now := time.Now()
+		last := m.lastEmit[taskID]
+		if !last.IsZero() && now.Sub(last) < 200*time.Millisecond {
+			skip = true
+			flushAfter = 200*time.Millisecond - now.Sub(last)
+			if m.pendingFlush[taskID] {
+				flushAfter = 0 // 已经排了一次补发，不再重复排
+			}
+			m.pendingFlush[taskID] = true
+		} else {
+			m.lastEmit[taskID] = now
+		}
+	}
+
 	snapshot := cloneTask(task)
 	m.mu.Unlock()
 
+	if skip {
+		if flushAfter > 0 {
+			time.AfterFunc(flushAfter, func() {
+				m.mu.Lock()
+				m.lastEmit[taskID] = time.Now()
+				delete(m.pendingFlush, taskID)
+				m.mu.Unlock()
+				m.notifyTask(taskID)
+			})
+		}
+		return
+	}
 	m.notifyWithFile(snapshot, &fp)
 }
 
@@ -1494,6 +1575,13 @@ func (m *Manager) finish(taskID string, status TaskStatus, errMsg string) {
 	m.mu.Unlock()
 
 	m.notifyWithFile(snapshot, nil)
+
+	// 结束事件补发两次：万一首次推送被 WebView 的消息队列吞掉，界面会一直
+	// 停在「下载中」。终态补发很便宜，且只会读到已结束状态，不会造成乱序。
+	for _, delay := range []time.Duration{400 * time.Millisecond, 1500 * time.Millisecond} {
+		d := delay
+		time.AfterFunc(d, func() { m.notifyTask(taskID) })
+	}
 }
 
 // Cancel 取消一个任务。
