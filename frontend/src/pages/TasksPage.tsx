@@ -11,6 +11,7 @@ const STATUS_TEXT: Record<string, string> = {
     completed: "已完成",
     failed: "失败",
     canceled: "已取消",
+    paused: "已暂停",
 };
 
 export function TasksPage({
@@ -67,6 +68,48 @@ export function TasksPage({
         }
     };
 
+    const pause = async (taskId: string) => {
+        try {
+            await downloads.pause(taskId);
+            onRefresh();
+        } catch (err) {
+            setError(errorMessage(err));
+        }
+    };
+
+    const resumeTask = async (taskId: string) => {
+        try {
+            await downloads.resumeTask(taskId);
+            onRefresh();
+        } catch (err) {
+            setError(errorMessage(err));
+        }
+    };
+
+    const pauseAll = async () => {
+        try {
+            const n = await downloads.pauseAll();
+            if (n === 0) {
+                setError("没有正在下载的任务");
+            }
+            onRefresh();
+        } catch (err) {
+            setError(errorMessage(err));
+        }
+    };
+
+    const resumeAll = async () => {
+        try {
+            const n = await downloads.resumeAll();
+            if (n === 0) {
+                setError("没有已暂停的任务");
+            }
+            onRefresh();
+        } catch (err) {
+            setError(errorMessage(err));
+        }
+    };
+
     const remove = async (taskId: string) => {
         try {
             await downloads.remove(taskId);
@@ -114,11 +157,41 @@ export function TasksPage({
         }
     };
 
+    const pausedKeys = new Set(
+        tasks
+            .filter((t) => t.status === "paused")
+            .flatMap((t) =>
+                (t.files ?? []).map((f) => `${f.chatId}:${f.messageId}`)
+            )
+    );
+    // 暂停中的任务本身就能「继续」，不再在断点卡里重复列一遍。
+    const visiblePartials = partials.filter(
+        (p) => !pausedKeys.has(`${p.chatId}:${p.messageId}`)
+    );
+
     return (
         <div className="page tasks-page">
             <div className="page-header">
                 <h2>下载任务</h2>
                 <div className="header-actions">
+                    <button
+                        className="btn btn-ghost"
+                        disabled={
+                            !tasks.some(
+                                (t) => t.status === "running" || t.status === "pending"
+                            )
+                        }
+                        onClick={pauseAll}
+                    >
+                        全部暂停
+                    </button>
+                    <button
+                        className="btn btn-ghost"
+                        disabled={!tasks.some((t) => t.status === "paused")}
+                        onClick={resumeAll}
+                    >
+                        全部继续
+                    </button>
                     <button
                         className="btn btn-ghost"
                         disabled={!tasks.some((t) => !["running", "pending"].includes(t.status))}
@@ -134,18 +207,18 @@ export function TasksPage({
 
             {error && <div className="alert alert-error">{error}</div>}
 
-            {partials.length > 0 && (
+            {visiblePartials.length > 0 && (
                 <div className="task-card partial-card">
                     <div className="task-head">
                         <div className="task-title">
                             <span className="status status-canceled">可续传</span>
                             <span>
-                                有 {partials.length} 个未完成下载，继续会从已下载的位置接着下
+                                有 {visiblePartials.length} 个未完成下载，继续会从已下载的位置接着下
                             </span>
                         </div>
                     </div>
                     <div className="task-files">
-                        {partials.map((item) => {
+                        {visiblePartials.map((item) => {
                             const percent =
                                 item.size > 0
                                     ? Math.min(
@@ -218,6 +291,19 @@ export function TasksPage({
                             : 0;
                     const running =
                         task.status === "running" || task.status === "pending";
+                    const paused = task.status === "paused";
+                    const files = task.files ?? [];
+                    // 单文件任务把文件名提到任务行上，避免同一状态出现两次。
+                    const single = files.length === 1 ? files[0] : null;
+                    const title = single
+                        ? single.name
+                        : files.length > 0
+                        ? `${files.length} 个文件`
+                        : task.items && task.items.length > 0
+                        ? task.items.length === 1
+                            ? task.items[0].originalName
+                            : `${task.items.length} 个文件`
+                        : `${task.total} 个文件`;
 
                     return (
                         <div key={task.id} className="task-card">
@@ -226,12 +312,33 @@ export function TasksPage({
                                     <span className={`status status-${task.status}`}>
                                         {STATUS_TEXT[task.status] ?? task.status}
                                     </span>
-                                    <span className="task-dir" title={task.dir}>
-                                        {task.dir}
+                                    <span className="task-name" title={title}>
+                                        {title}
                                     </span>
+                                    {!single && (
+                                        <span className="task-dir" title={task.dir}>
+                                            {task.dir}
+                                        </span>
+                                    )}
                                 </div>
                                 <div className="task-actions">
                                     {running && (
+                                        <button
+                                            className="btn btn-ghost btn-sm"
+                                            onClick={() => pause(task.id)}
+                                        >
+                                            暂停
+                                        </button>
+                                    )}
+                                    {paused && (
+                                        <button
+                                            className="btn btn-primary btn-sm"
+                                            onClick={() => resumeTask(task.id)}
+                                        >
+                                            继续
+                                        </button>
+                                    )}
+                                    {(running || paused) && (
                                         <button
                                             className="btn btn-ghost btn-sm"
                                             onClick={() => cancel(task.id)}
@@ -239,7 +346,7 @@ export function TasksPage({
                                             取消
                                         </button>
                                     )}
-                                    {!running && task.failed > 0 && (
+                                    {!running && !paused && task.failed > 0 && (
                                         <button
                                             className="btn btn-primary btn-sm"
                                             onClick={() => retryFailed(task.id)}
@@ -247,7 +354,15 @@ export function TasksPage({
                                             重试失败项
                                         </button>
                                     )}
-                                    {!running && (
+                                    {!running && !paused && (
+                                        <button
+                                            className="btn btn-ghost btn-sm"
+                                            onClick={() => openDirectory(task.dir)}
+                                        >
+                                            打开目录
+                                        </button>
+                                    )}
+                                    {!running && !paused && (
                                         <button
                                             className="btn btn-ghost btn-sm"
                                             onClick={() => remove(task.id)}
@@ -297,27 +412,42 @@ export function TasksPage({
                             )}
 
                             <div className="task-files">
-                                {(task.files ?? []).map((file) => {
-                                    const filePercent = file.total > 0
-                                        ? Math.min(100, Math.round((file.downloaded / file.total) * 100))
-                                        : 0;
-                                    const finished = ["completed", "failed", "canceled"].includes(file.status);
+                                {files.length > 1 &&
+                                    files.map((file) => {
+                                        const filePercent =
+                                            file.total > 0
+                                                ? Math.min(
+                                                      100,
+                                                      Math.round(
+                                                          (file.downloaded /
+                                                              file.total) *
+                                                              100
+                                                      )
+                                                  )
+                                                : 0;
+                                        const fileRunning =
+                                            file.status === "downloading";
+                                        const fileFailed =
+                                            file.status === "failed";
 
-                                    return (
-                                        <div
-                                            className="file-progress"
-                                            key={`${file.chatId}:${file.messageId}`}
-                                        >
-                                            <div className="file-progress-head">
-                                                <div className="file-progress-name" title={file.name}>
-                                                    <span className={`status status-${file.status}`}>
-                                                        {STATUS_TEXT[file.status] ?? file.status}
-                                                    </span>
-                                                    <span>{file.name}</span>
-                                                </div>
-                                                {finished && (
-                                                    <div className="task-actions">
-                                                        {file.status === "failed" && (
+                                        return (
+                                            <div
+                                                className="file-progress"
+                                                key={`${file.chatId}:${file.messageId}`}
+                                            >
+                                                <div className="file-progress-head">
+                                                    <div
+                                                        className={
+                                                            fileFailed
+                                                                ? "file-progress-name is-failed"
+                                                                : "file-progress-name"
+                                                        }
+                                                        title={file.name}
+                                                    >
+                                                        <span>{file.name}</span>
+                                                    </div>
+                                                    {fileFailed && (
+                                                        <div className="task-actions">
                                                             <button
                                                                 className="btn btn-ghost btn-sm"
                                                                 onClick={() =>
@@ -330,41 +460,55 @@ export function TasksPage({
                                                             >
                                                                 重试此文件
                                                             </button>
-                                                        )}
-                                                        <button
-                                                            className="btn btn-ghost btn-sm"
-                                                            onClick={() => openDirectory(task.dir)}
-                                                        >
-                                                            📁 打开目录
-                                                        </button>
+                                                        </div>
+                                                    )}
+                                                </div>
+                                                <div className="file-progress-stats">
+                                                    {fileRunning ? (
+                                                        <>
+                                                            <span>
+                                                                {formatSize(
+                                                                    file.downloaded
+                                                                )}{" "}
+                                                                /{" "}
+                                                                {formatSize(
+                                                                    file.total
+                                                                )}
+                                                            </span>
+                                                            <span>
+                                                                {filePercent}%
+                                                            </span>
+                                                            <span>
+                                                                {file.speed > 0
+                                                                    ? formatSpeed(
+                                                                          file.speed
+                                                                      )
+                                                                    : "0 B/s"}
+                                                            </span>
+                                                            <span>
+                                                                剩余{" "}
+                                                                {formatEta(
+                                                                    file.eta
+                                                                )}
+                                                            </span>
+                                                        </>
+                                                    ) : (
+                                                        <span>
+                                                            {formatSize(
+                                                                file.total ||
+                                                                    file.downloaded
+                                                            )}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                {file.error && (
+                                                    <div className="file-progress-error">
+                                                        {file.error}
                                                     </div>
                                                 )}
                                             </div>
-                                            <div className="file-progress-stats">
-                                                {file.status === "downloading" ? (
-                                                    <>
-                                                        <span>
-                                                            {formatSize(file.downloaded)} /{" "}
-                                                            {formatSize(file.total)}
-                                                        </span>
-                                                        <span>{filePercent}%</span>
-                                                        <span>
-                                                            {file.speed > 0
-                                                                ? formatSpeed(file.speed)
-                                                                : "0 B/s"}
-                                                        </span>
-                                                        <span>剩余 {formatEta(file.eta)}</span>
-                                                    </>
-                                                ) : (
-                                                    <span>{formatSize(file.total || file.downloaded)}</span>
-                                                )}
-                                            </div>
-                                            {file.error && (
-                                                <div className="file-progress-error">{file.error}</div>
-                                            )}
-                                        </div>
-                                    );
-                                })}
+                                        );
+                                    })}
                             </div>
                         </div>
                     );

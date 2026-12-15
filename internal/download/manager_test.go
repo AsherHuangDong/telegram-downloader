@@ -1,6 +1,9 @@
 package download
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestFailedItemsPicksOnlyFailedEntries(t *testing.T) {
 	items := []ItemSpec{
@@ -62,8 +65,8 @@ func TestOnFileProgressKeepsChatScopedFileSnapshots(t *testing.T) {
 	if task.Files[0].Downloaded != 40 || task.Files[1].Downloaded != 20 {
 		t.Fatalf("file snapshots = %+v, want 40 and 20 downloaded", task.Files)
 	}
-	if task.DownloadedBytes != 60 || task.Speed != 7 {
-		t.Fatalf("task totals = %d bytes at %.1f B/s, want 60 bytes at 7 B/s", task.DownloadedBytes, task.Speed)
+	if task.DownloadedBytes != 60 {
+		t.Fatalf("task downloaded = %d bytes, want 60", task.DownloadedBytes)
 	}
 
 	m.onFileProgress(taskID, FileProgress{
@@ -74,7 +77,38 @@ func TestOnFileProgressKeepsChatScopedFileSnapshots(t *testing.T) {
 	if task.Completed != 1 || task.Files[0].Status != StatusCompleted {
 		t.Fatalf("completed state was not retained: %+v", task)
 	}
-	if task.DownloadedBytes != 70 || task.Speed != 2 {
-		t.Fatalf("updated task totals = %d bytes at %.1f B/s, want 70 bytes at 2 B/s", task.DownloadedBytes, task.Speed)
+	if task.DownloadedBytes != 70 {
+		t.Fatalf("updated task downloaded = %d bytes, want 70", task.DownloadedBytes)
+	}
+}
+
+// TestWindowSpeedAveragesAcrossChunks 验证限速下载时速度不会因为分块间隔长而掉到 0。
+func TestWindowSpeedAveragesAcrossChunks(t *testing.T) {
+	now := time.Now()
+
+	// 300 KB/s 限速、1 MB 分块：每 3.4 秒才落一块，两次回调之间的瞬时速率没有意义。
+	samples := []speedSample{
+		{Bytes: 6 << 20, At: now.Add(-7 * time.Second)},
+		{Bytes: 7 << 20, At: now.Add(-3400 * time.Millisecond)},
+		{Bytes: 8 << 20, At: now},
+	}
+	got := windowSpeed(samples, now)
+	want := float64(1<<20) / 3.4 // 约 308 KB/s
+	if got < want*0.85 || got > want*1.15 {
+		t.Fatalf("windowSpeed = %.0f B/s, want about %.0f B/s", got, want)
+	}
+
+	// 真卡住：窗口里没有新字节，必须降到 0。
+	stalled := []speedSample{
+		{Bytes: 8 << 20, At: now.Add(-30 * time.Second)},
+		{Bytes: 8 << 20, At: now.Add(-10 * time.Second)},
+	}
+	if got = windowSpeed(stalled, now); got != 0 {
+		t.Fatalf("windowSpeed on stalled task = %.1f B/s, want 0", got)
+	}
+
+	// 刚开始：跨度只有几百毫秒，不能拿它算出夸张读数。
+	if got = windowSpeed([]speedSample{{At: now.Add(-100 * time.Millisecond)}, {At: now}}, now); got != 0 {
+		t.Fatalf("windowSpeed on fresh task = %.1f B/s, want 0", got)
 	}
 }

@@ -214,6 +214,8 @@ const (
 	StatusCompleted   = "completed"
 	StatusFailed      = "failed"
 	StatusCanceled    = "canceled"
+	// StatusPaused 已暂停，保留已下载部分，可继续。
+	StatusPaused = "paused"
 )
 
 // Progress 实现 core/downloader.Progress 接口，并把进度回调给上层。

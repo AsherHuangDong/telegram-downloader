@@ -239,6 +239,14 @@ export const downloads = {
         unwrap(await DownloadService.Get(taskId), "获取任务失败"),
     cancel: async (taskId: string) =>
         unwrapVoid(await DownloadService.Cancel(taskId)),
+    pause: async (taskId: string) =>
+        unwrapVoid(await DownloadService.Pause(taskId)),
+    resumeTask: async (taskId: string) =>
+        unwrapVoid(await DownloadService.ResumeTask(taskId)),
+    pauseAll: async (): Promise<number> =>
+        (await DownloadService.PauseAll()) ?? 0,
+    resumeAll: async (): Promise<number> =>
+        (await DownloadService.ResumeAll()) ?? 0,
     remove: async (taskId: string) =>
         unwrapVoid(await DownloadService.Remove(taskId)),
     partials: async (): Promise<downloadModels.PartialRecord[]> =>

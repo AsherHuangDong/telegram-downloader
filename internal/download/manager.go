@@ -91,6 +91,8 @@ const (
 	TaskFailed TaskStatus = "failed"
 	// TaskCanceled 已取消。
 	TaskCanceled TaskStatus = "canceled"
+	// TaskPaused 已暂停：保留已下载部分与断点，可以继续。
+	TaskPaused TaskStatus = "paused"
 )
 
 // Task 是一个下载任务。
@@ -133,10 +135,75 @@ type Task struct {
 	ResumeBytes int64 `json:"resumeBytes"`
 
 	cancel context.CancelFunc
-	// resume 非空表示这是一次续传任务，携带断点信息。
-	resume *PartialRecord
+	// resumes 按「会话 + 消息」保存断点：单个文件续传只有一条，
+	// 整任务暂停后继续则可能每个未完成的文件各有一条。
+	resumes map[string]*PartialRecord
+	// pausing 表示这次中断是用户点了暂停（而不是取消），收尾时要落成 paused。
+	pausing bool
 	// lastProgress 最近一次收到文件进度的时刻，用于心跳时判断速度是否已经过期。
 	lastProgress time.Time
+	// speedSamples 是最近几秒的（累计字节, 时刻）采样，用于算窗口平均速度。
+	speedSamples []speedSample
+}
+
+// speedSample 是一次速度采样。
+type speedSample struct {
+	// Bytes 采样时刻的累计已下载字节。
+	Bytes int64
+	// At 采样时刻。
+	At time.Time
+}
+
+// maxSpeedSamples 是速度采样的保留条数上限（防止异常情况下无限增长）。
+const maxSpeedSamples = 256
+
+// sampleKeep 是速度采样保留的时间跨度，比速度窗口略长，保证窗口边缘始终有样点。
+const sampleKeep = 12 * time.Second
+
+// minSampleGap 是两次采样的最小间隔。
+//
+// 不限速时分块回调可能几十毫秒一次；不限制间隔会让窗口里的样点全挤在零点几秒
+// 内（跨度不足 1 秒就不报速度），界面上就会出现「下得飞快却显示 0 B/s」。
+const minSampleGap = 200 * time.Millisecond
+
+// speedWindow 是速度窗口长度。
+//
+// 取 10 秒是因为限速下载时一块可能要好几秒才落盘，窗口太短会只剩一个样点，
+// 那就只能显示 0 B/s（用户看到的「进度在走、速度却是 0」）。
+const speedWindow = 10 * time.Second
+
+// windowSpeed 用最近 speedWindow 内的字节增量算平均速度。
+//
+// 分子分母取同一段样点区间（最早样点 → 最新样点），读数才不会在两次落盘之间
+// 一秒一秒往下掉；真断流（6 秒没有新字节）直接归零。
+func windowSpeed(samples []speedSample, now time.Time) float64 {
+	if len(samples) < 2 {
+		return 0
+	}
+	last := samples[len(samples)-1]
+	if last.At.Before(now.Add(-6 * time.Second)) {
+		return 0
+	}
+	base := samples[0]
+	for _, s := range samples {
+		if now.Sub(s.At) <= speedWindow {
+			base = s
+			break
+		}
+	}
+	span := last.At.Sub(base.At)
+	if span < time.Second {
+		// 样点太密先用跨度兜一下，避免几百毫秒的增量算出夸张读数。
+		span = now.Sub(base.At)
+	}
+	if span < time.Second {
+		return 0
+	}
+	delta := last.Bytes - base.Bytes
+	if delta <= 0 {
+		return 0
+	}
+	return float64(delta) / span.Seconds()
 }
 
 // Resolver 解析消息中的媒体信息。
@@ -263,13 +330,16 @@ func (m *Manager) monitorLoop() {
 				continue
 			}
 			snap := cloneTask(task)
-			// 超过 2 秒没收到任何分块：速度按 0 显示，避免界面一直挂着旧速率。
-			if task.Status == TaskRunning && !task.lastProgress.IsZero() &&
-				now.Sub(task.lastProgress) > 2*time.Second {
-				snap.Speed = 0
-				snap.ETA = -1
-				for i := range snap.Files {
-					snap.Files[i].Speed = 0
+			// 速度按窗口平均算；真卡住时窗口里的字节不再增长，会自动滑到 0。
+			if task.Status == TaskRunning {
+				snap.Speed = windowSpeed(task.speedSamples, now)
+				if snap.Speed <= 0 {
+					snap.ETA = -1
+					for i := range snap.Files {
+						snap.Files[i].Speed = 0
+					}
+				} else if snap.TotalBytes > snap.DownloadedBytes {
+					snap.ETA = float64(snap.TotalBytes-snap.DownloadedBytes) / snap.Speed
 				}
 			}
 			snaps = append(snaps, snap)
@@ -405,11 +475,12 @@ func (m *Manager) enqueue(dir string, items []ItemSpec, resume *PartialRecord) s
 		Total:     len(items),
 		CreatedAt: time.Now(),
 		cancel:    cancel,
-		resume:    resume,
+		resumes:   make(map[string]*PartialRecord),
 	}
 	if resume != nil {
 		task.Resumed = true
 		task.ResumeBytes = resume.Bytes
+		task.resumes[progressKey(resume.ChatID, resume.MessageID)] = resume
 	}
 	for i, item := range items {
 		task.Files[i] = FileProgress{
@@ -454,8 +525,9 @@ func (m *Manager) run(taskID string, runCtx context.Context) {
 	cancel := task.cancel
 	if runCtx.Err() != nil {
 		m.mu.Unlock()
-		m.settlePending(taskID, StatusCanceled, "下载已取消")
-		m.finish(taskID, TaskCanceled, "下载已取消")
+		taskStatus, fileStatus, msg := m.abortResult(taskID)
+		m.settlePending(taskID, fileStatus, msg)
+		m.finish(taskID, taskStatus, msg)
 		if cancel != nil {
 			cancel()
 		}
@@ -480,13 +552,18 @@ func (m *Manager) run(taskID string, runCtx context.Context) {
 	elems, err := m.prepare(runCtx, task)
 	if err != nil {
 		status := StatusFailed
+		errMsg := apperr.MessageOf(err)
 		if runCtx.Err() != nil {
-			status = StatusCanceled
+			status, errMsg = StatusCanceled, ""
+			if m.isPausing(taskID) {
+				status = StatusPaused
+			}
 		}
-		m.finalize(taskID, elems, nil, status, apperr.MessageOf(err))
+		m.finalize(taskID, elems, nil, status, errMsg)
 		if runCtx.Err() != nil {
-			m.settlePending(taskID, StatusCanceled, "下载已取消")
-			m.finish(taskID, TaskCanceled, "下载已取消")
+			taskStatus, fileStatus, msg := m.abortResult(taskID)
+			m.settlePending(taskID, fileStatus, msg)
+			m.finish(taskID, taskStatus, msg)
 		} else {
 			m.finish(taskID, TaskFailed, apperr.MessageOf(err))
 		}
@@ -541,13 +618,18 @@ func (m *Manager) run(taskID string, runCtx context.Context) {
 	err = m.exec(runCtx, pool, taskID, elems, progress)
 	if err != nil {
 		status := StatusFailed
+		errMsg := apperr.MessageOf(err)
 		if runCtx.Err() != nil {
-			status = StatusCanceled
+			status, errMsg = StatusCanceled, ""
+			if m.isPausing(taskID) {
+				status = StatusPaused
+			}
 		}
-		m.finalize(taskID, elems, progress.Snapshot(), status, apperr.MessageOf(err))
+		m.finalize(taskID, elems, progress.Snapshot(), status, errMsg)
 		if runCtx.Err() != nil {
-			m.settlePending(taskID, StatusCanceled, "下载已取消")
-			m.finish(taskID, TaskCanceled, "下载已取消")
+			taskStatus, fileStatus, msg := m.abortResult(taskID)
+			m.settlePending(taskID, fileStatus, msg)
+			m.finish(taskID, taskStatus, msg)
 			return
 		}
 		m.finish(taskID, TaskFailed, "下载失败："+apperr.MessageOf(err))
@@ -617,6 +699,25 @@ func (m *Manager) settlePending(taskID string, status, message string) {
 //
 // 批量任务动辄几百个文件，逐个 ResolveMedia 会慢到界面像卡死，
 // 这里用 4 个 worker 并发解析；单个失败只影响自己。
+// isPausing 判断这次中断是「暂停」还是「取消」。
+func (m *Manager) isPausing(taskID string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if t := m.tasks[taskID]; t != nil {
+		return t.pausing
+	}
+	return false
+}
+
+// abortResult 返回中断时的任务状态 / 文件状态 / 文案。
+//
+// 暂停不是错误，文案留空，界面靠任务状态展示「已暂停」。
+func (m *Manager) abortResult(taskID string) (TaskStatus, string, string) {
+	if m.isPausing(taskID) {
+		return TaskPaused, StatusPaused, ""
+	}
+	return TaskCanceled, StatusCanceled, "下载已取消"
+}
 func (m *Manager) prepare(ctx context.Context, task *Task) ([]*Elem, error) {
 	items := task.Items
 	results := make([]*Elem, len(items))
@@ -654,6 +755,16 @@ func assembleElems(results []*Elem) []*Elem {
 		}
 	}
 	return elems
+}
+
+// partialFor 返回某条消息对应的断点（没有则返回 nil）。
+func (m *Manager) partialFor(task *Task, chatID int64, messageID int) *PartialRecord {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if task == nil || len(task.resumes) == 0 {
+		return nil
+	}
+	return task.resumes[progressKey(chatID, messageID)]
 }
 
 // prepareOne 解析单条消息并创建临时文件，失败时返回 nil（已记进度与历史）。
@@ -702,8 +813,7 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec) *El
 		}
 
 		// 续传：复用已存在的临时文件，从已连续下载的位置继续。
-		if rec := task.resume; rec != nil &&
-			rec.ChatID == item.ChatID && rec.MessageID == item.MessageID {
+		if rec := m.partialFor(task, item.ChatID, item.MessageID); rec != nil {
 			elem, err := m.prepareResume(task, item, media, rec)
 			if err != nil {
 				m.onFileProgress(task.ID, FileProgress{
@@ -1348,8 +1458,8 @@ func (m *Manager) finalize(taskID string, elems []*Elem, states []FileProgress, 
 				state.Error = "下载未能完成"
 			}
 		}
-		if state.Status == StatusCanceled {
-			// 取消是用户主动行为，不是错误；界面按「已取消」展示即可。
+		if state.Status == StatusCanceled || state.Status == StatusPaused {
+			// 取消 / 暂停都是用户主动行为，不是错误；界面按状态展示即可。
 			state.Error = ""
 		}
 
@@ -1424,7 +1534,8 @@ func (m *Manager) onFileProgress(taskID string, fp FileProgress) {
 	if fp.Speed < 0 {
 		fp.Speed = 0
 	}
-	if fp.Status == StatusCompleted || fp.Status == StatusFailed || fp.Status == StatusCanceled {
+	if fp.Status == StatusCompleted || fp.Status == StatusFailed ||
+		fp.Status == StatusCanceled || fp.Status == StatusPaused {
 		fp.Speed = 0
 	}
 	oldStatus := StatusPending
@@ -1475,12 +1586,32 @@ func (m *Manager) onFileProgress(taskID string, fp FileProgress) {
 		m.snapshotDownloaded[taskID][key] = fp.Downloaded
 	}
 
-	// 汇总速度：各文件速度之和。
-	m.fileSpeed[taskID][key] = fp.Speed
-	task.Speed = 0
-	for _, s := range m.fileSpeed[taskID] {
-		task.Speed += s
+	// 汇总速度：按最近几秒的字节增量算，而不是拿两次分块回调做差。
+	//
+	// 限速到 300 KB/s 时一个 1 MB 分块要 3 秒多才落盘，两次回调间隔本身就
+	// 很长；窗口平均能把「这 3 秒里下了 1 MB」如实折算成 300 KB/s，
+	// 不会因为分块没到就显示 0 B/s。
+	//
+	// 采样按时间而不是按次数：不限速时分块回调可能十几毫秒一次，只留固定条数
+	// 会把窗口压缩到不足 1 秒，算出来永远是 0（用户看到的「跑得飞快但速度是 0」）。
+	now := time.Now()
+	if len(task.speedSamples) == 0 || now.Sub(task.speedSamples[len(task.speedSamples)-1].At) >= minSampleGap {
+		task.speedSamples = append(task.speedSamples, speedSample{
+			Bytes: task.DownloadedBytes,
+			At:    now,
+		})
 	}
+	cut := 0
+	for cut < len(task.speedSamples) && now.Sub(task.speedSamples[cut].At) > sampleKeep {
+		cut++
+	}
+	if cut > 0 && cut < len(task.speedSamples) {
+		task.speedSamples = task.speedSamples[cut:]
+	}
+	if len(task.speedSamples) > maxSpeedSamples {
+		task.speedSamples = task.speedSamples[len(task.speedSamples)-maxSpeedSamples:]
+	}
+	task.Speed = windowSpeed(task.speedSamples, now)
 
 	// 汇总 ETA：剩余字节 / 汇总速度。
 	if task.Speed > 0 && task.TotalBytes > task.DownloadedBytes {
@@ -1605,6 +1736,175 @@ func (m *Manager) Cancel(taskID string) error {
 	return nil
 }
 
+// Pause 暂停一个排队中或正在下载的任务：中断下载但保留断点，可原地继续。
+func (m *Manager) Pause(taskID string) error {
+	m.mu.Lock()
+	task := m.tasks[taskID]
+	if task == nil {
+		m.mu.Unlock()
+		return apperr.New(apperr.CodeNotFound, "任务不存在")
+	}
+	if task.Status == TaskPaused {
+		m.mu.Unlock()
+		return nil
+	}
+	if task.Status != TaskRunning && task.Status != TaskPending {
+		m.mu.Unlock()
+		return apperr.New(apperr.CodeInvalidArgument, "任务已结束，无法暂停")
+	}
+	task.pausing = true
+	cancel := task.cancel
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	return nil
+}
+
+// ResumeTask 继续一个已暂停的任务，仍使用同一个任务卡。
+//
+// 只重跑没下完的条目：已完成的文件从 Items 里摘掉，未完成的靠断点记录
+// 从已落盘的位置续传，所以继续之后不会从头开始。
+func (m *Manager) ResumeTask(taskID string) error {
+	m.mu.Lock()
+	task, ok := m.tasks[taskID]
+	if !ok {
+		m.mu.Unlock()
+		return apperr.New(apperr.CodeNotFound, "任务不存在")
+	}
+	if task.Status != TaskPaused {
+		m.mu.Unlock()
+		return apperr.New(apperr.CodeInvalidArgument, "任务未暂停，无需继续")
+	}
+	originItems := append([]ItemSpec(nil), task.Items...)
+	m.mu.Unlock()
+
+	// 断点按「会话 + 消息」索引；没有断点的条目退化成整文件重下。
+	resumes := make(map[string]*PartialRecord)
+	var resumeBytes int64
+	if m.partials != nil {
+		if recs, err := m.partials.ListPartials(context.Background()); err == nil {
+			for i := range recs {
+				rec := recs[i]
+				key := progressKey(rec.ChatID, rec.MessageID)
+				if _, exists := resumes[key]; exists {
+					continue
+				}
+				if info, statErr := os.Stat(rec.TmpPath); statErr != nil || info.IsDir() {
+					continue
+				}
+				r := rec
+				resumes[key] = &r
+				resumeBytes += rec.Bytes
+			}
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	m.mu.Lock()
+	if task.Status != TaskPaused {
+		m.mu.Unlock()
+		cancel()
+		return apperr.New(apperr.CodeBusy, "任务状态已变化，无法继续")
+	}
+	done := make(map[string]bool, len(task.Files))
+	for _, f := range task.Files {
+		if f.Status == StatusCompleted {
+			done[progressKey(f.ChatID, f.MessageID)] = true
+		}
+	}
+	items := make([]ItemSpec, 0, len(originItems))
+	for _, item := range originItems {
+		if done[progressKey(item.ChatID, item.MessageID)] {
+			continue
+		}
+		items = append(items, item)
+	}
+	if len(items) == 0 {
+		// 所有文件其实都已经下完，只差收尾。
+		task.pausing = false
+		m.mu.Unlock()
+		cancel()
+		m.finish(taskID, TaskCompleted, "")
+		return nil
+	}
+
+	task.Status = TaskPending
+	task.Items = items
+	// 不能留 len(items) 个零值占位：onFileProgress 按「会话 + 消息」查找，
+	// 查不到会追加，界面上就会多出一行 0 B 的空文件名。
+	task.Files = make([]FileProgress, 0, len(items))
+	task.Total = len(items)
+	task.Completed = 0
+	task.Failed = 0
+	task.TotalBytes = 0
+	task.DownloadedBytes = 0
+	task.Speed = 0
+	task.ETA = 0
+	task.speedSamples = nil
+	task.Error = ""
+	task.Resumed = true
+	task.ResumeBytes = resumeBytes
+	task.pausing = false
+	task.cancel = cancel
+	task.resumes = resumes
+	task.StartedAt = time.Now()
+	task.FinishedAt = time.Time{}
+	// 第二轮重新累计字节，旧的采样必须清掉，否则增量会被判成 0。
+	m.snapshotDownloaded[taskID] = make(map[string]int64)
+	m.fileSpeed[taskID] = make(map[string]float64)
+	m.mu.Unlock()
+
+	// 暂停期间的空白时间不该被算成「欠下的额度」，否则一继续就突发。
+	if limiter := m.limiter(); limiter != nil {
+		limiter.Reset()
+	}
+
+	m.notifyTask(taskID)
+	go m.run(taskID, ctx)
+	return nil
+}
+
+// PauseAll 暂停全部未结束的任务，返回暂停的数量。
+func (m *Manager) PauseAll() int {
+	m.mu.RLock()
+	ids := make([]string, 0, len(m.order))
+	for _, id := range m.order {
+		if task := m.tasks[id]; task != nil &&
+			(task.Status == TaskRunning || task.Status == TaskPending) {
+			ids = append(ids, id)
+		}
+	}
+	m.mu.RUnlock()
+
+	for _, id := range ids {
+		_ = m.Pause(id)
+	}
+	return len(ids)
+}
+
+// ResumeAll 继续全部已暂停的任务，返回继续的数量。
+func (m *Manager) ResumeAll() int {
+	m.mu.RLock()
+	ids := make([]string, 0, len(m.order))
+	for _, id := range m.order {
+		if task := m.tasks[id]; task != nil && task.Status == TaskPaused {
+			ids = append(ids, id)
+		}
+	}
+	m.mu.RUnlock()
+
+	n := 0
+	for _, id := range ids {
+		if err := m.ResumeTask(id); err == nil {
+			n++
+		}
+	}
+	return n
+}
+
 // Get 返回任务快照。
 func (m *Manager) Get(taskID string) (Task, bool) {
 	m.mu.RLock()
@@ -1658,6 +1958,12 @@ func cloneTask(task *Task) Task {
 	copy := *task
 	copy.Items = append([]ItemSpec(nil), task.Items...)
 	copy.Files = append([]FileProgress(nil), task.Files...)
+	if len(task.resumes) > 0 {
+		copy.resumes = make(map[string]*PartialRecord, len(task.resumes))
+		for k, v := range task.resumes {
+			copy.resumes[k] = v
+		}
+	}
 	copy.cancel = nil
 	return copy
 }

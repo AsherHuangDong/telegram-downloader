@@ -35,6 +35,21 @@ func (l *rateLimiter) SetLimit(limit int64) {
 	l.mu.Unlock()
 }
 
+// Reset 清空已放行额度。
+//
+// 暂停一段时间再继续时，旧账会算出「这段时间本该下完多少」，
+// 于是续传瞬间允许一波突发（实测 300 KB/s 的任务一继续就冲到 1.4 MB/s）。
+// 续传前重置基准即可让恢复后的速率重新贴合限额。
+func (l *rateLimiter) Reset() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.base = time.Time{}
+	l.bytes = 0
+	l.mu.Unlock()
+}
+
 // Wait 为刚下载的 n 字节申请放行额度，必要时阻塞到额度可用。
 func (l *rateLimiter) Wait(ctx context.Context, n int) error {
 	if l == nil || n <= 0 {

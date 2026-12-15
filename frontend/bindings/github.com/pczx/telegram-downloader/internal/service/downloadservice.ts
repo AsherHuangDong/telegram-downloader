@@ -61,6 +61,20 @@ export function ListPartials(): $CancellablePromise<download$0.PartialRecord[] |
 }
 
 /**
+ * Pause 暂停一个任务（保留已下载部分与断点）。
+ */
+export function Pause(taskID: string): $CancellablePromise<$models.ErrorPayload | null> {
+    return $Call.ByID(105719472, taskID);
+}
+
+/**
+ * PauseAll 暂停全部未结束的任务，返回暂停数量。
+ */
+export function PauseAll(): $CancellablePromise<number> {
+    return $Call.ByID(9127267);
+}
+
+/**
  * Remove 移除一个已结束的任务。
  */
 export function Remove(taskID: string): $CancellablePromise<$models.ErrorPayload | null> {
@@ -68,10 +82,24 @@ export function Remove(taskID: string): $CancellablePromise<$models.ErrorPayload
 }
 
 /**
+ * ResumeAll 继续全部已暂停的任务，返回继续数量。
+ */
+export function ResumeAll(): $CancellablePromise<number> {
+    return $Call.ByID(1402555496);
+}
+
+/**
  * ResumePartial 从断点继续下载，返回新任务 ID。
  */
 export function ResumePartial(id: number): $CancellablePromise<[string, $models.ErrorPayload | null]> {
     return $Call.ByID(2743916398, id);
+}
+
+/**
+ * ResumeTask 继续一个已暂停的任务（同一个任务卡）。
+ */
+export function ResumeTask(taskID: string): $CancellablePromise<$models.ErrorPayload | null> {
+    return $Call.ByID(3242931744, taskID);
 }
 
 /**

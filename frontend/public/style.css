@@ -2162,3 +2162,25 @@ body {
     font-variant-numeric: tabular-nums;
     gap: 12px;
 }
+/* ---------- Phase20：任务卡只留一个状态 + 暂停/继续 ---------- */
+
+/* 单文件任务把文件名提到任务行，长名字要截断，不能把右侧按钮拱开 */
+.tasks-page .task-title .task-name {
+    font-weight: 600;
+    color: var(--text, #e8ecf3);
+    max-width: 340px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.tasks-page .status-paused {
+    background: rgba(255, 196, 0, 0.14);
+    color: #ffc400;
+    border: 1px solid rgba(255, 196, 0, 0.35);
+}
+
+/* 失败的文件只把文件名染红，不再重复打一次「失败」状态 */
+.tasks-page .file-progress-name.is-failed > span {
+    color: #ff6b6b;
+}

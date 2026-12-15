@@ -291,4 +291,9 @@ export enum TaskStatus {
      * TaskCanceled 已取消。
      */
     TaskCanceled = "canceled",
+
+    /**
+     * TaskPaused 已暂停：保留已下载部分与断点，可以继续。
+     */
+    TaskPaused = "paused",
 };

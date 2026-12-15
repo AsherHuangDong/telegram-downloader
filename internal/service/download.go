@@ -76,6 +76,32 @@ func (s *DownloadService) Cancel(taskID string) *ErrorPayload {
 	return nil
 }
 
+// Pause 暂停一个任务（保留已下载部分与断点）。
+func (s *DownloadService) Pause(taskID string) *ErrorPayload {
+	if err := s.manager.Pause(taskID); err != nil {
+		return ptr(Failure(err))
+	}
+	return nil
+}
+
+// ResumeTask 继续一个已暂停的任务（同一个任务卡）。
+func (s *DownloadService) ResumeTask(taskID string) *ErrorPayload {
+	if err := s.manager.ResumeTask(taskID); err != nil {
+		return ptr(Failure(err))
+	}
+	return nil
+}
+
+// PauseAll 暂停全部未结束的任务，返回暂停数量。
+func (s *DownloadService) PauseAll() int {
+	return s.manager.PauseAll()
+}
+
+// ResumeAll 继续全部已暂停的任务，返回继续数量。
+func (s *DownloadService) ResumeAll() int {
+	return s.manager.ResumeAll()
+}
+
 // RetryFailed 把任务里失败的条目重新入队，返回新任务 ID。
 func (s *DownloadService) RetryFailed(taskID string) (string, *ErrorPayload) {
 	newID, err := s.manager.RetryFailed(context.Background(), taskID)
