@@ -66,7 +66,8 @@ export function ChatListPage({
     onSelect,
     activeId = 0,
 }: {
-    onSelect: (chat: Chat, messageId?: number) => void;
+    /** keyword 非空表示这次是「搜索里点会话」：右栏应带着它去频道内搜。 */
+    onSelect: (chat: Chat, messageId?: number, keyword?: string) => void;
     activeId?: number;
 }) {
     const [keyword, setKeyword] = useState("");
@@ -249,7 +250,9 @@ export function ChatListPage({
                                 ? "chat-item active"
                                 : "chat-item"
                         }
-                        onClick={() => onSelect(chat)}
+                        onClick={() =>
+                            onSelect(chat, undefined, query || undefined)
+                        }
                     >
                         <ChatAvatar chat={chat} />
                         <div className="chat-main">

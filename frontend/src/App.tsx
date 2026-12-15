@@ -39,7 +39,10 @@ function App() {
     const [menuOpen, setMenuOpen] = useState(false);
     const [chat, setChat] = useState<Chat | null>(null);
     // 从全局搜索结果跳进会话时要定位的消息 ID。
-    const [jumpMessageId, setJumpMessageId] = useState(0);
+    // n 每次点击都 +1：连点同一条命中也要能重新定位（否则 state 没变化不触发）。
+    const [jump, setJump] = useState({id: 0, n: 0});
+    // 从全局搜索里点会话时带过去的关键词，右栏直接按它在频道内搜。
+    const [seedKeyword, setSeedKeyword] = useState("");
     const [tasks, setTasks] = useState<Task[]>([]);
     const [toast, setToast] = useState("");
 
@@ -295,9 +298,13 @@ function App() {
                     <div className="chat-col list">
                         <ChatListPage
                             activeId={chat?.id ?? 0}
-                            onSelect={(next, messageId) => {
+                            onSelect={(next, messageId, keyword) => {
                                 setChat(next);
-                                setJumpMessageId(messageId ?? 0);
+                                setJump((prev) => ({
+                                    id: messageId ?? 0,
+                                    n: prev.n + 1,
+                                }));
+                                setSeedKeyword(keyword ?? "");
                             }}
                         />
                     </div>
@@ -306,7 +313,9 @@ function App() {
                             <MessagePage
                                 chat={chat}
                                 defaultDir={defaultDir}
-                                initialMessageId={jumpMessageId}
+                                initialMessageId={jump.id}
+                                jumpNonce={jump.n}
+                                seedKeyword={seedKeyword}
                                 onStartDownload={handleStartDownload}
                                 onStartChat={handleStartChat}
                             />

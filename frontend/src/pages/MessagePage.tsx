@@ -993,6 +993,8 @@ export function MessagePage({
     chat,
     defaultDir,
     initialMessageId = 0,
+    jumpNonce = 0,
+    seedKeyword = "",
     onStartDownload,
     onStartChat,
 }: {
@@ -1001,6 +1003,10 @@ export function MessagePage({
     defaultDir: string;
     /** initialMessageId 从搜索结果跳进来时要定位的消息。 */
     initialMessageId?: number;
+    /** jumpNonce 每次点击左侧搜索结果都 +1：连点同一条消息也能重新定位。 */
+    jumpNonce?: number;
+    /** seedKeyword 从左侧全局搜索点频道时带进来的关键词，频道内直接按它搜。 */
+    seedKeyword?: string;
     onStartDownload: (dir: string, items: ItemSpec[]) => Promise<void>;
     onStartChat: (chatName: string, dir: string, kind: string, limit: number) => Promise<void>;
 }) {
@@ -1064,8 +1070,10 @@ export function MessagePage({
     );
     const [unread, setUnread] = useState(0);
 
-    // 用 ref 挡住滚动触发的重复请求（state 更新有延迟）。
-    const listBusy = useRef(false);
+    // 列表请求用序号区分先后：后发起的请求赢，先回来的旧结果直接丢掉。
+    // 之前用「正在请求就直接 return」，从搜索结果点进来的定位请求会被
+    // 上一次翻页请求吞掉，表现就是「点了右边不动」。
+    const loadSeq = useRef(0);
     const searchBusy = useRef(false);
     // skipMediaReload 用于「程序自己改范围」时跳过重载（定位消息用）。
     const skipMediaReload = useRef(false);
@@ -1093,10 +1101,7 @@ export function MessagePage({
         anchorId = 0,
         listKind = filter
     ) => {
-        if (listBusy.current) {
-            return;
-        }
-        listBusy.current = true;
+        const seq = ++loadSeq.current;
         setLoading(true);
         setError("");
         try {
@@ -1107,6 +1112,10 @@ export function MessagePage({
                 listKind,
                 anchorId
             );
+            // 期间又发起了新的请求（换会话、点另一条命中），这次的结果已经过期。
+            if (seq !== loadSeq.current) {
+                return;
+            }
             const list = page?.messages ?? [];
             setMessages((prev) => {
                 // 按消息 ID 去重 + 倒序：翻页边界上偶尔会重复下发同一条，
@@ -1124,10 +1133,13 @@ export function MessagePage({
                 setHighlightId(anchorId);
             }
         } catch (err) {
-            setError(errorMessage(err));
+            if (seq === loadSeq.current) {
+                setError(errorMessage(err));
+            }
         } finally {
-            listBusy.current = false;
-            setLoading(false);
+            if (seq === loadSeq.current) {
+                setLoading(false);
+            }
         }
     };
 
@@ -1192,6 +1204,22 @@ export function MessagePage({
         setActiveKeyword("");
         setHits([]);
         setSearchHasMore(false);
+        setSearchScanned(0);
+        setHighlightId(0);
+        // 换会话 / 重新定位时列表要从顶部开始，否则停在上一屏的位置，
+        // 定位到的消息就在视野外，看着像「没跳过去」。
+        if (listRef.current) {
+            listRef.current.scrollTop = 0;
+        }
+        // 从左侧全局搜索点进来的会话：右栏直接用同一关键词在频道内搜，
+        // 结果就是刚才那批命中的消息，不用再手动输一遍。
+        if (seedKeyword) {
+            setKeyword(seedKeyword);
+            setActiveKeyword(seedKeyword);
+            setSearchOffset(0);
+            runSearch(seedKeyword, 0, false);
+            return;
+        }
         // 跳转到某条消息时，如果它没有媒体，「全部媒体」会把它过滤掉，
         // 所以先自动切到「全部消息」，保证定位到的消息一定在列表里。
         if (initialMessageId > 0 && onlyMedia) {
@@ -1202,7 +1230,7 @@ export function MessagePage({
         }
         load(0, false, initialMessageId);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [chat.id, initialMessageId]);
+    }, [chat.id, initialMessageId, jumpNonce, seedKeyword]);
 
     // 下拉筛选变化时重载列表；正在搜索就保留关键词重搜一次首页。
     // 首次挂载由上面的 effect 负责，这里跳过，避免重复请求。
@@ -1237,6 +1265,30 @@ export function MessagePage({
         const timer = setTimeout(() => setHighlightId(0), 3000);
         return () => clearTimeout(timer);
     }, [highlightId]);
+
+    // 定位到的那条消息要滚进视野：锚点前面还会带几条更新的消息（相册同组），
+    // 不滚的话命中行落在一屏之外，用户看到的就是「点进来没定位」。
+    useEffect(() => {
+        if (!highlightId || searching) {
+            return;
+        }
+        const box = listRef.current;
+        if (!box) {
+            return;
+        }
+        const el = box.querySelector<HTMLElement>(".message-item.highlight");
+        if (!el) {
+            return;
+        }
+        // 用相对位移手算，避免 scrollIntoView 把外层页面也一起滚。
+        const delta =
+            el.getBoundingClientRect().top - box.getBoundingClientRect().top;
+        box.scrollTop = Math.max(
+            0,
+            box.scrollTop + delta - Math.round(box.clientHeight / 4)
+        );
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [highlightId, messages]);
 
     const submitSearch = () => {
         const q = keyword.trim();

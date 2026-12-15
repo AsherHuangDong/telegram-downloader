@@ -330,7 +330,10 @@ body {
 
 .message-item.highlight {
     background: var(--accent-dim);
-    box-shadow: inset 3px 0 0 var(--accent);
+    box-shadow:
+        inset 3px 0 0 var(--accent),
+        0 0 0 1px var(--accent);
+    border-radius: 8px;
 }
 
 .message-hint {
