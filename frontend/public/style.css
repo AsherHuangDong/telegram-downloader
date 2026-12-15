@@ -2185,3 +2185,36 @@ body {
 .tasks-page .file-progress-name.is-failed > span {
     color: #ff6b6b;
 }
+
+/* ---------- Phase22.1：任务页整页滚动，正在下载的排在最上面 ---------- */
+
+/* 断点卡 + 任务卡一多就超出窗口，而 .page 是 overflow:hidden、内层的 task-list
+   又被断点卡挤到 0 高度，结果是既滚不动、新任务也看不见。改成整页滚动。 */
+.page.tasks-page {
+    overflow-y: auto;
+    padding-bottom: 28px;
+}
+
+.page.tasks-page > * {
+    flex: 0 0 auto;
+}
+
+.tasks-page .task-list {
+    flex: 0 0 auto;
+    overflow: visible;
+}
+
+/* 点「继续下载」之后新任务马上出现在上面，不用先滚过一屏断点卡 */
+.tasks-page .task-list {
+    order: 1;
+}
+
+.tasks-page .partial-card {
+    order: 2;
+    margin-top: 4px;
+}
+
+/* 「还没有下载任务」跟任务列表排在一起，别顶在断点卡上面 */
+.tasks-page > .empty {
+    order: 1;
+}

@@ -23,6 +23,7 @@ export function TasksPage({
 }) {
     const [error, setError] = useState("");
     const [partials, setPartials] = useState<PartialRecord[]>([]);
+    const pageRef = useRef<HTMLDivElement>(null);
     // 本地乐观状态：点了暂停/继续立刻改界面，不等后端把当前分片写完再推事件。
     const [overrides, setOverrides] = useState<Record<string, string>>({});
     const statusOf = (t: Task) => overrides[t.id] ?? t.status;
@@ -113,6 +114,8 @@ export function TasksPage({
             await downloads.resumePartial(id);
             loadPartials();
             onRefresh();
+            // 新任务排在最上面，断点卡又多又长时直接滚回去，别让人以为没反应。
+            pageRef.current?.scrollTo({top: 0, behavior: "smooth"});
         } catch (err) {
             setError(errorMessage(err));
         }
@@ -265,7 +268,7 @@ export function TasksPage({
     );
 
     return (
-        <div className="page tasks-page">
+        <div className="page tasks-page" ref={pageRef}>
             <div className="page-header">
                 <h2>下载任务</h2>
                 <div className="header-actions">
@@ -374,7 +377,7 @@ export function TasksPage({
                 </div>
             )}
 
-            {tasks.length === 0 && (
+            {tasks.length === 0 && visiblePartials.length === 0 && (
                 <div className="empty">还没有下载任务</div>
             )}
 
