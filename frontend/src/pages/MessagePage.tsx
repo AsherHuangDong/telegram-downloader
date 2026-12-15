@@ -571,13 +571,29 @@ interface MessageGroup {
     msgs: Message[];
 }
 
-/** groupMessages 把同一相册的相邻消息合成一行，相册内按消息 ID 升序。 */
+/** groupMessages 把同一相册的消息合成一行，相册内按消息 ID 升序。
+ *
+ * 按 groupedId 全局归组，而不是只看「相邻」：翻页、按类型过滤、搜索结果
+ * 都可能让同一相册的成员在数组里不再挨着，一旦拆开，同一条消息的媒体就会
+ * 显示成两块、文案只跟着其中一块（用户看到的「文字和媒体分开了」）。
+ * 相册归到第一次出现的位置，其余成员从原位置摘掉。
+ */
 function groupMessages(list: Message[]): MessageGroup[] {
     const groups: MessageGroup[] = [];
+    const albums = new Map<number, MessageGroup>();
     for (const msg of list) {
-        const last = groups[groups.length - 1];
-        if (msg.groupedId && last && last.msgs[0].groupedId === msg.groupedId) {
-            last.msgs.push(msg);
+        if (msg.groupedId) {
+            const exist = albums.get(msg.groupedId);
+            if (exist) {
+                exist.msgs.push(msg);
+                continue;
+            }
+            const grp: MessageGroup = {
+                key: `album-${msg.groupedId}`,
+                msgs: [msg],
+            };
+            albums.set(msg.groupedId, grp);
+            groups.push(grp);
             continue;
         }
         groups.push({key: String(msg.id), msgs: [msg]});
@@ -860,12 +876,6 @@ function MessageRow({
                                 </button>
                             )}
 
-                        {text && (
-                            <div className="message-text media-caption">
-                                {renderText(text, onTag)}
-                            </div>
-                        )}
-
                         {mediaMsgs.length === 1 && !isVisual(mediaMsgs[0].media!) && (
                             <div className="media-row">
                                 <span className="media-icon">
@@ -895,6 +905,14 @@ function MessageRow({
                                         }
                                     />
                                 )}
+                            </div>
+                        )}
+
+                        {/* 文案跟在媒体后面：Telegram 的说明文字永远在媒体下方，
+                            放到上面会让人以为「文字」和「文件」是两条消息。 */}
+                        {text && (
+                            <div className="message-text media-caption">
+                                {renderText(text, onTag)}
                             </div>
                         )}
 
@@ -1090,7 +1108,16 @@ export function MessagePage({
                 anchorId
             );
             const list = page?.messages ?? [];
-            setMessages((prev) => (append ? [...prev, ...list] : list));
+            setMessages((prev) => {
+                // 按消息 ID 去重 + 倒序：翻页边界上偶尔会重复下发同一条，
+                // 重复会让相册成员错位（同一条消息被拆成两块）。
+                const merged = append ? [...prev, ...list] : list;
+                const byId = new Map<number, Message>();
+                for (const m of merged) {
+                    byId.set(m.id, m);
+                }
+                return [...byId.values()].sort((a, b) => b.id - a.id);
+            });
             setOffsetId(page?.oldestId ?? 0);
             setHasMore(page?.hasMore ?? false);
             if (anchorId > 0) {
@@ -1131,7 +1158,18 @@ export function MessagePage({
                 offset
             );
             const list = page?.hits ?? [];
-            setHits((prev) => (append ? [...prev, ...list] : list));
+            setHits((prev) => {
+                // 同一条消息可能因相册补全、翻页边界被重复下发，
+                // 重复会让相册整组被展开两次，看起来就是「消息乱了」。
+                const merged = append ? [...prev, ...list] : list;
+                const byId = new Map<number, SearchHit>();
+                for (const h of merged) {
+                    if (!byId.has(h.message.id)) {
+                        byId.set(h.message.id, h);
+                    }
+                }
+                return [...byId.values()];
+            });
             setSearchOffset(page?.oldestId ?? 0);
             setSearchHasMore(page?.hasMore ?? false);
             setSearchScanned((prev) =>
@@ -1299,21 +1337,27 @@ export function MessagePage({
     // 搜索命中落在相册里时，后端把同组其它媒体放在 hit.album，这里按相册展开。
     const hitMsgs = useMemo(() => {
         const out: Message[] = [];
+        const seenId = new Set<number>();
         const seenGroup = new Set<number>();
         for (const hit of hits) {
             const album = hit.album ?? [];
             const gid = hit.message.groupedId;
-            if (album.length > 1) {
-                if (gid && seenGroup.has(gid)) {
-                    continue;
-                }
-                if (gid) {
-                    seenGroup.add(gid);
-                }
-                out.push(...album);
+            // 同一个相册只需要展开一次：命中的可能是相册里任意一张，
+            // 每条都展开会让整组重复出现好几遍。
+            if (gid && seenGroup.has(gid)) {
                 continue;
             }
-            out.push(hit.message);
+            const batch = album.length > 1 ? album : [hit.message];
+            if (gid) {
+                seenGroup.add(gid);
+            }
+            for (const m of batch) {
+                if (seenId.has(m.id)) {
+                    continue;
+                }
+                seenId.add(m.id);
+                out.push(m);
+            }
         }
         return out;
     }, [hits]);

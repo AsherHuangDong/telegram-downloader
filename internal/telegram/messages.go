@@ -166,7 +166,8 @@ func (c *Client) ListMessages(ctx context.Context, q MessageQuery) (MessagePage,
 
 		lastID := 0
 		stop := false
-		for _, msg := range raw {
+		nextIdx := len(raw)
+		for i, msg := range raw {
 			m, ok := msg.(*tg.Message)
 			if !ok {
 				continue
@@ -189,7 +190,35 @@ func (c *Client) ListMessages(ctx context.Context, q MessageQuery) (MessagePage,
 			page.Messages = append(page.Messages, view)
 			if len(page.Messages) >= limit {
 				stop = true
+				nextIdx = i + 1
 				break
+			}
+		}
+
+		// 相册不能在一页中间被切开。
+		//
+		// 切开后同一条消息的媒体会分成两块显示，文案只跟着其中一块，
+		// 看起来就是「消息乱了、文字和媒体分开了」。这里把同一 groupedId
+		// 还没取到的成员一起带进本页，页面最多超出相册成员数（≤10）几条。
+		if stop && len(page.Messages) > 0 && nextIdx < len(raw) {
+			if gid := page.Messages[len(page.Messages)-1].GroupedID; gid != 0 {
+				for _, msg := range raw[nextIdx:] {
+					m, ok := msg.(*tg.Message)
+					if !ok {
+						continue
+					}
+					view, ok := messageView(m)
+					if !ok || view.GroupedID != gid {
+						// 相册成员在历史里是连续的，遇到不同组就是追完了。
+						break
+					}
+					if _, dup := seen[m.ID]; dup {
+						continue
+					}
+					seen[m.ID] = struct{}{}
+					page.Messages = append(page.Messages, view)
+					lastID = m.ID
+				}
 			}
 		}
 
