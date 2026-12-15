@@ -1030,6 +1030,8 @@ export function MessagePage({
     const [preview, setPreview] = useState<BatchPreview | null>(null);
     // 当前高亮（从搜索结果跳转过来）的消息 ID。
     const [highlightId, setHighlightId] = useState(0);
+    // 每点一次搜索结果都 +1：同一条消息再点也要重新滚到视野里。
+    const [scrollTick, setScrollTick] = useState(0);
 
     // 单条下载 / 转发：quickKey 是正在提交的那一行，forwardMsgs 是转发弹窗里的消息（相册可能多条）。
     const [quickKey, setQuickKey] = useState("");
@@ -1196,9 +1198,11 @@ export function MessagePage({
         }
     };
 
+    // 换会话才清列表；同一个会话里点别的命中不清，避免每点一次都白屏重拉。
+    const lastChatId = useRef(chat.id);
     useEffect(() => {
-        setMessages([]);
-        setOffsetId(0);
+        const chatChanged = lastChatId.current !== chat.id;
+        lastChatId.current = chat.id;
         setSelection({});
         setKeyword("");
         setActiveKeyword("");
@@ -1206,10 +1210,12 @@ export function MessagePage({
         setSearchHasMore(false);
         setSearchScanned(0);
         setHighlightId(0);
-        // 换会话 / 重新定位时列表要从顶部开始，否则停在上一屏的位置，
-        // 定位到的消息就在视野外，看着像「没跳过去」。
-        if (listRef.current) {
-            listRef.current.scrollTop = 0;
+        if (chatChanged) {
+            setMessages([]);
+            setOffsetId(0);
+            if (listRef.current) {
+                listRef.current.scrollTop = 0;
+            }
         }
         // 从左侧全局搜索点进来的会话：右栏直接用同一关键词在频道内搜，
         // 结果就是刚才那批命中的消息，不用再手动输一遍。
@@ -1220,15 +1226,28 @@ export function MessagePage({
             runSearch(seedKeyword, 0, false);
             return;
         }
-        // 跳转到某条消息时，如果它没有媒体，「全部媒体」会把它过滤掉，
-        // 所以先自动切到「全部消息」，保证定位到的消息一定在列表里。
-        if (initialMessageId > 0 && onlyMedia) {
-            skipMediaReload.current = true;
-            setFilter("all");
-            load(0, false, initialMessageId, "all");
+        if (initialMessageId > 0) {
+            // 这条消息已经在列表里了：直接滚动 + 高亮，不再发请求重新加载。
+            // 之前每点一次都从锚点重新取一页，列表整个刷一遍，看着就是「刷新」。
+            if (
+                !chatChanged &&
+                messagesRef.current.some((m) => m.id === initialMessageId)
+            ) {
+                setHighlightId(initialMessageId);
+                setScrollTick((n) => n + 1);
+                return;
+            }
+            // 没加载过：以它为锚点取一页（相册同组会一起带回来），取回来再滚过去。
+            if (onlyMedia) {
+                skipMediaReload.current = true;
+                setFilter("all");
+                load(0, false, initialMessageId, "all");
+                return;
+            }
+            load(0, false, initialMessageId);
             return;
         }
-        load(0, false, initialMessageId);
+        load(0, false, 0);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [chat.id, initialMessageId, jumpNonce, seedKeyword]);
 
@@ -1288,7 +1307,7 @@ export function MessagePage({
             box.scrollTop + delta - Math.round(box.clientHeight / 4)
         );
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [highlightId, messages]);
+    }, [highlightId, messages, scrollTick]);
 
     const submitSearch = () => {
         const q = keyword.trim();
