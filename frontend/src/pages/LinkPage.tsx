@@ -13,7 +13,7 @@ import type {
     MessageExportResult,
 } from "../api";
 import {errorMessage, formatSize} from "../utils";
-import {batchRename} from "../lib/rename";
+import {batchRename, validateRegex} from "../lib/rename";
 
 type Section = "link" | "json" | "export";
 
@@ -110,6 +110,7 @@ function LinkSection({dir}: {dir: string}) {
     const [template, setTemplate] = useState("{name}");
     const [startIndex, setStartIndex] = useState("1");
     const [pad, setPad] = useState("2");
+    const [useRegex, setUseRegex] = useState(false);
 
     const keyOf = (item: LinkItem) => `${item.chatId}-${item.messageId}`;
 
@@ -170,22 +171,32 @@ function LinkSection({dir}: {dir: string}) {
     const chosenBytes = chosen.reduce((sum, item) => sum + (item.size ?? 0), 0);
     const allPicked = items.length > 0 && chosen.length === items.length;
 
+    /** batchOpts 是面板上当前这套改名规则，示例行和「应用到已选」共用。 */
+    const batchOpts = {
+        find: findText,
+        replace: replaceText,
+        template,
+        start: Math.max(0, Number(startIndex) || 1),
+        pad: Math.min(6, Math.max(1, Number(pad) || 1)),
+        useRegex,
+    };
+
+    /** regexError 在勾了正则但写法不合法时提前拦下，不等到点「应用」。 */
+    const regexError = useRegex ? validateRegex(findText) : "";
+
     /** applyBatch 对已勾选的条目统一改名：先查找替换，再套模板（{name} {n} {ext}）。 */
     const applyBatch = () => {
         if (chosen.length === 0) {
             setError("请先勾选要改名的文件");
             return;
         }
-        const opts = {
-            find: findText,
-            replace: replaceText,
-            template,
-            start: Math.max(0, Number(startIndex) || 1),
-            pad: Math.min(6, Math.max(1, Number(pad) || 1)),
-        };
+        if (regexError) {
+            setError(regexError);
+            return;
+        }
         const next = {...names};
         chosen.forEach((item, i) => {
-            next[keyOf(item)] = batchRename(nameOf(item), i, opts);
+            next[keyOf(item)] = batchRename(nameOf(item), i, batchOpts);
         });
         setNames(next);
         setError("");
@@ -406,6 +417,18 @@ function LinkSection({dir}: {dir: string}) {
                                     onChange={(e) => setTemplate(e.target.value)}
                                     placeholder="{name}"
                                 />
+                                <label className="checkbox rename-regex">
+                                    <input
+                                        type="checkbox"
+                                        checked={useRegex}
+                                        onChange={(e) =>
+                                            setUseRegex(e.target.checked)
+                                        }
+                                    />
+                                    查找用正则
+                                </label>
+                            </div>
+                            <div className="rename-row">
                                 <span className="rename-label">起始</span>
                                 <input
                                     className="input input-num"
@@ -425,7 +448,32 @@ function LinkSection({dir}: {dir: string}) {
                                 {"{name}"} 原名　{"{n}"} 序号　{"{ext}"} 扩展名
                                 （模板里没写 {"{ext}"} 会自动补上）；只作用于已勾选的{" "}
                                 {chosen.length} 个
+                                {useRegex && (
+                                    <>
+                                        <br />
+                                        正则模式：替换里可用 $1、$2 引用括号里的内容，比如
+                                        查找 <code>^剧名(\d+)-(\d+)$</code> 换成{" "}
+                                        <code>新剧名 第$1季第$2集</code>
+                                    </>
+                                )}
                             </div>
+                            {regexError && (
+                                <div className="rename-hint rename-error">
+                                    {regexError}
+                                </div>
+                            )}
+                            {chosen.length > 0 && (
+                                <div className="rename-sample">
+                                    示例：
+                                    <span className="rename-sample-old">
+                                        {nameOf(chosen[0])}
+                                    </span>
+                                    {" → "}
+                                    <span className="rename-sample-new">
+                                        {batchRename(nameOf(chosen[0]), 0, batchOpts)}
+                                    </span>
+                                </div>
+                            )}
                             <div className="rename-actions">
                                 <button
                                     className="btn btn-primary btn-sm"

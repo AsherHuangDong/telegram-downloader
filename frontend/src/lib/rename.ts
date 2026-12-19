@@ -3,10 +3,14 @@
  *
  * 规则：先用「查找/替换」动主名，再套「名称模板」；模板支持
  * {name} 原名、{n} 序号、{ext} 扩展名，模板里没写 {ext} 时自动补上扩展名。
+ *
+ * 「查找」默认按字面量替换；勾上「正则」后按正则匹配，替换串里可以用 $1、$2
+ * 引用捕获组——文件名里夹着「剧名1-2」这种剧名+集数的情况，光靠字面替换
+ * 动不了数字，得靠正则把数字单独拎出来。
  */
 
 export type BatchRenameOptions = {
-    /** 原名里要替换掉的文字，空表示不替换。 */
+    /** 原名里要替换掉的内容，空表示不替换。 */
     find: string;
     /** 替换成什么，空表示删掉。 */
     replace: string;
@@ -16,6 +20,8 @@ export type BatchRenameOptions = {
     start: number;
     /** 序号补零位数。 */
     pad: number;
+    /** 「查找」按正则解释（替换串支持 $1 捕获组）。 */
+    useRegex?: boolean;
 };
 
 /** splitName 拆出主名与扩展名（「.tar.gz」这类复合扩展只认最后一段）。 */
@@ -27,6 +33,39 @@ export const splitName = (full: string): {base: string; ext: string} => {
     return {base: full.slice(0, at), ext: full.slice(at)};
 };
 
+/** validateRegex 校验正则写法，给面板提前报错用；空模式视为合法。 */
+export const validateRegex = (pattern: string): string => {
+    if (!pattern) {
+        return "";
+    }
+    try {
+        new RegExp(pattern);
+        return "";
+    } catch (err) {
+        return `正则写法有误：${(err as Error).message}`;
+    }
+};
+
+/** findReplace 对主名做查找替换（字面量或正则），返回新主名与错误。 */
+export const findReplace = (
+    stem: string,
+    opts: BatchRenameOptions
+): {value: string; error: string} => {
+    if (!opts.find) {
+        return {value: stem, error: ""};
+    }
+    if (!opts.useRegex) {
+        return {value: stem.split(opts.find).join(opts.replace), error: ""};
+    }
+    try {
+        // 只换第一处还是全部：文件名的场景基本都想全部换，用 g。
+        const re = new RegExp(opts.find, "g");
+        return {value: stem.replace(re, opts.replace), error: ""};
+    } catch (err) {
+        return {value: stem, error: `正则写法有误：${(err as Error).message}`};
+    }
+};
+
 /** batchRename 计算第 index 个（从 0 开始）文件的新名字。 */
 export const batchRename = (
     current: string,
@@ -34,10 +73,7 @@ export const batchRename = (
     opts: BatchRenameOptions
 ): string => {
     const {base, ext} = splitName(current);
-    let stem = base;
-    if (opts.find) {
-        stem = stem.split(opts.find).join(opts.replace);
-    }
+    const stem = findReplace(base, opts).value;
     const tpl = opts.template.trim();
     if (!tpl) {
         return stem + ext;

@@ -1,6 +1,6 @@
 // 批量改名规则的断言脚本（Phase28）。
 // 运行：npm run check:rename —— 先用 tsc 把 src/lib/rename.ts 编译到 .cache，再跑这里的断言。
-import {batchRename, splitName} from "../.cache/rename.js";
+import {batchRename, splitName, validateRegex} from "../.cache/rename.js";
 
 let failed = 0;
 const check = (label, got, want) => {
@@ -45,6 +45,56 @@ check(
     "电影_02.mp4"
 );
 check("无扩展名不补多余点", batchRename("片段", 0, {...base, template: "{name}_{n}"}), "片段_01");
+
+console.log("正则（名字里夹着剧名+集数）");
+check(
+    "剧名1-2 改成 第1季第2集",
+    batchRename("剧名1-2.mp4", 0, {
+        ...base,
+        useRegex: true,
+        find: "^剧名(\\d+)-(\\d+)$",
+        replace: "新剧名 第$1季第$2集",
+    }),
+    "新剧名 第1季第2集.mp4"
+);
+check(
+    "正则只换数字，保留原名前后缀",
+    batchRename("【剧名】01-02 高清.mp4", 0, {
+        ...base,
+        useRegex: true,
+        find: "(\\d+)-(\\d+)",
+        replace: "$1集$2话",
+    }),
+    "【剧名】01集02话 高清.mp4"
+);
+check(
+    "正则+模板 {name}",
+    batchRename("剧名12-3.mp4", 0, {
+        ...base,
+        useRegex: true,
+        find: "(\\d+)-(\\d+)",
+        replace: "$2-$1",
+        template: "{name}_v2",
+    }),
+    "剧名3-12_v2.mp4"
+);
+check(
+    "正则不匹配时原样",
+    batchRename("别的名字.mp4", 0, {
+        ...base,
+        useRegex: true,
+        find: "^剧名(\\d+)-(\\d+)$",
+        replace: "新剧名",
+    }),
+    "别的名字.mp4"
+);
+check("合法正则不报错", validateRegex("^剧名(\\d+)-(\\d+)$"), "");
+check(
+    "非法正则给出提示",
+    validateRegex("剧名(\\d+").startsWith("正则写法有误") ? "有提示" : "没提示",
+    "有提示"
+);
+check("字面量里的括号不当正则", batchRename("a(1).mp4", 0, {...base, find: "(1)", replace: ""}), "a.mp4");
 
 console.log(failed === 0 ? "ALL PASS" : `${failed} FAILED`);
 process.exit(failed === 0 ? 0 : 1);

@@ -2296,3 +2296,32 @@ body {
     display: flex;
     gap: 8px;
 }
+
+/* 正则开关跟模板同一行，勾上就按正则解释「查找」 */
+.rename-panel .rename-regex {
+    flex: 0 0 auto;
+    font-size: 12px;
+    margin-left: 4px;
+}
+
+/* 点「应用到已选」之前的实时示例，避免规则写错还一批批发下去 */
+.rename-sample {
+    color: var(--text-dim);
+    font-size: 12px;
+    line-height: 1.7;
+    overflow-wrap: anywhere;
+}
+
+.rename-sample-old {
+    opacity: 0.75;
+    text-decoration: line-through;
+}
+
+.rename-sample-new {
+    color: var(--text);
+    font-weight: 600;
+}
+
+.rename-hint.rename-error {
+    color: #ff6b6b;
+}
