@@ -2230,3 +2230,69 @@ body {
 .tasks-page > .empty {
     order: 1;
 }
+
+/* ---------- Phase28：链接与导出页在客户端改名 + 批量改名 ---------- */
+
+/* 每行文件名变成输入框，改完直接下载就用这个名字，不用再弹另存为 */
+.history-name-input {
+    font-size: 13px;
+    height: 28px;
+    padding: 2px 8px;
+    width: 100%;
+}
+
+.rename-panel {
+    background: var(--bg-soft, rgba(127, 127, 127, 0.06));
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 8px 0 4px;
+    padding: 10px 12px;
+}
+
+.rename-row {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.rename-label {
+    color: var(--text-dim);
+    flex: 0 0 auto;
+    font-size: 12px;
+}
+
+.input.rename-input {
+    flex: 1 1 120px;
+    height: 28px;
+    min-width: 100px;
+    padding: 2px 8px;
+}
+
+.input.rename-template {
+    flex: 1 1 160px;
+    height: 28px;
+    min-width: 120px;
+    padding: 2px 8px;
+}
+
+.input.input-num {
+    flex: 0 0 56px;
+    height: 28px;
+    padding: 2px 8px;
+    width: 56px;
+}
+
+.rename-hint {
+    color: var(--text-dim);
+    font-size: 11px;
+    line-height: 1.6;
+}
+
+.rename-actions {
+    display: flex;
+    gap: 8px;
+}

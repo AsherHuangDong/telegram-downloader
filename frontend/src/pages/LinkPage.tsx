@@ -13,6 +13,7 @@ import type {
     MessageExportResult,
 } from "../api";
 import {errorMessage, formatSize} from "../utils";
+import {batchRename} from "../lib/rename";
 
 type Section = "link" | "json" | "export";
 
@@ -98,17 +99,44 @@ function LinkSection({dir}: {dir: string}) {
     const [ok, setOk] = useState("");
     // 勾选状态：键为 chatId-messageId，默认全选，用户可以取消不想下的那几个。
     const [picked, setPicked] = useState<Record<string, boolean>>({});
+    // 每个文件的目标文件名：默认原名，可以直接在列表里改，也可以批量改。
+    // 之前只能靠逐条「下载」弹系统另存为去改名，一次下多个就得开好几次文件管理器。
+    const [names, setNames] = useState<Record<string, string>>({});
     const [oneBusy, setOneBusy] = useState("");
+    // 批量重命名面板
+    const [batchOpen, setBatchOpen] = useState(false);
+    const [findText, setFindText] = useState("");
+    const [replaceText, setReplaceText] = useState("");
+    const [template, setTemplate] = useState("{name}");
+    const [startIndex, setStartIndex] = useState("1");
+    const [pad, setPad] = useState("2");
 
     const keyOf = (item: LinkItem) => `${item.chatId}-${item.messageId}`;
 
-    /** toItem 把链接预览条目变成下载条目（保留原文件名）。 */
+    /** defaultName 是这条消息在 Telegram 上的原始文件名。 */
+    const defaultName = (item: LinkItem) =>
+        item.fileName || `file_${item.messageId}`;
+
+    /** nameOf 取当前编辑值（没改过就是原名）。 */
+    const nameOf = (item: LinkItem) =>
+        names[keyOf(item)] ?? defaultName(item);
+
+    /** customOf 只在用户真的改过名字时才填自定义名，没改的仍走设置里的命名模板。 */
+    const customOf = (item: LinkItem) => {
+        const cur = nameOf(item).trim();
+        if (!cur || cur === defaultName(item)) {
+            return "";
+        }
+        return cur;
+    };
+
+    /** toItem 把链接预览条目变成下载条目（原文件名 + 用户改过的名字）。 */
     const toItem = (item: LinkItem): ItemSpec => ({
         chatId: item.chatId,
         chatName: item.chatName,
         messageId: item.messageId,
-        originalName: item.fileName || `file_${item.messageId}`,
-        customName: "",
+        originalName: nameOf(item).trim() || defaultName(item),
+        customName: customOf(item),
         caption: item.caption ?? "",
     });
 
@@ -120,14 +148,18 @@ function LinkSection({dir}: {dir: string}) {
             const result = await links.preview(raw, expandGroup);
             setPreview(result);
             const next: Record<string, boolean> = {};
+            const nextNames: Record<string, string> = {};
             (result.items ?? []).forEach((item) => {
                 next[keyOf(item)] = true;
+                nextNames[keyOf(item)] = defaultName(item);
             });
             setPicked(next);
+            setNames(nextNames);
         } catch (err) {
             setError(errorMessage(err));
             setPreview(null);
             setPicked({});
+            setNames({});
         } finally {
             setBusy(false);
         }
@@ -138,6 +170,39 @@ function LinkSection({dir}: {dir: string}) {
     const chosenBytes = chosen.reduce((sum, item) => sum + (item.size ?? 0), 0);
     const allPicked = items.length > 0 && chosen.length === items.length;
 
+    /** applyBatch 对已勾选的条目统一改名：先查找替换，再套模板（{name} {n} {ext}）。 */
+    const applyBatch = () => {
+        if (chosen.length === 0) {
+            setError("请先勾选要改名的文件");
+            return;
+        }
+        const opts = {
+            find: findText,
+            replace: replaceText,
+            template,
+            start: Math.max(0, Number(startIndex) || 1),
+            pad: Math.min(6, Math.max(1, Number(pad) || 1)),
+        };
+        const next = {...names};
+        chosen.forEach((item, i) => {
+            next[keyOf(item)] = batchRename(nameOf(item), i, opts);
+        });
+        setNames(next);
+        setError("");
+    };
+
+    /** restoreBatch 把已勾选的条目恢复成原始文件名。 */
+    const restoreBatch = () => {
+        if (chosen.length === 0) {
+            return;
+        }
+        const next = {...names};
+        chosen.forEach((item) => {
+            next[keyOf(item)] = defaultName(item);
+        });
+        setNames(next);
+    };
+
     const toggleAll = () => {
         const next: Record<string, boolean> = {};
         items.forEach((item) => {
@@ -146,28 +211,20 @@ function LinkSection({dir}: {dir: string}) {
         setPicked(next);
     };
 
-    /** saveOneLink 下载单个文件：弹系统「另存为」，默认原文件名，可改目录和文件名。 */
+    /** saveOneLink 下载单个文件：直接用列表里填好的名字，不再弹系统另存为。 */
     const saveOneLink = async (item: LinkItem) => {
         setError("");
         setOk("");
+        if (!dir.trim()) {
+            setError("请先选择下载目录");
+            return;
+        }
         setOneBusy(keyOf(item));
         try {
-            const target = await dialogs.saveFile(
-                "保存文件",
-                dir,
-                toItem(item).originalName
+            const res = await links.startItems(dir.trim(), [toItem(item)]);
+            setOk(
+                `已加入下载队列：${nameOf(item).trim() || defaultName(item)}（${res.count} 个文件）`
             );
-            if (!target) {
-                return; // 用户取消
-            }
-            const sep = target.includes("\\") ? "\\" : "/";
-            const at = target.lastIndexOf(sep);
-            const folder = at > 0 ? target.slice(0, at) : dir;
-            const name = at >= 0 ? target.slice(at + 1) : target;
-            const res = await links.startItems(folder, [
-                {...toItem(item), targetPath: target} as ItemSpec,
-            ]);
-            setOk(`已加入下载队列：${name}（${res.count} 个文件）`);
         } catch (err) {
             setError(errorMessage(err));
         } finally {
@@ -175,7 +232,7 @@ function LinkSection({dir}: {dir: string}) {
         }
     };
 
-    /** runStart 只下勾选的那些，默认目录 + 原文件名。 */
+    /** runStart 只下勾选的那些，落到当前目录，名字用列表里填好的（没改就是原名）。 */
     const runStart = async () => {
         if (chosen.length === 0) {
             setError("请至少勾选一个文件");
@@ -310,7 +367,81 @@ function LinkSection({dir}: {dir: string}) {
                                 全选
                             </label>
                         )}
+                        {items.length > 0 && (
+                            <button
+                                className="btn btn-ghost btn-sm"
+                                style={{marginLeft: 12}}
+                                onClick={() => setBatchOpen((v) => !v)}
+                            >
+                                {batchOpen ? "收起批量重命名" : "批量重命名"}
+                            </button>
+                        )}
                     </div>
+
+                    {batchOpen && items.length > 0 && (
+                        <div className="rename-panel">
+                            <div className="rename-row">
+                                <span className="rename-label">查找</span>
+                                <input
+                                    className="input rename-input"
+                                    value={findText}
+                                    onChange={(e) => setFindText(e.target.value)}
+                                    placeholder="原名里要替换的文字"
+                                />
+                                <span className="rename-label">替换为</span>
+                                <input
+                                    className="input rename-input"
+                                    value={replaceText}
+                                    onChange={(e) =>
+                                        setReplaceText(e.target.value)
+                                    }
+                                    placeholder="留空 = 删掉"
+                                />
+                            </div>
+                            <div className="rename-row">
+                                <span className="rename-label">名称模板</span>
+                                <input
+                                    className="input rename-template"
+                                    value={template}
+                                    onChange={(e) => setTemplate(e.target.value)}
+                                    placeholder="{name}"
+                                />
+                                <span className="rename-label">起始</span>
+                                <input
+                                    className="input input-num"
+                                    value={startIndex}
+                                    onChange={(e) =>
+                                        setStartIndex(e.target.value)
+                                    }
+                                />
+                                <span className="rename-label">位数</span>
+                                <input
+                                    className="input input-num"
+                                    value={pad}
+                                    onChange={(e) => setPad(e.target.value)}
+                                />
+                            </div>
+                            <div className="rename-hint">
+                                {"{name}"} 原名　{"{n}"} 序号　{"{ext}"} 扩展名
+                                （模板里没写 {"{ext}"} 会自动补上）；只作用于已勾选的{" "}
+                                {chosen.length} 个
+                            </div>
+                            <div className="rename-actions">
+                                <button
+                                    className="btn btn-primary btn-sm"
+                                    onClick={applyBatch}
+                                >
+                                    应用到已选
+                                </button>
+                                <button
+                                    className="btn btn-ghost btn-sm"
+                                    onClick={restoreBatch}
+                                >
+                                    恢复原名
+                                </button>
+                            </div>
+                        </div>
+                    )}
                     <div className="history-list">
                         {items.map((item) => (
                             <div
@@ -331,9 +462,17 @@ function LinkSection({dir}: {dir: string}) {
                                     />
                                 </label>
                                 <div className="history-main">
-                                    <div className="history-name">
-                                        {item.fileName || `消息 ${item.messageId}`}
-                                    </div>
+                                    <input
+                                        className="input history-name-input"
+                                        value={nameOf(item)}
+                                        onChange={(e) =>
+                                            setNames((prev) => ({
+                                                ...prev,
+                                                [keyOf(item)]: e.target.value,
+                                            }))
+                                        }
+                                        title="可直接改名；下载时按这个名字保存"
+                                    />
                                     <div className="history-meta">
                                         {item.chatName || item.chatId} · 消息{" "}
                                         {item.messageId} ·{" "}
@@ -346,7 +485,7 @@ function LinkSection({dir}: {dir: string}) {
                                 <button
                                     className="btn btn-ghost btn-sm"
                                     disabled={oneBusy === keyOf(item)}
-                                    title="选择目录和文件名后下载这一个"
+                                    title="按列表里的文件名直接下到当前目录"
                                     onClick={() => void saveOneLink(item)}
                                 >
                                     {oneBusy === keyOf(item) ? "…" : "下载"}
