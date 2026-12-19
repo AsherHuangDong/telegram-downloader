@@ -155,9 +155,10 @@ type Task struct {
 	runDone chan struct{}
 	// lastProgress 最近一次收到文件进度的时刻，用于心跳时判断速度是否已经过期。
 	lastProgress time.Time
-	// meter 是任务级速度计，口径与文件级一致（200ms 桶、最近 5 秒平均），
-	// 保证「任务速度 = 各文件速度之和」在界面上对得上。
-	meter speedMeter
+	// avgs 是任务卡里每个文件的速度基线（起算字节 + 起算时刻），按「会话:消息」索引。
+	// 任务速度 = 各在跑文件速度之和，和终端 tdl 的 overall speed 一样是求和口径，
+	// 所以界面上「文件速度相加 = 任务速度」永远成立。
+	avgs map[string]*speedAverage
 }
 
 // Resolver 解析消息中的媒体信息。
@@ -277,28 +278,21 @@ func (m *Manager) monitorLoop() {
 	defer ticker.Stop()
 	for range ticker.C {
 		now := time.Now()
-		m.mu.RLock()
+		// 这里要写锁：心跳除了取快照，还会按新的 now 重算一次速度。
+		m.mu.Lock()
 		var snaps []Task
 		for _, task := range m.tasks {
 			if task.Status != TaskRunning && task.Status != TaskPending {
 				continue
 			}
-			snap := cloneTask(task)
-			// 速度按同一套窗口口径重算一次：真卡住时桶里没有新字节，会自动落到 0。
+			// 用心跳时刻重算一次累计平均：网络停了，速度会像终端里那样
+			// 一点点往下走，而不是停在旧读数上。
 			if task.Status == TaskRunning {
-				snap.Speed = task.meter.Rate(now)
-				if snap.Speed <= 0 {
-					snap.ETA = -1
-					for i := range snap.Files {
-						snap.Files[i].Speed = 0
-					}
-				} else if snap.TotalBytes > snap.DownloadedBytes {
-					snap.ETA = float64(snap.TotalBytes-snap.DownloadedBytes) / snap.Speed
-				}
+				m.refreshSpeeds(task, now)
 			}
-			snaps = append(snaps, snap)
+			snaps = append(snaps, cloneTask(task))
 		}
-		m.mu.RUnlock()
+		m.mu.Unlock()
 		for i := range snaps {
 			m.notifyWithFile(snaps[i], nil)
 		}
@@ -513,8 +507,8 @@ func (m *Manager) runOnce(taskID string, runCtx context.Context) {
 	}
 	task.Status = TaskRunning
 	task.StartedAt = time.Now()
-	// 每轮开始清一次速度计：上一轮的桶不该算进这一轮的平均。
-	task.meter.Reset(task.StartedAt)
+	// 每轮开始清一次速度基线：上一轮的用时不该算进这一轮的平均速度。
+	task.avgs = make(map[string]*speedAverage)
 	m.mu.Unlock()
 
 	if cancel != nil {
@@ -1663,6 +1657,49 @@ func (m *Manager) appendHistory(taskID string, chatID int64, chatName string,
 	}
 }
 
+// refreshSpeeds 重算每个在跑文件的速度，并把它们加起来作为任务速度。
+//
+// 口径和 tdl 终端进度条一致：速度 = 累计字节 ÷ 从起算到现在的时长（全程平均），
+// 每秒用新的 now 重算一次。所以网络一慢，读数会平滑地一点点往下挪，而不是
+// 一会儿冲高峰、一会儿掉到 0；任务速度恒等于各文件速度之和，ETA 也用它算，
+// 界面上不会再有互相打架的三个数字。
+//
+// 调用方必须持有 m.mu 写锁。
+func (m *Manager) refreshSpeeds(task *Task, now time.Time) {
+	var speed float64
+	for i := range task.Files {
+		f := &task.Files[i]
+		if f.Status != StatusDownloading {
+			f.Speed = 0
+			continue
+		}
+		avg := task.avgs[progressKey(f.ChatID, f.MessageID)]
+		if avg == nil {
+			f.Speed = 0
+			continue
+		}
+		f.Speed = avg.Rate(f.Downloaded, now)
+		switch {
+		case f.Speed > 0 && f.Total > f.Downloaded:
+			f.ETA = float64(f.Total-f.Downloaded) / f.Speed
+		case f.Total > 0 && f.Downloaded >= f.Total:
+			f.ETA = 0
+		default:
+			f.ETA = -1
+		}
+		speed += f.Speed
+	}
+	task.Speed = speed
+	switch {
+	case task.Speed > 0 && task.TotalBytes > task.DownloadedBytes:
+		task.ETA = float64(task.TotalBytes-task.DownloadedBytes) / task.Speed
+	case task.TotalBytes > 0 && task.DownloadedBytes >= task.TotalBytes:
+		task.ETA = 0
+	default:
+		task.ETA = -1
+	}
+}
+
 // onFileProgress 处理单个文件的进度更新。
 func (m *Manager) onFileProgress(taskID string, fp FileProgress) {
 	m.mu.Lock()
@@ -1714,14 +1751,13 @@ func (m *Manager) onFileProgress(taskID string, fp FileProgress) {
 		}
 	}
 
-	// 汇总已下载字节与速度。
+	// 汇总已下载字节（速度另算：累计平均，见 refreshSpeeds）。
 	previous := m.snapshotDownloaded[taskID][key]
 	if fp.Downloaded < previous {
 		fp.Downloaded = previous
 		for i := range task.Files {
 			if task.Files[i].ChatID == fp.ChatID && task.Files[i].MessageID == fp.MessageID {
 				task.Files[i].Downloaded = previous
-				task.Files[i].Speed = fp.Speed
 				break
 			}
 		}
@@ -1730,24 +1766,29 @@ func (m *Manager) onFileProgress(taskID string, fp FileProgress) {
 		m.snapshotDownloaded[taskID][key] = fp.Downloaded
 	}
 
-	// 汇总速度：把这次的字节增量喂给任务速度计（200ms 桶、最近 5 秒平均）。
+	// 每个文件一条速度基线：起算字节 + 起算时刻。
 	//
-	// 和文件级速度用同一套口径、同一段窗口，界面上「任务速度 ≈ 各文件速度之和」
-	// 才对得上；之前文件用 250ms 瞬时 EMA、任务用 10 秒累计窗口，出现过
-	// 「两个文件各 1.9 MB/s、合计只有 807 KB/s」这种自相矛盾的读数。
+	// 基线在「这个文件第一次开始下载」时建立，续传/重试/继续时按当时的字节数重建，
+	// 这样速度只统计本轮真正跑出来的字节，不会把断点前的量一口气算成一秒的速度。
 	now := time.Now()
-	if delta := fp.Downloaded - previous; delta > 0 {
-		task.meter.Add(delta, now)
+	if task.avgs == nil {
+		task.avgs = make(map[string]*speedAverage)
 	}
-	task.Speed = task.meter.Rate(now)
+	avg := task.avgs[key]
+	if avg == nil || (fp.Status == StatusDownloading && oldStatus != StatusDownloading) {
+		avg = &speedAverage{}
+		avg.Reset(now, fp.Downloaded)
+		task.avgs[key] = avg
+	}
 
-	// 汇总 ETA：剩余字节 / 汇总速度。
-	if task.Speed > 0 && task.TotalBytes > task.DownloadedBytes {
-		task.ETA = float64(task.TotalBytes-task.DownloadedBytes) / task.Speed
-	} else if task.TotalBytes > 0 && task.DownloadedBytes >= task.TotalBytes {
-		task.ETA = 0
-	} else {
-		task.ETA = -1
+	// 与 tdl 终端同一口径：文件速度 = 已下载 ÷ 用时，任务速度 = 各在跑文件之和。
+	m.refreshSpeeds(task, now)
+	// 这次推给界面的单个文件快照也用同一份速度，别和任务卡里的文件行对不上。
+	for i := range task.Files {
+		if task.Files[i].ChatID == fp.ChatID && task.Files[i].MessageID == fp.MessageID {
+			fp.Speed, fp.ETA = task.Files[i].Speed, task.Files[i].ETA
+			break
+		}
 	}
 
 	// 节流：进行中的进度事件最多每 200ms 推一次，状态变化（完成/失败/取消）立即推。
@@ -2050,9 +2091,9 @@ func (m *Manager) restart(taskID string, items []ItemSpec) error {
 		// 重新累计字节，旧的采样必须清掉，否则增量会被判成 0。
 		m.snapshotDownloaded[taskID] = make(map[string]int64)
 		m.fileSpeed[taskID] = make(map[string]float64)
-		// 速度计也要清：它记的是上一轮的累计字节，重启后累计值归零，
-		// 新旧一比就是负数，会被钳成 0 B/s，界面上一直显示 0 速度。
-		task.meter.Reset(time.Now())
+		// 速度基线也要清：它记的是上一轮的起算字节，重启后从断点续传，
+		// 新的基线会在第一条进度事件里按当时的字节数重建。
+		task.avgs = make(map[string]*speedAverage)
 		task.lastProgress = time.Time{}
 		m.mu.Unlock()
 

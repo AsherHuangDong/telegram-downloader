@@ -220,8 +220,7 @@ const (
 
 // Progress 实现 core/downloader.Progress 接口，并把进度回调给上层。
 //
-// 速度计算交给 speedMeter：按 200ms 桶累加字节增量、取最近 5 秒平均。
-// 任务级速度用同一个口径把各文件速度相加，两处读数不会再打架。
+// 速度计算交给 speedAverage，口径与 tdl 终端一致：累计字节 ÷ 起算到现在的时长。
 type Progress struct {
 	mu sync.Mutex
 
@@ -230,8 +229,8 @@ type Progress struct {
 
 	// states 记录每个文件的状态。
 	states map[string]*FileProgress
-	// meters 记录每个文件的速度桶。
-	meters map[string]*speedMeter
+	// avgs 记录每个文件的速度基线（起算字节 + 起算时刻）。
+	avgs map[string]*speedAverage
 	// elemToKey 把 Elem 映射到状态键。
 	elemToKey map[*Elem]string
 }
@@ -241,7 +240,7 @@ func NewProgress(onUpdate func(FileProgress)) *Progress {
 	return &Progress{
 		onUpdate:  onUpdate,
 		states:    make(map[string]*FileProgress),
-		meters:    make(map[string]*speedMeter),
+		avgs:      make(map[string]*speedAverage),
 		elemToKey: make(map[*Elem]string),
 	}
 }
@@ -270,9 +269,11 @@ func (p *Progress) OnAdd(elem downloader.Elem) {
 		}
 	}
 	p.elemToKey[e] = key
-	meter := &speedMeter{}
-	meter.Reset(time.Now())
-	p.meters[key] = meter
+	// 速度从「本次开始时的字节数」起算：新下载是 0，续传是已有断点，
+	// 这样续传不会把之前下的那部分算进速度里。
+	avg := &speedAverage{}
+	avg.Reset(time.Now(), p.states[key].Downloaded)
+	p.avgs[key] = avg
 	state := *p.states[key]
 	p.mu.Unlock()
 
@@ -308,28 +309,20 @@ func (p *Progress) OnDownload(elem downloader.Elem, st downloader.ProgressState)
 	if downloaded < state.Downloaded {
 		downloaded = state.Downloaded
 	}
-	delta := downloaded - state.Downloaded
-	if delta < 0 {
-		delta = 0
-	}
 	state.Downloaded = downloaded
 	if st.Total > 0 {
 		state.Total = st.Total
 	}
 
-	// 速度：字节增量落进 200ms 桶，取最近 5 秒平均。
-	//
-	// 分块回调可能几十毫秒一次、也可能三秒才落一块，按桶平均能同时兼顾
-	// 「不抖」和「不长时间停在旧读数」。
+	// 速度：累计已下载字节 ÷ 起算到现在的时长（与 tdl 终端同一口径）。
 	now := time.Now()
-	meter := p.meters[key]
-	if meter == nil {
-		meter = &speedMeter{}
-		meter.Reset(now)
-		p.meters[key] = meter
+	avg := p.avgs[key]
+	if avg == nil {
+		avg = &speedAverage{}
+		avg.Reset(now, state.Downloaded)
+		p.avgs[key] = avg
 	}
-	meter.Add(delta, now)
-	state.Speed = meter.Rate(now)
+	state.Speed = avg.Rate(state.Downloaded, now)
 
 	// 计算 ETA。
 	if state.Speed > 0 && state.Total > state.Downloaded {

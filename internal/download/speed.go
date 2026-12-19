@@ -2,97 +2,44 @@ package download
 
 import "time"
 
-// 速度口径统一在这里算：文件速度和任务速度都来自同一套「按 200ms 桶累加、取最近几秒平均」，
-// 不再一边用 250ms 瞬时 EMA、一边用 10 秒累计窗口。之前两种口径并存，出现过
-// 「两个文件各显示 1.9 MB/s、任务合计只有 807 KB/s」「进度条百分比也跟着偏」。
-const (
-	// speedBucket 是字节增量的落桶粒度。
-	speedBucket = 200 * time.Millisecond
-	// speedMeterWindow 是算平均速度的回看窗口。
-	//
-	// 限速下载时一个 1 MB 分块可能要三四秒才落盘，窗口太短会只剩一两个桶，
-	// 读数在 0 和峰值之间来回跳；5 秒既覆盖住一次落盘，又能在一秒内变两次。
-	speedMeterWindow = 5 * time.Second
-)
-
-// speedBucketState 是一个桶里累计的增量。
-type speedBucketState struct {
-	at    time.Time
-	bytes int64
+// 速度口径与 tdl 终端进度条保持一致：累计字节 ÷ 起算到现在的时长。
+//
+// tdl 的终端进度用 jedib0t/go-pretty 的 progress.Tracker 渲染，它的速度就是
+// 「当前累计值 ÷ 从开始到现在的时长」（render.go 的 renderTrackerStatsSpeed：
+// t.Value() / time.Since(t.timeStart)），每次刷新重算一次。因为是全程平均，
+// 单块数据迟一点到、一次突发快一点，只会让它轻微挪动，不会像窗口平均那样
+// 上下跳；总字节和总用时都是真实的，所以读数本身也是准的。
+//
+// 之前这里用「最近 5 秒窗口」，读数会随着分块到达的节奏抖；改成累计平均后，
+// 文件速度 = 已达字节 / 用时，任务速度 = 各在跑文件速度之和，两个数字天然自洽，
+// ETA 也用同一个速度算，界面上再不会出现「两文件各 1.9 MB/s、合计 807 KB/s」。
+type speedAverage struct {
+	// base 是起算时的字节数。续传时不是 0，不能把续传前已下载的部分算进速度。
+	base int64
+	// start 是起算时刻。
+	start time.Time
 }
 
-// speedMeter 把字节增量按时间分桶，据此算最近 speedMeterWindow 的平均速度。
-type speedMeter struct {
-	buckets []speedBucketState
-	lastAt  time.Time
+// Reset 从 at 时刻、已下载 downloaded 字节处开始计时。
+func (a *speedAverage) Reset(at time.Time, downloaded int64) {
+	a.base = downloaded
+	a.start = at
 }
 
-// Add 记一笔增量。
-func (m *speedMeter) Add(delta int64, at time.Time) {
-	if delta < 0 {
-		delta = 0
-	}
-	m.lastAt = at
-
-	slot := at.Truncate(speedBucket)
-	if n := len(m.buckets); n > 0 && m.buckets[n-1].at.Equal(slot) {
-		m.buckets[n-1].bytes += delta
-		return
-	}
-	m.buckets = append(m.buckets, speedBucketState{at: slot, bytes: delta})
-	m.trim(at)
-}
-
-// trim 丢掉窗口外的桶。
-func (m *speedMeter) trim(now time.Time) {
-	cut := 0
-	for cut < len(m.buckets) && now.Sub(m.buckets[cut].at) > speedMeterWindow+speedBucket {
-		cut++
-	}
-	if cut > 0 {
-		m.buckets = append(m.buckets[:0], m.buckets[cut:]...)
-	}
-}
-
-// Rate 返回最近窗口内的平均速度（字节/秒）。
-func (m *speedMeter) Rate(now time.Time) float64 {
-	if len(m.buckets) == 0 {
+// Rate 返回平均速度（字节/秒）。
+func (a *speedAverage) Rate(downloaded int64, now time.Time) float64 {
+	if a.start.IsZero() {
 		return 0
 	}
-	// 一个窗口都没收到新字节，说明断流了，直接归零，别挂着旧读数。
-	if m.lastAt.IsZero() || now.Sub(m.lastAt) > speedMeterWindow {
+	done := downloaded - a.base
+	if done <= 0 {
 		return 0
 	}
-
-	var sum int64
-	oldest := time.Time{}
-	for _, b := range m.buckets {
-		if now.Sub(b.at) <= speedMeterWindow+speedBucket {
-			if oldest.IsZero() {
-				oldest = b.at
-			}
-			sum += b.bytes
-		}
+	elapsed := now.Sub(a.start)
+	// 起步不到 1 秒按 1 秒算：终端那边也是不足 1 秒先不显示速度，
+	// 否则分母极小，几十毫秒落一块就会算出几倍的假峰值。
+	if elapsed < time.Second {
+		elapsed = time.Second
 	}
-	if sum <= 0 || oldest.IsZero() {
-		return 0
-	}
-
-	// 分母取「窗口内最早一块到现在的时长」：刚起速或刚续传时只有一两块，
-	// 用满 5 秒当分母会把真实速度压掉一半；同时又给 1 秒下限，
-	// 避免只有 200ms 数据时算出一个夸张的峰值。
-	span := now.Sub(oldest)
-	if span > speedMeterWindow {
-		span = speedMeterWindow
-	}
-	if span < time.Second {
-		span = time.Second
-	}
-	return float64(sum) / span.Seconds()
-}
-
-// Reset 在续传、暂停后继续等场景清空历史，避免把暂停期间的间隔算进平均。
-func (m *speedMeter) Reset(at time.Time) {
-	m.buckets = m.buckets[:0]
-	m.lastAt = at
+	return float64(done) / elapsed.Seconds()
 }

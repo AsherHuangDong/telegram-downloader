@@ -85,48 +85,45 @@ func TestOnFileProgressKeepsChatScopedFileSnapshots(t *testing.T) {
 	}
 }
 
-// TestSpeedMeterAcrossChunks 验证限速下载时速度不会因为分块间隔长而掉到 0，
-// 且读数按「窗口内的字节 / 实际经过的时长」算，而不是拿瞬时两次回调做差。
-func TestSpeedMeterAcrossChunks(t *testing.T) {
+// TestSpeedAverageMatchesTerminal 复现 tdl 终端进度条的口径：速度 = 累计字节 ÷ 用时。
+//
+// 终端那边不会因为某一块来晚了就掉到 0，也不会因为一次突发冲到峰值，
+// 所以读数又稳又准；这里用固定时刻验证同一套算法。
+func TestSpeedAverageMatchesTerminal(t *testing.T) {
 	now := time.Now()
-	var meter speedMeter
 
-	// 1 MB 分块、每 2 秒落一块：窗口里 3 块、实际跨度 4 秒 → 约 786 KB/s。
-	meter.Add(1<<20, now.Add(-4*time.Second))
-	meter.Add(1<<20, now.Add(-2*time.Second))
-	meter.Add(1<<20, now)
-	got := meter.Rate(now)
-	want := float64(3<<20) / 4
-	if got < want*0.9 || got > want*1.1 {
-		t.Fatalf("meter rate = %.0f B/s, want about %.0f B/s", got, want)
+	// 4 秒下了 4 MB → 1 MB/s。
+	var avg speedAverage
+	avg.Reset(now.Add(-4*time.Second), 0)
+	if got, want := avg.Rate(4<<20, now), float64(1<<20); got < want*0.99 || got > want*1.01 {
+		t.Fatalf("average rate = %.0f B/s, want about %.0f B/s", got, want)
 	}
 
-	// 更早的块滑出窗口后不再计入，读数跟着「现在的速度」走。
-	var sliding speedMeter
-	sliding.Add(1<<20, now.Add(-20*time.Second))
-	sliding.Add(1<<20, now.Add(-1*time.Second))
-	if got = sliding.Rate(now); got < 0.9*float64(1<<20) || got > 1.1*float64(1<<20) {
-		t.Fatalf("sliding meter = %.0f B/s, want about 1 MB/s from the newest block", got)
+	// 续传：基线是断点字节，只算本轮真正跑出来的量。
+	var resumed speedAverage
+	resumed.Reset(now.Add(-2*time.Second), 20<<20)
+	if got, want := resumed.Rate(24<<20, now), float64(2<<20); got < want*0.99 || got > want*1.01 {
+		t.Fatalf("resumed rate = %.0f B/s, want about %.0f B/s", got, want)
 	}
 
-	// 真卡住：窗口里没有新字节，必须降到 0。
-	var stalled speedMeter
-	stalled.Add(1<<20, now.Add(-30*time.Second))
-	if got = stalled.Rate(now); got != 0 {
-		t.Fatalf("stalled meter = %.1f B/s, want 0", got)
+	// 起步不到 1 秒：分母按 1 秒兜底，不能拿几十毫秒算出几倍假峰值。
+	var fresh speedAverage
+	fresh.Reset(now.Add(-100*time.Millisecond), 0)
+	if got := fresh.Rate(2<<20, now); got > 2<<20 {
+		t.Fatalf("fresh rate = %.0f B/s, want capped by the 1s floor", got)
 	}
 
-	// 刚开始不到 1 秒：分母按 1 秒兜底，不能拿极短跨度算出夸张读数。
-	var fresh speedMeter
-	fresh.Add(2<<20, now.Add(-100*time.Millisecond))
-	if got = fresh.Rate(now); got > 2<<20 {
-		t.Fatalf("fresh meter = %.1f B/s, want capped by the 1s floor", got)
+	// 本轮没有新字节：直接 0，不除零。
+	var idle speedAverage
+	idle.Reset(now.Add(-10*time.Second), 5<<20)
+	if got := idle.Rate(5<<20, now); got != 0 {
+		t.Fatalf("idle rate = %.1f B/s, want 0", got)
 	}
 
-	// 空计数直接是 0，不除零。
-	var empty speedMeter
-	if got = empty.Rate(now); got != 0 {
-		t.Fatalf("empty meter = %.1f B/s, want 0", got)
+	// 没起算过也是 0。
+	var empty speedAverage
+	if got := empty.Rate(1<<20, now); got != 0 {
+		t.Fatalf("empty rate = %.1f B/s, want 0", got)
 	}
 }
 
