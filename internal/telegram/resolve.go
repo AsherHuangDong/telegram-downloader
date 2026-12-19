@@ -74,11 +74,11 @@ func (c *Client) ResolveMedia(ctx context.Context, chatID int64, messageID int) 
 		if !ok {
 			return nil, nil
 		}
-		// 和消息列表用同一套命名：有真实文件名就用真实的，没有就按类型 + 时间
-		// 生成可读名字，绝不把文档 ID 当文件名落盘。这样界面上看到的名字
-		// 和实际下载出来的文件名永远一致。
+		// 和消息列表用同一套命名：有真实文件名就用真实的；没有时先用消息文案，
+		// 连文案都没有才用 类型_消息ID。这样界面上看到的名字和实际落盘的文件名
+		// 永远一致，也不会出现一串文档 ID 或只有日期的名字。
 		if rawMedia, ok := m.GetMedia(); ok {
-			media.Name = prettyName(media.Name, rawMedia, media.Date, mimeOf(rawMedia))
+			media.Name = prettyName(media.Name, rawMedia, m.Message, m.ID, mimeOf(rawMedia))
 		}
 		return media, nil
 	}
