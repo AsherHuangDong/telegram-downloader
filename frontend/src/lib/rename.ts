@@ -91,3 +91,26 @@ export const batchRename = (
     }
     return full;
 };
+
+/**
+ * RANGE_PRESET 是「剧名1-2」这种「一个视频装第1到第2集」的整理规则：
+ * 名字末尾的「数字-数字」被当成集数区间，改写成「剧名 第1-2集」，
+ * 区间本身不动、不拆，也不碰扩展名。
+ *
+ * 匹配不上的（比如「剧名10-12 1080p」这种区间后面还有字的）保持原样，
+ * 免得把分辨率之类的数字误当成集数。
+ */
+export const RANGE_PRESET = {
+    find: "^(.*?)\\s*(\\d+)\\s*-\\s*(\\d+)$",
+    replace: "$1 第$2-$3集",
+};
+
+/** rangePresetOptions 把区间预设拼成一套完整的改名规则。 */
+export const rangePresetOptions = (): BatchRenameOptions => ({
+    find: RANGE_PRESET.find,
+    replace: RANGE_PRESET.replace,
+    template: "{name}",
+    start: 1,
+    pad: 2,
+    useRegex: true,
+});

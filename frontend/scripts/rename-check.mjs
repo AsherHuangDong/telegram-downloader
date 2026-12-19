@@ -1,6 +1,6 @@
 // 批量改名规则的断言脚本（Phase28）。
 // 运行：npm run check:rename —— 先用 tsc 把 src/lib/rename.ts 编译到 .cache，再跑这里的断言。
-import {batchRename, splitName, validateRegex} from "../.cache/rename.js";
+import {batchRename, rangePresetOptions, splitName, validateRegex} from "../.cache/rename.js";
 
 let failed = 0;
 const check = (label, got, want) => {
@@ -95,6 +95,15 @@ check(
     "有提示"
 );
 check("字面量里的括号不当正则", batchRename("a(1).mp4", 0, {...base, find: "(1)", replace: ""}), "a.mp4");
+
+console.log("集数区间预设（一个视频装第1到第2集）");
+const range = rangePresetOptions();
+check("剧名1-2", batchRename("剧名1-2.mp4", 0, range), "剧名 第1-2集.mp4");
+check("区间带空格", batchRename("剧名 3 - 4.mp4", 0, range), "剧名 第3-4集.mp4");
+check("两位集数", batchRename("某剧10-12.mkv", 0, range), "某剧 第10-12集.mkv");
+check("区间在中间不动", batchRename("剧名1-2 1080p.mp4", 0, range), "剧名1-2 1080p.mp4");
+check("没有区间不动", batchRename("花絮.mp4", 0, range), "花絮.mp4");
+check("纯数字不行", batchRename("2024.mp4", 0, range), "2024.mp4");
 
 console.log(failed === 0 ? "ALL PASS" : `${failed} FAILED`);
 process.exit(failed === 0 ? 0 : 1);

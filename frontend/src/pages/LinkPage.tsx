@@ -13,7 +13,7 @@ import type {
     MessageExportResult,
 } from "../api";
 import {errorMessage, formatSize} from "../utils";
-import {batchRename, validateRegex} from "../lib/rename";
+import {batchRename, rangePresetOptions, validateRegex} from "../lib/rename";
 
 type Section = "link" | "json" | "export";
 
@@ -183,6 +183,17 @@ function LinkSection({dir}: {dir: string}) {
 
     /** regexError 在勾了正则但写法不合法时提前拦下，不等到点「应用」。 */
     const regexError = useRegex ? validateRegex(findText) : "";
+
+    /** useRangePreset 一键套用「剧名1-2 → 剧名 第1-2集」的区间整理规则。 */
+    const useRangePreset = () => {
+        const preset = rangePresetOptions();
+        setUseRegex(true);
+        setFindText(preset.find);
+        setReplaceText(preset.replace);
+        setTemplate(preset.template);
+        setStartIndex(String(preset.start));
+        setPad(String(preset.pad));
+    };
 
     /** applyBatch 对已勾选的条目统一改名：先查找替换，再套模板（{name} {n} {ext}）。 */
     const applyBatch = () => {
@@ -427,6 +438,13 @@ function LinkSection({dir}: {dir: string}) {
                                     />
                                     查找用正则
                                 </label>
+                                <button
+                                    className="btn btn-ghost btn-sm"
+                                    title="把名字末尾的「1-2」当成第1到第2集，改写成「剧名 第1-2集」，区间不拆"
+                                    onClick={useRangePreset}
+                                >
+                                    按集数区间整理
+                                </button>
                             </div>
                             <div className="rename-row">
                                 <span className="rename-label">起始</span>
