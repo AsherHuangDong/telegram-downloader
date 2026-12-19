@@ -220,9 +220,8 @@ const (
 
 // Progress 实现 core/downloader.Progress 接口，并把进度回调给上层。
 //
-// 速度计算：记录每个文件上次采样的 (字节数, 时刻)，
-// 每次 OnDownload 用差值除以时间差得到瞬时速度。
-// 这样既不需要额外的定时器，也不会出现除零。
+// 速度计算交给 speedMeter：按 200ms 桶累加字节增量、取最近 5 秒平均。
+// 任务级速度用同一个口径把各文件速度相加，两处读数不会再打架。
 type Progress struct {
 	mu sync.Mutex
 
@@ -231,29 +230,19 @@ type Progress struct {
 
 	// states 记录每个文件的状态。
 	states map[string]*FileProgress
-	// lastSample 记录每个文件上次采样点，用于算速度。
-	lastSample map[string]sample
+	// meters 记录每个文件的速度桶。
+	meters map[string]*speedMeter
 	// elemToKey 把 Elem 映射到状态键。
 	elemToKey map[*Elem]string
 }
 
-type sample struct {
-	bytes int64
-	at    time.Time
-}
-
-// speedSampleWindow 是速度采样的最小间隔。
-//
-// 比这更近的回调只更新字节数、不重算速度，避免读数抖动。
-const speedSampleWindow = 250 * time.Millisecond
-
 // NewProgress 创建进度处理器。
 func NewProgress(onUpdate func(FileProgress)) *Progress {
 	return &Progress{
-		onUpdate:   onUpdate,
-		states:     make(map[string]*FileProgress),
-		lastSample: make(map[string]sample),
-		elemToKey:  make(map[*Elem]string),
+		onUpdate:  onUpdate,
+		states:    make(map[string]*FileProgress),
+		meters:    make(map[string]*speedMeter),
+		elemToKey: make(map[*Elem]string),
 	}
 }
 
@@ -281,7 +270,9 @@ func (p *Progress) OnAdd(elem downloader.Elem) {
 		}
 	}
 	p.elemToKey[e] = key
-	p.lastSample[key] = sample{bytes: e.Start, at: time.Now()}
+	meter := &speedMeter{}
+	meter.Reset(time.Now())
+	p.meters[key] = meter
 	state := *p.states[key]
 	p.mu.Unlock()
 
@@ -317,33 +308,28 @@ func (p *Progress) OnDownload(elem downloader.Elem, st downloader.ProgressState)
 	if downloaded < state.Downloaded {
 		downloaded = state.Downloaded
 	}
+	delta := downloaded - state.Downloaded
+	if delta < 0 {
+		delta = 0
+	}
 	state.Downloaded = downloaded
 	if st.Total > 0 {
 		state.Total = st.Total
 	}
 
-	// 计算速度：与上次采样的差值除以时间差。
+	// 速度：字节增量落进 200ms 桶，取最近 5 秒平均。
 	//
-	// 采样窗口 250ms + 指数平滑：分块回调可能几十毫秒一次，直接拿相邻两次
-	// 差值算速度会剧烈抖动（一会儿 80MB/s 一会儿 3MB/s），界面上就是
-	// 「数字乱跳、进度不跟手」。这里固定按窗口采样再做一次平滑，读数稳定。
+	// 分块回调可能几十毫秒一次、也可能三秒才落一块，按桶平均能同时兼顾
+	// 「不抖」和「不长时间停在旧读数」。
 	now := time.Now()
-	if prev, ok := p.lastSample[key]; ok {
-		if elapsed := now.Sub(prev.at); elapsed >= speedSampleWindow {
-			delta := downloaded - prev.bytes
-			if delta >= 0 {
-				inst := float64(delta) / elapsed.Seconds()
-				if state.Speed > 0 {
-					state.Speed = state.Speed*0.6 + inst*0.4
-				} else {
-					state.Speed = inst
-				}
-			}
-			p.lastSample[key] = sample{bytes: downloaded, at: now}
-		}
-	} else {
-		p.lastSample[key] = sample{bytes: downloaded, at: now}
+	meter := p.meters[key]
+	if meter == nil {
+		meter = &speedMeter{}
+		meter.Reset(now)
+		p.meters[key] = meter
 	}
+	meter.Add(delta, now)
+	state.Speed = meter.Rate(now)
 
 	// 计算 ETA。
 	if state.Speed > 0 && state.Total > state.Downloaded {

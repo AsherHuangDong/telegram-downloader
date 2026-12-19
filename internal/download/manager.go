@@ -155,67 +155,9 @@ type Task struct {
 	runDone chan struct{}
 	// lastProgress 最近一次收到文件进度的时刻，用于心跳时判断速度是否已经过期。
 	lastProgress time.Time
-	// speedSamples 是最近几秒的（累计字节, 时刻）采样，用于算窗口平均速度。
-	speedSamples []speedSample
-}
-
-// speedSample 是一次速度采样。
-type speedSample struct {
-	// Bytes 采样时刻的累计已下载字节。
-	Bytes int64
-	// At 采样时刻。
-	At time.Time
-}
-
-// maxSpeedSamples 是速度采样的保留条数上限（防止异常情况下无限增长）。
-const maxSpeedSamples = 256
-
-// sampleKeep 是速度采样保留的时间跨度，比速度窗口略长，保证窗口边缘始终有样点。
-const sampleKeep = 12 * time.Second
-
-// minSampleGap 是两次采样的最小间隔。
-//
-// 不限速时分块回调可能几十毫秒一次；不限制间隔会让窗口里的样点全挤在零点几秒
-// 内（跨度不足 1 秒就不报速度），界面上就会出现「下得飞快却显示 0 B/s」。
-const minSampleGap = 200 * time.Millisecond
-
-// speedWindow 是速度窗口长度。
-//
-// 取 10 秒是因为限速下载时一块可能要好几秒才落盘，窗口太短会只剩一个样点，
-// 那就只能显示 0 B/s（用户看到的「进度在走、速度却是 0」）。
-const speedWindow = 10 * time.Second
-
-// windowSpeed 用最近 speedWindow 内的字节增量算平均速度。
-//
-// 分子分母取同一段样点区间（最早样点 → 最新样点），读数才不会在两次落盘之间
-// 一秒一秒往下掉；真断流（6 秒没有新字节）直接归零。
-func windowSpeed(samples []speedSample, current int64, now time.Time) float64 {
-	if len(samples) == 0 {
-		return 0
-	}
-	// 最新样点都老过整个窗口，说明这段时间根本没有新字节落盘：直接归零，
-	// 别拿很久以前的样点算出一个「看起来还在跑」的读数。
-	if now.Sub(samples[len(samples)-1].At) > speedWindow {
-		return 0
-	}
-	base := samples[0]
-	for _, s := range samples {
-		if now.Sub(s.At) <= speedWindow {
-			base = s
-			break
-		}
-	}
-	span := now.Sub(base.At)
-	if span < time.Second {
-		return 0
-	}
-	// 用「当前累计字节」而不是最后一个样点：分片落盘之间会有几次不带字节增量的
-	// 回调，样点停在原地会让读数一秒一跳地掉到 0（用户看到的「在跑但速度是 0」）。
-	delta := current - base.Bytes
-	if delta <= 0 {
-		return 0
-	}
-	return float64(delta) / span.Seconds()
+	// meter 是任务级速度计，口径与文件级一致（200ms 桶、最近 5 秒平均），
+	// 保证「任务速度 = 各文件速度之和」在界面上对得上。
+	meter speedMeter
 }
 
 // Resolver 解析消息中的媒体信息。
@@ -342,9 +284,9 @@ func (m *Manager) monitorLoop() {
 				continue
 			}
 			snap := cloneTask(task)
-			// 速度按窗口平均算；真卡住时窗口里的字节不再增长，会自动滑到 0。
+			// 速度按同一套窗口口径重算一次：真卡住时桶里没有新字节，会自动落到 0。
 			if task.Status == TaskRunning {
-				snap.Speed = windowSpeed(task.speedSamples, task.DownloadedBytes, now)
+				snap.Speed = task.meter.Rate(now)
 				if snap.Speed <= 0 {
 					snap.ETA = -1
 					for i := range snap.Files {
@@ -571,6 +513,8 @@ func (m *Manager) runOnce(taskID string, runCtx context.Context) {
 	}
 	task.Status = TaskRunning
 	task.StartedAt = time.Now()
+	// 每轮开始清一次速度计：上一轮的桶不该算进这一轮的平均。
+	task.meter.Reset(task.StartedAt)
 	m.mu.Unlock()
 
 	if cancel != nil {
@@ -1786,32 +1730,16 @@ func (m *Manager) onFileProgress(taskID string, fp FileProgress) {
 		m.snapshotDownloaded[taskID][key] = fp.Downloaded
 	}
 
-	// 汇总速度：按最近几秒的字节增量算，而不是拿两次分块回调做差。
+	// 汇总速度：把这次的字节增量喂给任务速度计（200ms 桶、最近 5 秒平均）。
 	//
-	// 限速到 300 KB/s 时一个 1 MB 分块要 3 秒多才落盘，两次回调间隔本身就
-	// 很长；窗口平均能把「这 3 秒里下了 1 MB」如实折算成 300 KB/s，
-	// 不会因为分块没到就显示 0 B/s。
-	//
-	// 采样按时间而不是按次数：不限速时分块回调可能十几毫秒一次，只留固定条数
-	// 会把窗口压缩到不足 1 秒，算出来永远是 0（用户看到的「跑得飞快但速度是 0」）。
+	// 和文件级速度用同一套口径、同一段窗口，界面上「任务速度 ≈ 各文件速度之和」
+	// 才对得上；之前文件用 250ms 瞬时 EMA、任务用 10 秒累计窗口，出现过
+	// 「两个文件各 1.9 MB/s、合计只有 807 KB/s」这种自相矛盾的读数。
 	now := time.Now()
-	if len(task.speedSamples) == 0 || now.Sub(task.speedSamples[len(task.speedSamples)-1].At) >= minSampleGap {
-		task.speedSamples = append(task.speedSamples, speedSample{
-			Bytes: task.DownloadedBytes,
-			At:    now,
-		})
+	if delta := fp.Downloaded - previous; delta > 0 {
+		task.meter.Add(delta, now)
 	}
-	cut := 0
-	for cut < len(task.speedSamples) && now.Sub(task.speedSamples[cut].At) > sampleKeep {
-		cut++
-	}
-	if cut > 0 && cut < len(task.speedSamples) {
-		task.speedSamples = task.speedSamples[cut:]
-	}
-	if len(task.speedSamples) > maxSpeedSamples {
-		task.speedSamples = task.speedSamples[len(task.speedSamples)-maxSpeedSamples:]
-	}
-	task.Speed = windowSpeed(task.speedSamples, task.DownloadedBytes, now)
+	task.Speed = task.meter.Rate(now)
 
 	// 汇总 ETA：剩余字节 / 汇总速度。
 	if task.Speed > 0 && task.TotalBytes > task.DownloadedBytes {
@@ -2122,9 +2050,9 @@ func (m *Manager) restart(taskID string, items []ItemSpec) error {
 		// 重新累计字节，旧的采样必须清掉，否则增量会被判成 0。
 		m.snapshotDownloaded[taskID] = make(map[string]int64)
 		m.fileSpeed[taskID] = make(map[string]float64)
-		// 速度采样也要清：它记的是上一轮的累计字节，重启后累计值归零，
-		// 新旧样点一比就是负数，会被钳成 0 B/s，界面上一直显示 0 速度。
-		task.speedSamples = nil
+		// 速度计也要清：它记的是上一轮的累计字节，重启后累计值归零，
+		// 新旧一比就是负数，会被钳成 0 B/s，界面上一直显示 0 速度。
+		task.meter.Reset(time.Now())
 		task.lastProgress = time.Time{}
 		m.mu.Unlock()
 

@@ -85,34 +85,48 @@ func TestOnFileProgressKeepsChatScopedFileSnapshots(t *testing.T) {
 	}
 }
 
-// TestWindowSpeedAveragesAcrossChunks 验证限速下载时速度不会因为分块间隔长而掉到 0。
-func TestWindowSpeedAveragesAcrossChunks(t *testing.T) {
+// TestSpeedMeterAcrossChunks 验证限速下载时速度不会因为分块间隔长而掉到 0，
+// 且读数按「窗口内的字节 / 实际经过的时长」算，而不是拿瞬时两次回调做差。
+func TestSpeedMeterAcrossChunks(t *testing.T) {
 	now := time.Now()
+	var meter speedMeter
 
-	// 300 KB/s 限速、1 MB 分块：每 3.4 秒才落一块，两次回调之间的瞬时速率没有意义。
-	samples := []speedSample{
-		{Bytes: 6 << 20, At: now.Add(-7 * time.Second)},
-		{Bytes: 7 << 20, At: now.Add(-3400 * time.Millisecond)},
-		{Bytes: 8 << 20, At: now},
+	// 1 MB 分块、每 2 秒落一块：窗口里 3 块、实际跨度 4 秒 → 约 786 KB/s。
+	meter.Add(1<<20, now.Add(-4*time.Second))
+	meter.Add(1<<20, now.Add(-2*time.Second))
+	meter.Add(1<<20, now)
+	got := meter.Rate(now)
+	want := float64(3<<20) / 4
+	if got < want*0.9 || got > want*1.1 {
+		t.Fatalf("meter rate = %.0f B/s, want about %.0f B/s", got, want)
 	}
-	got := windowSpeed(samples, 8<<20, now)
-	want := float64(1<<20) / 3.4 // 约 308 KB/s
-	if got < want*0.85 || got > want*1.15 {
-		t.Fatalf("windowSpeed = %.0f B/s, want about %.0f B/s", got, want)
+
+	// 更早的块滑出窗口后不再计入，读数跟着「现在的速度」走。
+	var sliding speedMeter
+	sliding.Add(1<<20, now.Add(-20*time.Second))
+	sliding.Add(1<<20, now.Add(-1*time.Second))
+	if got = sliding.Rate(now); got < 0.9*float64(1<<20) || got > 1.1*float64(1<<20) {
+		t.Fatalf("sliding meter = %.0f B/s, want about 1 MB/s from the newest block", got)
 	}
 
 	// 真卡住：窗口里没有新字节，必须降到 0。
-	stalled := []speedSample{
-		{Bytes: 8 << 20, At: now.Add(-30 * time.Second)},
-		{Bytes: 8 << 20, At: now.Add(-10 * time.Second)},
-	}
-	if got = windowSpeed(stalled, 8<<20, now); got != 0 {
-		t.Fatalf("windowSpeed on stalled task = %.1f B/s, want 0", got)
+	var stalled speedMeter
+	stalled.Add(1<<20, now.Add(-30*time.Second))
+	if got = stalled.Rate(now); got != 0 {
+		t.Fatalf("stalled meter = %.1f B/s, want 0", got)
 	}
 
-	// 刚开始：跨度只有几百毫秒，不能拿它算出夸张读数。
-	if got = windowSpeed([]speedSample{{At: now.Add(-100 * time.Millisecond)}, {At: now}}, 0, now); got != 0 {
-		t.Fatalf("windowSpeed on fresh task = %.1f B/s, want 0", got)
+	// 刚开始不到 1 秒：分母按 1 秒兜底，不能拿极短跨度算出夸张读数。
+	var fresh speedMeter
+	fresh.Add(2<<20, now.Add(-100*time.Millisecond))
+	if got = fresh.Rate(now); got > 2<<20 {
+		t.Fatalf("fresh meter = %.1f B/s, want capped by the 1s floor", got)
+	}
+
+	// 空计数直接是 0，不除零。
+	var empty speedMeter
+	if got = empty.Rate(now); got != 0 {
+		t.Fatalf("empty meter = %.1f B/s, want 0", got)
 	}
 }
 
