@@ -708,6 +708,7 @@ function MessageRow({
     onRename,
     onLocate,
     onQuickDownload,
+    onSaveAs,
     onForward,
     onTag,
     onOpen,
@@ -725,6 +726,7 @@ function MessageRow({
     onRename: (messageId: number, name: string) => void;
     onLocate?: (msg: Message) => void;
     onQuickDownload?: (msgs: Message[]) => void;
+    onSaveAs?: (msg: Message) => void;
     onForward?: (msgs: Message[]) => void;
     onTag?: (tag: string) => void;
     onOpen: (msg: Message) => void;
@@ -949,11 +951,20 @@ function MessageRow({
                             title={
                                 multi
                                     ? `下载这条消息的全部 ${mediaMsgs.length} 个文件`
-                                    : "只下载这一个文件"
+                                    : "直接下到当前下载目录"
                             }
                             onClick={() => onQuickDownload?.(mediaMsgs)}
                         >
                             {downloading ? "…" : multi ? "全部下载" : "下载"}
+                        </button>
+                    )}
+                    {mediaMsgs.length === 1 && onSaveAs && (
+                        <button
+                            className="btn btn-ghost btn-xs"
+                            title="弹系统窗口挑目录和文件名再下载"
+                            onClick={() => onSaveAs(mediaMsgs[0])}
+                        >
+                            另存为
                         </button>
                     )}
                     {mediaMsgs.length > 0 && (
@@ -1045,7 +1056,7 @@ export function MessagePage({
         msgs: Message[];
         index: number;
     } | null>(null);
-    // 单文件下载不再自建表单：直接弹系统「另存为」，目录与文件名都在系统窗口里定。
+    // 单文件下载默认直接落到当前下载目录（不弹系统窗口），想要系统窗口用行内「另存为」。
     const listRef = useRef<HTMLDivElement | null>(null);
     const footRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -1575,9 +1586,13 @@ export function MessagePage({
             : `${trimmed}.${ext}`;
     };
 
-    /** saveOne 下载单个文件：弹系统「另存为」对话框选目录和文件名，再按该路径下载。
-     *  customName 优先于原始文件名，作为对话框里的默认名字。 */
-    const saveOne = async (msg: Message, customName = "") => {
+    /** saveOne 下载单个文件。
+     *
+     *  默认直接落到当前「下载目录」，用列表里显示的名字（改过就用改过的），
+     *  不再每次都弹系统「另存为」——单条下载、只勾一个文件、播放器里点下载
+     *  走的都是这一条，之前每点一次都要在文件管理器里点两下才能开始下。
+     *  askPath 为 true 时才弹系统另存为（行内「另存为…」用）。 */
+    const saveOne = async (msg: Message, customName = "", askPath = false) => {
         const media = msg.media;
         if (!media) {
             return;
@@ -1587,6 +1602,29 @@ export function MessagePage({
         try {
             const preferred =
                 withExt(customName, media.ext) || media.name;
+            if (!askPath) {
+                const targetDir = dir || defaultDir;
+                if (!targetDir) {
+                    setError("请先选择下载目录");
+                    return;
+                }
+                await onStartDownload(targetDir, [
+                    {
+                        chatId: chat.id,
+                        chatName: chat.title,
+                        messageId: msg.id,
+                        originalName: media.name,
+                        customName:
+                            preferred && preferred !== media.name
+                                ? preferred
+                                : "",
+                        caption: msg.text ?? "",
+                    } as ItemSpec,
+                ]);
+                setNote(`已加入下载队列：${preferred}`);
+                setSelection({});
+                return;
+            }
             const target = await dialogs.saveFile(
                 "保存文件",
                 dir || defaultDir,
@@ -1624,19 +1662,10 @@ export function MessagePage({
             setError("请至少选择一个文件");
             return;
         }
-        // 只选了一个文件：走和单条下载一样的系统「另存为」。
-        if (selected.length === 1) {
-            const one = selected[0];
-            const msg = sourceMsgs.find((m) => m.id === one.messageId);
-            if (msg && msg.media) {
-                await saveOne(msg, one.customName);
-                return;
-            }
-        }
-        // 批量：用默认下载目录 + 原始文件名。
-        const targetDir = defaultDir || dir;
+        // 勾了一个也走批量这条路：直接落到当前目录，不弹系统另存为。
+        const targetDir = dir || defaultDir;
         if (!targetDir) {
-            setError("请先在设置里指定默认下载目录");
+            setError("请先选择下载目录");
             return;
         }
 
@@ -1661,7 +1690,7 @@ export function MessagePage({
     };
 
     /** quickDownload 只下这一行的内容（单条或整个相册），不用先勾选再点右下角。
-     *  单个文件：弹系统「另存为」；多个文件（相册）：默认目录 + 原始文件名。 */
+     *  单个文件：直接落到当前下载目录；多个文件（相册）：同样目录 + 原始文件名。 */
     const quickDownload = async (msgs: Message[]) => {
         const items = msgs.filter((m) => m.media);
         if (items.length === 0) {
@@ -1671,9 +1700,9 @@ export function MessagePage({
             await saveOne(items[0], selection[items[0].id]?.customName ?? "");
             return;
         }
-        const targetDir = defaultDir || dir;
+        const targetDir = dir || defaultDir;
         if (!targetDir) {
-            setError("请先在设置里指定默认下载目录");
+            setError("请先选择下载目录");
             return;
         }
         setQuickKey(String(msgs[0].id));
@@ -2015,6 +2044,9 @@ export function MessagePage({
                         onRename={rename}
                         onLocate={searching ? locate : undefined}
                         onQuickDownload={quickDownload}
+                        onSaveAs={(msg) =>
+                            saveOne(msg, selection[msg.id]?.customName ?? "", true)
+                        }
                         onForward={setForwardMsgs}
                         onTag={searchTag}
                         onOpen={openMedia}

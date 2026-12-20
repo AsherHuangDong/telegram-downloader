@@ -2,6 +2,8 @@ package download
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,6 +27,11 @@ import (
 type PartialRecord struct {
 	// ID 记录 ID。
 	ID int64 `json:"id"`
+	// TaskID 这条断点属于哪个任务。
+	//
+	// 重启后要按任务还原任务卡：以前只按「会话 + 目录」分组，同一个频道里
+	// 分别下的几个文件重启后会被合并成一张卡，用户看到「任务自己合并了」。
+	TaskID string `json:"taskId"`
 	// ChatID 所属会话 ID。
 	ChatID int64 `json:"chatId"`
 	// ChatName 会话名称。
@@ -1157,6 +1164,7 @@ func (m *Manager) fileThreads(size int64) int {
 func (m *Manager) partialOf(e *Elem, bytes int64) PartialRecord {
 	return PartialRecord{
 		ID:        e.PartialID,
+		TaskID:    e.TaskID,
 		ChatID:    e.ChatID,
 		ChatName:  e.ChatName,
 		MessageID: e.MessageID,
@@ -1235,10 +1243,9 @@ func (m *Manager) markActive(tmpPath string, active bool) {
 
 // RestoreResumable 把磁盘上还留着的断点还原成「已暂停」的任务卡，返回还原的任务数。
 //
-// 以前断点只在任务页底部单列一块「可续传」，重开客户端要一个个点「继续下载」。
-// 现在启动时直接还原成正常任务卡（状态 paused、进度用 .tmp 已落盘的字节），
-// 于是「全部继续」一条命令就能把所有没下完的接着下。
-// 按「会话 + 目录」分组，同一个会话的断点落在一张卡里，避免几十张单文件卡。
+// 保持「一个任务一张卡」：断点里记着它属于哪个任务（TaskID），按任务 ID 分组还原，
+// 同一个频道里分别下的几个文件重启后不会再被合并成一张卡。
+// 老版本留下的断点没有 TaskID，只能退回「会话 + 目录」分组，避免几十张单文件卡。
 func (m *Manager) RestoreResumable() int {
 	if m.partials == nil {
 		return 0
@@ -1250,13 +1257,19 @@ func (m *Manager) RestoreResumable() int {
 
 	groups := make(map[string][]PartialRecord)
 	order := make([]string, 0, len(recs))
+	// legacy 标记该组是否是「没有任务 ID」的老断点：这类组沿用旧的分组方式。
+	legacy := make(map[string]bool)
 	for _, rec := range recs {
 		if info, statErr := os.Stat(rec.TmpPath); statErr != nil || info.IsDir() {
 			// 临时文件早就没了，这条断点没有续传价值，顺手清掉。
 			_ = m.partials.DeletePartial(context.Background(), rec.ID)
 			continue
 		}
-		key := strconv.FormatInt(rec.ChatID, 10) + "|" + rec.Dir
+		key := rec.TaskID
+		if key == "" {
+			key = "legacy|" + strconv.FormatInt(rec.ChatID, 10) + "|" + rec.Dir
+			legacy[key] = true
+		}
 		if _, ok := groups[key]; !ok {
 			order = append(order, key)
 		}
@@ -1267,7 +1280,12 @@ func (m *Manager) RestoreResumable() int {
 	m.mu.Lock()
 	for _, key := range order {
 		list := groups[key]
-		id := "resume-" + strings.NewReplacer("|", "-", ":", "", "\\", "-", "/", "-").Replace(key)
+		// 还原出来的任务 ID 要稳定：第一次按原任务 ID 生成短哈希，
+		// 之后断点里存的就是这个 ID，重启时原样沿用，不会每次重启都换一个名字。
+		id := key
+		if legacy[key] || !strings.HasPrefix(key, "resume-") {
+			id = "resume-" + shortHash(key)
+		}
 		if _, exists := m.tasks[id]; exists {
 			continue
 		}
@@ -1318,6 +1336,12 @@ func (m *Manager) RestoreResumable() int {
 		m.notifyWithFile(task, nil)
 	}
 	return len(restored)
+}
+
+// shortHash 把一组断点的键压成短哈希，用作还原任务卡的 ID。
+func shortHash(s string) string {
+	sum := sha1.Sum([]byte(s))
+	return hex.EncodeToString(sum[:5])
 }
 
 // ListPartials 返回可续传的断点列表，临时文件已丢失的记录会被过滤。

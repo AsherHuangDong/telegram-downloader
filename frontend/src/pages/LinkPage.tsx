@@ -17,10 +17,30 @@ import {batchRename, rangePresetOptions, validateRegex} from "../lib/rename";
 
 type Section = "link" | "json" | "export";
 
+/** 本页记住的下载目录：可以直接打字，也可以浏览选择，下次打开还在。 */
+const DIR_KEY = "td.link.dir";
+
 export function LinkPage({defaultDir}: {defaultDir: string}) {
     const [section, setSection] = useState<Section>("link");
     // 三个入口共用一个目录：用户一般就是往同一个地方下。
-    const [dir, setDir] = useState(defaultDir);
+    // 优先用上次在这里填的目录，其次才是设置页的默认目录。
+    const [dir, setDir] = useState(() => {
+        try {
+            return localStorage.getItem(DIR_KEY) || defaultDir;
+        } catch {
+            return defaultDir;
+        }
+    });
+
+    useEffect(() => {
+        if (dir) {
+            try {
+                localStorage.setItem(DIR_KEY, dir);
+            } catch {
+                // 隐私模式下写不了，用内存里的就够。
+            }
+        }
+    }, [dir]);
 
     useEffect(() => {
         if (defaultDir && !dir) {
@@ -75,7 +95,8 @@ export function LinkPage({defaultDir}: {defaultDir: string}) {
                     className="input dir-path"
                     value={dir}
                     onChange={(e) => setDir(e.target.value)}
-                    placeholder="D:\\downloads"
+                    placeholder="D:\\downloads（可直接输入路径，单条和批量都下到这里）"
+                    title="可以直接输入路径，也可以点「浏览…」选目录；单条下载和批量下载都不会再弹系统窗口"
                 />
                 <button className="btn btn-ghost" onClick={pickDir}>
                     浏览…

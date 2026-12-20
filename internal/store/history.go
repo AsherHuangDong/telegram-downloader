@@ -141,8 +141,14 @@ CREATE INDEX IF NOT EXISTS idx_partial_updated_at ON download_partial (updated_a
 		return errors.Wrap(err, "create partial index")
 	}
 
+	// v3：断点记录带上所属任务 ID。重启后按任务还原任务卡，
+	// 同一个会话里分别下载的文件不会再被合并成一张卡。
+	if err := h.ensureColumn(ctx, "download_partial", "task_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return errors.Wrap(err, "add download_partial.task_id")
+	}
+
 	// 记录迁移版本（幂等：主键冲突即视为已执行）。
-	for _, version := range []int{1, 2} {
+	for _, version := range []int{1, 2, 3} {
 		if _, err := h.db.ExecContext(ctx,
 			`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
 			version, time.Now().UTC().Format(time.RFC3339),
@@ -152,6 +158,43 @@ CREATE INDEX IF NOT EXISTS idx_partial_updated_at ON download_partial (updated_a
 	}
 
 	return nil
+}
+
+// ensureColumn 给已有表补一列（SQLite 的 ALTER TABLE ADD COLUMN 不能重复执行，
+// 所以先查 PRAGMA table_info 判断）。用于老库平滑升级，不需要用户删数据目录。
+func (h *History) ensureColumn(ctx context.Context, table, column, decl string) error {
+	rows, err := h.db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			ctype     string
+			notNull   int
+			dfltValue any
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dfltValue, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == column {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if found {
+		return nil
+	}
+	_, err = h.db.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+column+` `+decl)
+	return err
 }
 
 // Append 写入一条下载历史。

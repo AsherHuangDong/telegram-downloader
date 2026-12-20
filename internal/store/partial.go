@@ -15,6 +15,8 @@ import (
 type PartialRecord struct {
 	// ID 自增主键。
 	ID int64 `json:"id"`
+	// TaskID 这条断点所属的任务 ID（重启后按任务还原任务卡，避免不同任务被合并）。
+	TaskID string `json:"taskId"`
 	// ChatID 所属会话 ID。
 	ChatID int64 `json:"chatId"`
 	// ChatName 会话名称。
@@ -48,8 +50,8 @@ func (h *History) SavePartial(ctx context.Context, rec PartialRecord) (int64, er
 
 	res, err := h.db.ExecContext(ctx, `
 INSERT INTO download_partial
-    (chat_id, chat_name, message_id, file_name, save_name, dir, tmp_path, size, bytes, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    (chat_id, chat_name, message_id, file_name, save_name, dir, tmp_path, size, bytes, updated_at, task_id)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(tmp_path) DO UPDATE SET
     chat_id    = excluded.chat_id,
     chat_name  = excluded.chat_name,
@@ -59,10 +61,11 @@ ON CONFLICT(tmp_path) DO UPDATE SET
     dir        = excluded.dir,
     size       = excluded.size,
     bytes      = excluded.bytes,
-    updated_at = excluded.updated_at`,
+    updated_at = excluded.updated_at,
+    task_id    = excluded.task_id`,
 		rec.ChatID, rec.ChatName, rec.MessageID, rec.FileName, rec.SaveName,
 		rec.Dir, rec.TmpPath, rec.Size, rec.Bytes,
-		rec.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		rec.UpdatedAt.UTC().Format(time.RFC3339Nano), rec.TaskID,
 	)
 	if err != nil {
 		return 0, errors.Wrap(err, "save partial")
@@ -80,7 +83,7 @@ ON CONFLICT(tmp_path) DO UPDATE SET
 // ListPartials 返回全部断点记录（最近更新的在前）。
 func (h *History) ListPartials(ctx context.Context) ([]PartialRecord, error) {
 	rows, err := h.db.QueryContext(ctx, `
-SELECT id, chat_id, chat_name, message_id, file_name, save_name, dir, tmp_path, size, bytes, updated_at
+SELECT id, chat_id, chat_name, message_id, file_name, save_name, dir, tmp_path, size, bytes, updated_at, task_id
 FROM download_partial
 ORDER BY updated_at DESC`)
 	if err != nil {
@@ -96,7 +99,7 @@ ORDER BY updated_at DESC`)
 		)
 		if err = rows.Scan(&rec.ID, &rec.ChatID, &rec.ChatName, &rec.MessageID,
 			&rec.FileName, &rec.SaveName, &rec.Dir, &rec.TmpPath,
-			&rec.Size, &rec.Bytes, &updatedAt); err != nil {
+			&rec.Size, &rec.Bytes, &updatedAt, &rec.TaskID); err != nil {
 			return nil, errors.Wrap(err, "scan partial")
 		}
 		if rec.UpdatedAt, err = time.Parse(time.RFC3339Nano, updatedAt); err != nil {

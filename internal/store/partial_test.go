@@ -18,7 +18,7 @@ func TestSavePartialUpsertsByTmpPath(t *testing.T) {
 		ChatID: 1, ChatName: "测试会话", MessageID: 42,
 		FileName: "a.bin", SaveName: "a.bin",
 		Dir: `D:\dl`, TmpPath: `D:\dl\a.bin.tmp`,
-		Size: 1000, Bytes: 200,
+		Size: 1000, Bytes: 200, TaskID: "task-abc",
 	}
 	id, err := h.SavePartial(ctx, rec)
 	if err != nil {
@@ -50,6 +50,10 @@ func TestSavePartialUpsertsByTmpPath(t *testing.T) {
 	}
 	if list[0].ChatName != "测试会话" || list[0].MessageID != 42 {
 		t.Fatalf("记录内容错误: %+v", list[0])
+	}
+	// 任务 ID 要能存住：重启后靠它把断点还原回各自的任务卡。
+	if list[0].TaskID != "task-abc" {
+		t.Fatalf("task_id = %q, want task-abc", list[0].TaskID)
 	}
 
 	if err = h.DeletePartialByTmp(ctx, rec.TmpPath); err != nil {

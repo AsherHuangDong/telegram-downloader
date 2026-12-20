@@ -20,6 +20,7 @@ type partialAdapter struct {
 func (p *partialAdapter) SavePartial(ctx context.Context, rec download.PartialRecord) (int64, error) {
 	return p.history.SavePartial(ctx, store.PartialRecord{
 		ID:        rec.ID,
+		TaskID:    rec.TaskID,
 		ChatID:    rec.ChatID,
 		ChatName:  rec.ChatName,
 		MessageID: rec.MessageID,
@@ -43,6 +44,7 @@ func (p *partialAdapter) ListPartials(ctx context.Context) ([]download.PartialRe
 	for _, rec := range recs {
 		res = append(res, download.PartialRecord{
 			ID:        rec.ID,
+			TaskID:    rec.TaskID,
 			ChatID:    rec.ChatID,
 			ChatName:  rec.ChatName,
 			MessageID: rec.MessageID,

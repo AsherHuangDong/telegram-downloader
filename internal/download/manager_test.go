@@ -605,3 +605,49 @@ func TestDrainRetryQueueKeepsQueueWhilePaused(t *testing.T) {
 		t.Fatalf("retryQueue = %d, want kept for the newer run", got)
 	}
 }
+
+// TestRestoreResumableKeepsTasksSeparate 验证重启后按任务 ID 还原任务卡：
+// 同一个会话、同一个目录里分别下的两个文件，不能因为重启就被合并成一张卡。
+func TestRestoreResumableKeepsTasksSeparate(t *testing.T) {
+	dir := t.TempDir()
+	tmp := func(name string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write tmp: %v", err)
+		}
+		return path
+	}
+	store := &memPartials{recs: []PartialRecord{
+		{ID: 1, TaskID: "task-a", ChatID: 10, ChatName: "A", MessageID: 100, FileName: "a.mp4", Dir: "C:/dl", TmpPath: tmp("1.tmp"), Bytes: 5, Size: 10},
+		{ID: 2, TaskID: "task-b", ChatID: 10, ChatName: "A", MessageID: 101, FileName: "b.mp4", Dir: "C:/dl", TmpPath: tmp("2.tmp"), Bytes: 5, Size: 10},
+		{ID: 3, TaskID: "task-a", ChatID: 10, ChatName: "A", MessageID: 102, FileName: "c.mp4", Dir: "C:/dl", TmpPath: tmp("3.tmp"), Bytes: 5, Size: 10},
+	}}
+	m := NewManager(Options{Partial: store})
+
+	if got := m.RestoreResumable(); got != 2 {
+		t.Fatalf("RestoreResumable = %d, want 2 cards (one per task)", got)
+	}
+	sizes := map[int]int{}
+	for _, task := range m.List() {
+		if task.Status != TaskPaused {
+			t.Fatalf("task %s status = %s, want paused", task.ID, task.Status)
+		}
+		sizes[len(task.Items)]++
+	}
+	if sizes[2] != 1 || sizes[1] != 1 {
+		t.Fatalf("card sizes = %v, want one 2-file card and one 1-file card", sizes)
+	}
+
+	// 再跑一次不能生成重复的卡，ID 也要稳定。
+	before := len(m.List())
+	ids := map[string]bool{}
+	for _, task := range m.List() {
+		ids[task.ID] = true
+	}
+	if got := m.RestoreResumable(); got != 0 || len(m.List()) != before {
+		t.Fatalf("second RestoreResumable = %d, cards = %d, want 0 / %d", got, len(m.List()), before)
+	}
+	if !ids["resume-"+shortHash("task-a")] {
+		t.Fatalf("restored ids = %v, want a stable resume-<hash> id", ids)
+	}
+}

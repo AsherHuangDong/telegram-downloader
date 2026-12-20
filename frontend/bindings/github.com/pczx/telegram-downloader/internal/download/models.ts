@@ -113,6 +113,14 @@ export interface PartialRecord {
     "id": number;
 
     /**
+     * TaskID 这条断点属于哪个任务。
+     * 
+     * 重启后要按任务还原任务卡：以前只按「会话 + 目录」分组，同一个频道里
+     * 分别下的几个文件重启后会被合并成一张卡，用户看到「任务自己合并了」。
+     */
+    "taskId": string;
+
+    /**
      * ChatID 所属会话 ID。
      */
     "chatId": number;
