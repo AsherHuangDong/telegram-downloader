@@ -118,6 +118,14 @@ func (s *DownloadService) RetryFile(taskID string, chatID int64, messageID int) 
 	return nil
 }
 
+// ResumeUnfinished 继续任务里所有没下完的条目（失败 / 已取消 / 已暂停）。
+func (s *DownloadService) ResumeUnfinished(taskID string) *ErrorPayload {
+	if err := s.manager.ResumeUnfinished(context.Background(), taskID); err != nil {
+		return ptr(Failure(err))
+	}
+	return nil
+}
+
 // ClearFinished 清理所有已结束的任务，返回清理数量。
 func (s *DownloadService) ClearFinished() int {
 	return s.manager.ClearFinished()

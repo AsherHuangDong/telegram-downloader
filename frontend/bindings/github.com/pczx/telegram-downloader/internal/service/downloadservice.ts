@@ -103,6 +103,13 @@ export function ResumeTask(taskID: string): $CancellablePromise<$models.ErrorPay
 }
 
 /**
+ * ResumeUnfinished 继续任务里所有没下完的条目（失败 / 已取消 / 已暂停）。
+ */
+export function ResumeUnfinished(taskID: string): $CancellablePromise<$models.ErrorPayload | null> {
+    return $Call.ByID(2506418536, taskID);
+}
+
+/**
  * RetryFailed 在当前任务卡里重试失败的条目（不新建任务）。
  */
 export function RetryFailed(taskID: string): $CancellablePromise<$models.ErrorPayload | null> {

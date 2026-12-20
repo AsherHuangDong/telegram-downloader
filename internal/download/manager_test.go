@@ -430,3 +430,178 @@ func TestRetryFileFindsItemAfterSingleRetry(t *testing.T) {
 		t.Fatalf("RetryFile on the other failed file: %v", err)
 	}
 }
+
+// TestFinishIgnoresSupersededRun 验证旧一轮迟到的收尾不会改任务状态。
+//
+// 之前「暂停后马上点重试」时，旧一轮会以「已取消」收尾把新任务打回已取消，
+// 界面上看起来就是「点重试反而把任务取消了」。现在每轮带序号，旧序号一律作废。
+func TestFinishIgnoresSupersededRun(t *testing.T) {
+	m := NewManager(Options{})
+	const id = "task-seq"
+	done := make(chan struct{})
+	close(done)
+	m.tasks[id] = &Task{
+		ID:      id,
+		Status:  TaskRunning,
+		runSeq:  5,
+		runDone: done,
+		Files:   []FileProgress{{ChatID: 1, MessageID: 10, Status: StatusPending}},
+		Items:   []ItemSpec{{ChatID: 1, MessageID: 10, OriginalName: "a.jpg"}},
+	}
+
+	m.finish(id, 4, TaskCanceled, "下载已取消")
+	if got := m.tasks[id].Status; got != TaskRunning {
+		t.Fatalf("status after stale finish = %s, want running (stale run must be ignored)", got)
+	}
+
+	// 旧一轮的 pending 结算也不能把行改成已取消。
+	m.settlePending(id, 4, StatusCanceled, "下载已取消")
+	if got := m.tasks[id].Files[0].Status; got != StatusPending {
+		t.Fatalf("row status after stale settle = %s, want pending", got)
+	}
+
+	// 旧一轮的进度上报同样丢弃。
+	m.emitFile(id, 4, FileProgress{ChatID: 1, MessageID: 10, Status: StatusCanceled})
+	if got := m.tasks[id].Files[0].Status; got != StatusPending {
+		t.Fatalf("row status after stale progress = %s, want pending", got)
+	}
+
+	// 当前这一轮的收尾照常生效。
+	m.finish(id, 5, TaskFailed, "下载失败")
+	if got := m.tasks[id].Status; got != TaskFailed {
+		t.Fatalf("status after current finish = %s, want failed", got)
+	}
+}
+
+// TestRestartInvalidatesPreviousRun 验证 restart 会立刻作废上一轮序号，
+// 这样即便旧一轮还卡在网络读里，它的「已取消 / 已暂停」也落不到任务卡上。
+func TestRestartInvalidatesPreviousRun(t *testing.T) {
+	m := NewManager(Options{})
+	const id = "task-restart-seq"
+	prevDone := make(chan struct{})
+	m.tasks[id] = &Task{
+		ID:      id,
+		Dir:     t.TempDir(),
+		Status:  TaskPaused,
+		runSeq:  2,
+		runDone: prevDone,
+		pausing: true,
+		Items:   []ItemSpec{{ChatID: 1, MessageID: 10, OriginalName: "a.jpg"}},
+		Files:   []FileProgress{{ChatID: 1, MessageID: 10, Status: StatusPaused}},
+	}
+	m.order = []string{id}
+
+	if err := m.RetryFile(context.Background(), id, 1, 10); err != nil {
+		t.Fatalf("RetryFile on paused task: %v", err)
+	}
+	if got := m.tasks[id].runSeq; got <= 2 {
+		t.Fatalf("runSeq = %d, want > 2 (previous run must be invalidated)", got)
+	}
+	// 旧一轮这时再收尾，不能把刚拉起来的任务改回已取消。
+	m.finish(id, 2, TaskCanceled, "下载已取消")
+	if got := m.tasks[id].Status; got == TaskCanceled {
+		t.Fatal("stale run cancelled the task that was just restarted")
+	}
+	close(prevDone)
+}
+
+// TestResumeUnfinishedPicksEveryUnfinishedRow 验证兜底入口：
+// 任务停在「已取消」时，只要还有没下完的行（失败/取消/暂停），都能带断点接着下。
+func TestResumeUnfinishedPicksEveryUnfinishedRow(t *testing.T) {
+	m := NewManager(Options{})
+	const id = "task-unfinished"
+	done := make(chan struct{})
+	close(done)
+	m.tasks[id] = &Task{
+		ID:      id,
+		Dir:     t.TempDir(),
+		Status:  TaskCanceled,
+		runDone: done,
+		Items: []ItemSpec{
+			{ChatID: 1, MessageID: 10, OriginalName: "a.jpg"},
+			{ChatID: 1, MessageID: 11, OriginalName: "b.jpg"},
+			{ChatID: 1, MessageID: 12, OriginalName: "c.jpg"},
+			{ChatID: 1, MessageID: 13, OriginalName: "d.jpg"},
+		},
+		Files: []FileProgress{
+			{ChatID: 1, MessageID: 10, Status: StatusCompleted},
+			{ChatID: 1, MessageID: 11, Status: StatusCanceled},
+			{ChatID: 1, MessageID: 12, Status: StatusFailed},
+			{ChatID: 1, MessageID: 13, Status: StatusPaused},
+		},
+	}
+	m.order = []string{id}
+
+	if err := m.ResumeUnfinished(context.Background(), id); err != nil {
+		t.Fatalf("ResumeUnfinished: %v", err)
+	}
+	if got := m.tasks[id].Status; got != TaskRunning {
+		t.Fatalf("status = %s, want running", got)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		task := m.tasks[id]
+		if len(task.runItems) == 3 {
+			done := map[int]bool{}
+			for _, it := range task.runItems {
+				done[it.MessageID] = true
+			}
+			for _, want := range []int{11, 12, 13} {
+				if !done[want] {
+					t.Fatalf("runItems = %+v, want message %d included", task.runItems, want)
+				}
+			}
+			if done[10] {
+				t.Fatalf("completed file was re-queued: %+v", task.runItems)
+			}
+			if len(task.Items) != 4 {
+				t.Fatalf("items = %+v, want the whole batch kept", task.Items)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("unfinished rows were not queued: %+v", m.tasks[id])
+}
+
+// TestResumeUnfinishedRejectsAllCompleted 验证全部下完时给明确提示，而不是白跑一轮。
+func TestResumeUnfinishedRejectsAllCompleted(t *testing.T) {
+	m := NewManager(Options{})
+	const id = "task-alldone"
+	m.tasks[id] = &Task{
+		ID:     id,
+		Status: TaskCompleted,
+		Items:  []ItemSpec{{ChatID: 1, MessageID: 10}},
+		Files:  []FileProgress{{ChatID: 1, MessageID: 10, Status: StatusCompleted}},
+	}
+	if err := m.ResumeUnfinished(context.Background(), id); err == nil {
+		t.Fatal("ResumeUnfinished on a finished task: want error")
+	}
+}
+
+// TestDrainRetryQueueKeepsQueueWhilePaused 验证暂停时不会把排队中的重试条目吞掉，
+// 继续之后这些点击过「重试」的文件还能接着跑。
+func TestDrainRetryQueueKeepsQueueWhilePaused(t *testing.T) {
+	m := NewManager(Options{})
+	const id = "task-queue-paused"
+	m.tasks[id] = &Task{
+		ID:         id,
+		Dir:        t.TempDir(),
+		Status:     TaskPaused,
+		runSeq:     3,
+		pausing:    true,
+		retryQueue: []ItemSpec{{ChatID: 1, MessageID: 11, OriginalName: "b.jpg"}},
+		Items:      []ItemSpec{{ChatID: 1, MessageID: 11, OriginalName: "b.jpg"}},
+	}
+	m.drainRetryQueue(id, 3)
+	if got := len(m.tasks[id].retryQueue); got != 1 {
+		t.Fatalf("retryQueue = %d, want the queued retry kept while paused", got)
+	}
+
+	// 旧一轮收尾时不接管队列，交给新一轮处理。
+	m.tasks[id].Status = TaskFailed
+	m.drainRetryQueue(id, 2)
+	if got := len(m.tasks[id].retryQueue); got != 1 {
+		t.Fatalf("retryQueue = %d, want kept for the newer run", got)
+	}
+}

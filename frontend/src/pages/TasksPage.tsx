@@ -186,6 +186,27 @@ export function TasksPage({
         }
     };
 
+    // 继续任务里所有没下完的文件。
+    //
+    // 这是兜底入口：不管任务卡停在「失败」还是「已取消」，只要还有没下完的行，
+    // 点它就从磁盘断点接着下，不用重新挑文件。之前任务被打成「已取消」后，
+    // 行内按钮只认「失败」，界面上就再也找不到继续的办法了。
+    const resumeUnfinished = async (taskId: string) => {
+        delete lastKnown.current[taskId];
+        setOverride([taskId], "running");
+        try {
+            await downloads.resumeUnfinished(taskId);
+            onRefresh();
+        } catch (err) {
+            setOverrides((prev) => {
+                const next = {...prev};
+                delete next[taskId];
+                return next;
+            });
+            setError(errorMessage(err));
+        }
+    };
+
     const retryFailed = async (taskId: string) => {
         // 原地重试：还是这张卡，状态先乐观切回「下载中」，进度从 0 重新累计，
         // 记住的旧百分比要清掉，否则会显示上一轮失败前的进度。
@@ -338,6 +359,10 @@ export function TasksPage({
                             : task.files ?? [];
                     // 单文件任务把文件名提到任务行上，避免同一状态出现两次。
                     const single = files.length === 1 ? files[0] : null;
+                    // 还没下完的行：失败、已取消、已暂停都算，继续时都能接着下。
+                    const unfinished = files.filter(
+                        (f) => f.status !== "completed"
+                    ).length;
                     const title = single
                         ? single.name
                         : files.length > 0
@@ -389,12 +414,20 @@ export function TasksPage({
                                             取消
                                         </button>
                                     )}
-                                    {!running && !paused && task.failed > 0 && (
+                                    {!running && !paused && unfinished > 0 && (
                                         <button
                                             className="btn btn-primary btn-sm"
+                                            onClick={() => resumeUnfinished(task.id)}
+                                        >
+                                            继续未完成
+                                        </button>
+                                    )}
+                                    {!running && !paused && task.failed > 0 && (
+                                        <button
+                                            className="btn btn-ghost btn-sm"
                                             onClick={() => retryFailed(task.id)}
                                         >
-                                            重试失败项
+                                            只重试失败项
                                         </button>
                                     )}
                                     {!running && !paused && (
@@ -476,6 +509,12 @@ export function TasksPage({
                                             file.status === "downloading";
                                         const fileFailed =
                                             file.status === "failed";
+                                        // 失败、已取消、已暂停的行都能单独继续：
+                                        // 任务被意外打断时，用户至少能一行一行接着下。
+                                        const fileResumable =
+                                            fileFailed ||
+                                            file.status === "canceled" ||
+                                            file.status === "paused";
 
                                         return (
                                             <div
@@ -493,7 +532,7 @@ export function TasksPage({
                                                     >
                                                         <span>{file.name}</span>
                                                     </div>
-                                                    {file.status === "failed" && (
+                                                    {fileResumable && (
                                                         <div className="task-actions">
                                                             <button
                                                                 className="btn btn-ghost btn-sm"
@@ -521,8 +560,10 @@ export function TasksPage({
                                                                         file.messageId
                                                                     )
                                                                 ]
-                                                                    ? "重试中…"
-                                                                    : "重试此文件"}
+                                                                    ? "处理中…"
+                                                                    : fileFailed
+                                                                    ? "重试此文件"
+                                                                    : "继续此文件"}
                                                             </button>
                                                         </div>
                                                     )}

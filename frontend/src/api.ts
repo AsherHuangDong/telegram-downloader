@@ -257,6 +257,8 @@ export const downloads = {
         unwrapVoid(await DownloadService.DiscardPartial(id)),
     retryFailed: async (taskId: string) =>
         unwrapVoid(await DownloadService.RetryFailed(taskId)),
+    resumeUnfinished: async (taskId: string) =>
+        unwrapVoid(await DownloadService.ResumeUnfinished(taskId)),
     retryFile: async (taskId: string, chatId: number, messageId: number) =>
         unwrapVoid(await DownloadService.RetryFile(taskId, chatId, messageId)),
     clearFinished: async (): Promise<number> =>
