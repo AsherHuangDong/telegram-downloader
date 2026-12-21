@@ -60,7 +60,14 @@ ON CONFLICT(tmp_path) DO UPDATE SET
     save_name  = excluded.save_name,
     dir        = excluded.dir,
     size       = excluded.size,
-    bytes      = excluded.bytes,
+    -- 同一个临时文件的进度只增不减：旧一轮收尾迟到、或者某次回调只带了半截字节，
+    -- 都不能把已经记下的进度改小（那会让下次续传从更靠前的位置重下，白花钱）。
+    -- 只有文件本身换了（size 不同）才允许重算。
+    bytes      = CASE
+        WHEN excluded.size <> download_partial.size THEN excluded.bytes
+        WHEN excluded.bytes > download_partial.bytes THEN excluded.bytes
+        ELSE download_partial.bytes
+    END,
     updated_at = excluded.updated_at,
     task_id    = excluded.task_id`,
 		rec.ChatID, rec.ChatName, rec.MessageID, rec.FileName, rec.SaveName,

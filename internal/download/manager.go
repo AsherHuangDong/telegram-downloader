@@ -934,6 +934,9 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec, seq
 			finalPath = item.TargetPath
 			f, err = os.OpenFile(finalPath+TempExt, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 		} else {
+			// 目标名上的 .tmp 如果是「0 字节 + 没人认领」的残留，先清掉。
+			// 否则 UniquePath 会认为这个名字被占用，把文件被迫改成「xxx (1).mp4」。
+			m.clearStaleTmp(filepath.Join(targetDir, saveName) + TempExt)
 			for attempt := 0; attempt < 1000; attempt++ {
 				finalPath = UniquePath(targetDir, saveName)
 				tmpPath := finalPath + TempExt
@@ -983,6 +986,10 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec, seq
 			MessageID: item.MessageID,
 		}
 		m.markActive(elem.TmpPath, true)
+		// 一开工就把断点记下来，哪怕还是 0 字节：
+		// 只靠「下载出进度才落库」的话，刚点下载就关掉客户端（或下载卡在 0 字节）
+		// 会留下一个没人认领的 .tmp —— 任务卡和断点全没了，用户看到的就是「任务丢了」。
+		m.savePartialNow(elem, 0)
 
 		m.mu.Lock()
 		task.TotalBytes += media.Size
@@ -1201,6 +1208,49 @@ func (m *Manager) savePartialThrottled(taskID string, e *Elem, bytes int64) {
 	}
 }
 
+// clearStaleTmp 清掉「0 字节 + 没有断点记录 + 不在下载中」的临时文件。
+//
+// 这类文件是上次没收尾留下的：它自己续传不了（没记录就不知道是哪条消息），
+// 却会占着目标文件名，让新下载被迫改名成「xxx (1).mp4」。
+func (m *Manager) clearStaleTmp(tmpPath string) {
+	info, err := os.Stat(tmpPath)
+	if err != nil || info.IsDir() || info.Size() != 0 {
+		return
+	}
+	m.mu.RLock()
+	_, active := m.activeTmp[tmpPath]
+	m.mu.RUnlock()
+	if active {
+		return
+	}
+	if m.partials != nil {
+		if recs, lerr := m.partials.ListPartials(context.Background()); lerr == nil {
+			for _, rec := range recs {
+				if rec.TmpPath == tmpPath {
+					return
+				}
+			}
+		}
+	}
+	_ = os.Remove(tmpPath)
+}
+
+// savePartialNow 立刻把一条断点写库（不做节流）。
+// 用在两个「不能省」的时刻：文件刚开工（0 字节也要记下来，否则重启后任务消失）、
+// 以及失败/暂停收尾（要保证断点是最新的，而不是被 2 秒节流吞掉）。
+func (m *Manager) savePartialNow(e *Elem, bytes int64) {
+	if m.partials == nil {
+		return
+	}
+	id, err := m.partials.SavePartial(context.Background(), m.partialOf(e, bytes))
+	if err != nil {
+		return
+	}
+	if e.PartialID == 0 && id > 0 {
+		e.PartialID = id
+	}
+}
+
 // keepOrDropPartial 中断或失败时决定保留（可续传）还是删除临时文件。
 func (m *Manager) keepOrDropPartial(e *Elem, state FileProgress) {
 	bytes := state.Downloaded
@@ -1209,8 +1259,25 @@ func (m *Manager) keepOrDropPartial(e *Elem, state FileProgress) {
 	}
 	bytes = (bytes / ChunkSize) * ChunkSize
 
-	if m.partials == nil || bytes <= 0 || bytes >= e.Media.Size {
+	if m.partials == nil {
 		_ = os.Remove(e.Path())
+		return
+	}
+	if e.Media.Size > 0 && bytes >= e.Media.Size {
+		// 整个文件都已经连续落盘，没什么可续传的。
+		_ = os.Remove(e.Path())
+		return
+	}
+	if bytes <= 0 {
+		// 一个字节都没拿到：用户点的是取消，就彻底丢掉；
+		// 是失败或暂停的话，保留 0 字节的 .tmp 和断点记录。
+		// 之前这里直接把 .tmp 删掉又不留记录，重启后整条任务就凭空消失了。
+		if state.Status == StatusCanceled {
+			_ = os.Remove(e.Path())
+			_ = m.partials.DeletePartialByTmp(context.Background(), e.Path())
+			return
+		}
+		m.savePartialNow(e, 0)
 		return
 	}
 

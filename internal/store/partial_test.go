@@ -67,3 +67,48 @@ func TestSavePartialUpsertsByTmpPath(t *testing.T) {
 		t.Fatalf("删除后仍有 %d 条记录", len(list))
 	}
 }
+
+// TestSavePartialKeepsBiggerBytes 验证同一个临时文件的进度只增不减：
+// 旧一轮收尾迟到、或者某次回调只带了更小的字节数，都不能把已经记下的进度改小，
+// 否则下次续传会从更靠前的位置重下（用户看到的就是「进度丢了」）。
+func TestSavePartialKeepsBiggerBytes(t *testing.T) {
+	h, err := OpenHistory(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	ctx := context.Background()
+	rec := PartialRecord{
+		ChatID: 1, MessageID: 42, FileName: "a.bin", SaveName: "a.bin",
+		Dir: `D:\dl`, TmpPath: `D:\dl\a.bin.tmp`, Size: 1000, Bytes: 600,
+	}
+	if _, err = h.SavePartial(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	rec.Bytes = 100
+	if _, err = h.SavePartial(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	list, err := h.ListPartials(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].Bytes != 600 {
+		t.Fatalf("bytes = %+v, want 600（不允许被改小）", list)
+	}
+
+	// 文件换了（size 不同）则允许重算。
+	rec.Size = 2000
+	rec.Bytes = 0
+	if _, err = h.SavePartial(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	list, err = h.ListPartials(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].Bytes != 0 {
+		t.Fatalf("新文件 bytes = %+v, want 0", list)
+	}
+}

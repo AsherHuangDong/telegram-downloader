@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/iyear/tdl/core/tmedia"
 )
 
 func TestFailedItemsPicksOnlyFailedEntries(t *testing.T) {
@@ -649,5 +651,106 @@ func TestRestoreResumableKeepsTasksSeparate(t *testing.T) {
 	}
 	if !ids["resume-"+shortHash("task-a")] {
 		t.Fatalf("restored ids = %v, want a stable resume-<hash> id", ids)
+	}
+}
+
+// TestFailedWithNoBytesKeepsResumableCard 验证「一个字节都没下到就失败」时
+// 断点和空 .tmp 都要留下：重启后任务卡能还原成「已暂停」，而不是整条消失。
+func TestFailedWithNoBytesKeepsResumableCard(t *testing.T) {
+	dir := t.TempDir()
+	tmp := filepath.Join(dir, "a.mp4.tmp")
+	if err := os.WriteFile(tmp, nil, 0o600); err != nil {
+		t.Fatalf("write tmp: %v", err)
+	}
+	store := &memPartials{}
+	m := NewManager(Options{Partial: store})
+	e := &Elem{
+		Media:     &tmedia.Media{Size: 100},
+		SaveName:  "a.mp4",
+		TmpPath:   tmp,
+		TaskID:    "task-1",
+		ChatID:    1,
+		ChatName:  "A",
+		MessageID: 10,
+	}
+	m.keepOrDropPartial(e, FileProgress{Status: StatusFailed})
+
+	if len(store.recs) != 1 {
+		t.Fatalf("partials = %d, want 1", len(store.recs))
+	}
+	if _, err := os.Stat(tmp); err != nil {
+		t.Fatalf("tmp should stay: %v", err)
+	}
+	m2 := NewManager(Options{Partial: store})
+	if got := m2.RestoreResumable(); got != 1 {
+		t.Fatalf("RestoreResumable = %d, want 1", got)
+	}
+}
+
+// TestCancelWithNoBytesDropsPartial 验证用户主动取消（0 字节）时不留垃圾。
+func TestCancelWithNoBytesDropsPartial(t *testing.T) {
+	dir := t.TempDir()
+	tmp := filepath.Join(dir, "b.mp4.tmp")
+	if err := os.WriteFile(tmp, nil, 0o600); err != nil {
+		t.Fatalf("write tmp: %v", err)
+	}
+	store := &memPartials{recs: []PartialRecord{{ID: 1, TmpPath: tmp, ChatID: 1, MessageID: 11}}}
+	m := NewManager(Options{Partial: store})
+	e := &Elem{
+		Media: &tmedia.Media{Size: 100}, SaveName: "b.mp4", TmpPath: tmp,
+		TaskID: "task-2", ChatID: 1, MessageID: 11,
+	}
+	m.keepOrDropPartial(e, FileProgress{Status: StatusCanceled})
+
+	if len(store.recs) != 0 {
+		t.Fatalf("partials = %d, want 0", len(store.recs))
+	}
+	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+		t.Fatalf("tmp should be removed: %v", err)
+	}
+}
+
+// fakeResolver 给不需要网络的 prepare 测试用。
+type fakeResolver struct {
+	media *tmedia.Media
+}
+
+func (f fakeResolver) ResolveMedia(ctx context.Context, chatID int64, messageID int) (*tmedia.Media, error) {
+	return f.media, nil
+}
+
+// TestPrepareRecordsPartialBeforeAnyByte 验证文件刚开工（0 字节）就落一条断点：
+// 这样「点了下载、还没下到数据就关掉客户端」也不会把任务弄丢。
+func TestPrepareRecordsPartialBeforeAnyByte(t *testing.T) {
+	dir := t.TempDir()
+	store := &memPartials{}
+	m := NewManager(Options{
+		Partial:  store,
+		Resolver: fakeResolver{media: &tmedia.Media{Name: "a.mp4", Size: 4096}},
+	})
+	task := &Task{
+		ID:    "task-1",
+		Dir:   dir,
+		Items: []ItemSpec{{ChatID: 1, ChatName: "A", MessageID: 10, OriginalName: "a.mp4"}},
+	}
+
+	elems, err := m.prepare(context.Background(), task, 1)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if len(elems) != 1 {
+		t.Fatalf("elems = %d, want 1", len(elems))
+	}
+	defer elems[0].Close()
+
+	if len(store.recs) != 1 {
+		t.Fatalf("partials = %d, want 1（开工就要落库）", len(store.recs))
+	}
+	rec := store.recs[0]
+	if rec.Bytes != 0 || rec.Size != 4096 || rec.TmpPath != elems[0].TmpPath {
+		t.Fatalf("断点内容不对: %+v", rec)
+	}
+	if rec.TaskID != "task-1" || rec.MessageID != 10 {
+		t.Fatalf("断点归属不对: %+v", rec)
 	}
 }
