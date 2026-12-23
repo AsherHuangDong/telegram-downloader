@@ -306,10 +306,12 @@ export function TasksPage({
                     </button>
                     <button
                         className="btn btn-ghost"
+                        title="只清掉已完成 / 已失败 / 已取消的任务；已暂停的会留着，点「全部继续」还能接着下"
                         disabled={
-                            !tasks.some(
-                                (t) =>
-                                    !["running", "pending"].includes(statusOf(t))
+                            !tasks.some((t) =>
+                                ["completed", "failed", "canceled"].includes(
+                                    statusOf(t)
+                                )
                             )
                         }
                         onClick={clearFinished}

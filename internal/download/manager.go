@@ -1721,15 +1721,17 @@ func (m *Manager) drainRetryQueue(taskID string, seq int) {
 }
 
 // ClearFinished 移除所有已结束（完成 / 失败 / 取消）的任务。
+//
+// 排队中、下载中、已暂停的任务都保留：已暂停还带着断点，点「全部继续」能接着下，
+// 清掉就等于把用户没下完的东西删了（历史上就这么误删过一次）。
 func (m *Manager) ClearFinished() int {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	removed := 0
+	dropped := make([]string, 0, len(m.order))
 	kept := m.order[:0]
 	for _, id := range m.order {
 		task := m.tasks[id]
-		if task != nil && (task.Status == TaskRunning || task.Status == TaskPending) {
+		if task != nil && !isFinishedStatus(task.Status) {
 			kept = append(kept, id)
 			continue
 		}
@@ -1737,10 +1739,59 @@ func (m *Manager) ClearFinished() int {
 		delete(m.snapshotDownloaded, id)
 		delete(m.fileSpeed, id)
 		delete(m.lastPartialSave, id)
+		if task != nil {
+			dropped = append(dropped, id)
+		}
 		removed++
 	}
 	m.order = kept
+	m.mu.Unlock()
+
+	// 任务卡删了，它残留的断点也要一起清掉，否则重启又会被还原成一张「已暂停」的空卡。
+	m.dropPartialsOf(dropped)
 	return removed
+}
+
+// isFinishedStatus 判断任务是否已经真正结束（可以清理）。
+func isFinishedStatus(status TaskStatus) bool {
+	switch status {
+	case TaskCompleted, TaskFailed, TaskCanceled:
+		return true
+	default:
+		return false
+	}
+}
+
+// dropPartialsOf 删掉这些任务留下的断点记录与临时文件。
+func (m *Manager) dropPartialsOf(taskIDs []string) {
+	if m.partials == nil || len(taskIDs) == 0 {
+		return
+	}
+	wanted := make(map[string]struct{}, len(taskIDs))
+	for _, id := range taskIDs {
+		wanted[id] = struct{}{}
+	}
+	recs, err := m.partials.ListPartials(context.Background())
+	if err != nil {
+		return
+	}
+	for _, rec := range recs {
+		if rec.TaskID == "" {
+			// 老断点没有 TaskID，无法确认归属，留着交给续传列表处理。
+			continue
+		}
+		if _, ok := wanted[rec.TaskID]; !ok {
+			// 重启还原出来的卡 ID 是 resume-<hash>，回推一下再比。
+			if _, ok = wanted["resume-"+shortHash(rec.TaskID)]; !ok {
+				continue
+			}
+		}
+		_ = m.partials.DeletePartial(context.Background(), rec.ID)
+		if rec.TmpPath != "" {
+			_ = os.Remove(rec.TmpPath)
+			m.markActive(rec.TmpPath, false)
+		}
+	}
 }
 
 // finalize 关闭文件句柄，保留完整文件并删除不完整临时文件。

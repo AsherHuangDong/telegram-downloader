@@ -754,3 +754,51 @@ func TestPrepareRecordsPartialBeforeAnyByte(t *testing.T) {
 		t.Fatalf("断点归属不对: %+v", rec)
 	}
 }
+
+// TestClearFinishedKeepsPausedTasks 验证「清理已结束」只删完成/失败/取消，
+// 已暂停的任务卡和它的断点都要留着——否则等于把用户没下完的东西直接删掉。
+func TestClearFinishedKeepsPausedTasks(t *testing.T) {
+	dir := t.TempDir()
+	pausedTmp := filepath.Join(dir, "a.mp4.tmp")
+	if err := os.WriteFile(pausedTmp, []byte("xx"), 0o600); err != nil {
+		t.Fatalf("write tmp: %v", err)
+	}
+	failedTmp := filepath.Join(dir, "b.mp4.tmp")
+	if err := os.WriteFile(failedTmp, []byte("xx"), 0o600); err != nil {
+		t.Fatalf("write tmp: %v", err)
+	}
+	store := &memPartials{recs: []PartialRecord{
+		{ID: 1, TaskID: "task-paused", ChatID: 10, ChatName: "A", MessageID: 100, FileName: "a.mp4", Dir: dir, TmpPath: pausedTmp, Bytes: 2, Size: 10},
+		{ID: 2, TaskID: "task-failed", ChatID: 10, ChatName: "A", MessageID: 101, FileName: "b.mp4", Dir: dir, TmpPath: failedTmp, Bytes: 2, Size: 10},
+	}}
+	m := NewManager(Options{Partial: store})
+	if got := m.RestoreResumable(); got != 2 {
+		t.Fatalf("RestoreResumable = %d, want 2", got)
+	}
+
+	// 把其中一张卡改成已失败，另一张保持 paused。
+	m.mu.Lock()
+	for _, task := range m.tasks {
+		if task.ID == "resume-"+shortHash("task-failed") {
+			task.Status = TaskFailed
+		}
+	}
+	m.mu.Unlock()
+
+	if got := m.ClearFinished(); got != 1 {
+		t.Fatalf("ClearFinished = %d, want 1（只清已失败的）", got)
+	}
+	list := m.List()
+	if len(list) != 1 || list[0].Status != TaskPaused {
+		t.Fatalf("剩余任务 = %+v, want 一张已暂停的卡", list)
+	}
+	if len(store.recs) != 1 || store.recs[0].TaskID != "task-paused" {
+		t.Fatalf("断点 = %+v, want 只留 task-paused", store.recs)
+	}
+	if _, err := os.Stat(pausedTmp); err != nil {
+		t.Fatalf("暂停任务的临时文件不该被删: %v", err)
+	}
+	if _, err := os.Stat(failedTmp); !os.IsNotExist(err) {
+		t.Fatalf("已失败任务的临时文件应一起清掉: %v", err)
+	}
+}
