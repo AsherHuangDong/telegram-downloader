@@ -95,22 +95,30 @@ export function LinkPage({defaultDir}: {defaultDir: string}) {
                     className="input dir-path"
                     value={dir}
                     onChange={(e) => setDir(e.target.value)}
-                    placeholder="D:\\downloads（可直接输入路径，单条和批量都下到这里）"
-                    title="可以直接输入路径，也可以点「浏览…」选目录；单条下载和批量下载都不会再弹系统窗口"
+                    placeholder="D:\\downloads（批量下载落这里，可直接输入）"
+                    title="批量下载（含 JSON 导入）落到这个目录；单个文件的「下载」会弹出保存窗口，可以当场改目录和文件名"
                 />
                 <button className="btn btn-ghost" onClick={pickDir}>
                     浏览…
                 </button>
             </div>
 
-            {section === "link" && <LinkSection dir={dir} />}
+            {section === "link" && (
+                <LinkSection dir={dir} onPickDir={setDir} />
+            )}
             {section === "json" && <JSONSection dir={dir} />}
             {section === "export" && <ExportSection defaultDir={dir} />}
         </div>
     );
 }
 
-function LinkSection({dir}: {dir: string}) {
+function LinkSection({
+    dir,
+    onPickDir,
+}: {
+    dir: string;
+    onPickDir: (dir: string) => void;
+}) {
     const [raw, setRaw] = useState("");
     const [expandGroup, setExpandGroup] = useState(false);
     const [newestFirst, setNewestFirst] = useState(true);
@@ -254,20 +262,48 @@ function LinkSection({dir}: {dir: string}) {
         setPicked(next);
     };
 
-    /** saveOneLink 下载单个文件：直接用列表里填好的名字，不再弹系统另存为。 */
+    /** dirOf 取路径所在目录（Windows 反斜杠和 / 都认）。 */
+    const dirOf = (path: string) => {
+        const idx = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+        return idx > 0 ? path.slice(0, idx) : "";
+    };
+
+    /** withExt 在用户把扩展名删掉时补回原名里的扩展名，避免存成无后缀文件。 */
+    const withExt = (path: string, fallbackName: string) => {
+        const base = path.slice(dirOf(path).length + 1);
+        if (base.includes(".")) {
+            return path;
+        }
+        const dot = fallbackName.lastIndexOf(".");
+        return dot > 0 ? path + fallbackName.slice(dot) : path;
+    };
+
+    /**
+     * saveOneLink 下载单个文件：先弹系统「另存为」，目录和文件名都能当场改，
+     * 默认目录取页面上填的下载目录、默认文件名取列表里那一格（原名或改过的名）。
+     * 批量下载仍走上面的目录，不会一次弹一堆窗口。
+     */
     const saveOneLink = async (item: LinkItem) => {
         setError("");
         setOk("");
-        if (!dir.trim()) {
-            setError("请先选择下载目录");
-            return;
-        }
         setOneBusy(keyOf(item));
         try {
-            const res = await links.startItems(dir.trim(), [toItem(item)]);
-            setOk(
-                `已加入下载队列：${nameOf(item).trim() || defaultName(item)}（${res.count} 个文件）`
-            );
+            const name = nameOf(item).trim() || defaultName(item);
+            const picked = await dialogs.saveFile("保存到", dir.trim(), name);
+            if (!picked) {
+                // 用户取消，不算错误。
+                return;
+            }
+            const targetPath = withExt(picked, name);
+            const saveDir = dirOf(targetPath) || dir.trim();
+            const res = await links.startItems(saveDir, [
+                {...toItem(item), targetPath},
+            ]);
+            // 记住这次选的目录，下次单条下载和批量下载都从这儿开始。
+            if (saveDir && saveDir !== dir.trim()) {
+                onPickDir(saveDir);
+            }
+            setOk(`已加入下载队列：${targetPath}（${res.count} 个文件）`);
         } catch (err) {
             setError(errorMessage(err));
         } finally {
@@ -572,7 +608,7 @@ function LinkSection({dir}: {dir: string}) {
                                 <button
                                     className="btn btn-ghost btn-sm"
                                     disabled={oneBusy === keyOf(item)}
-                                    title="按列表里的文件名直接下到当前目录"
+                                    title="弹出保存窗口，可以改目录和文件名；默认用列表里填的名字"
                                     onClick={() => void saveOneLink(item)}
                                 >
                                     {oneBusy === keyOf(item) ? "…" : "下载"}
