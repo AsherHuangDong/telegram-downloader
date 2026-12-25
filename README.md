@@ -1,49 +1,55 @@
 # Telegram 下载器
 
-基于 Wails v3、React/TypeScript、Go 和 `github.com/iyear/tdl/core` 的 Windows 桌面应用。界面浏览 Telegram 会话与媒体消息，用户选择文件后由 tdl 核心执行下载；进度来自真实的下载器回调。
+基于 Wails v3、React/TypeScript、Go 和 [`github.com/iyear/tdl/core`](https://github.com/iyear/tdl) 的 Windows 桌面应用：在一个窗口里浏览 Telegram 会话与媒体消息、挑选文件下载，进度和速度都来自真实下载回调。目标是给 tdl 补一个微信式的单窗口界面。
 
-## 当前功能
+## 功能
 
-- 从 Telegram Desktop 导入现有会话，或使用手机号、验证码和两步验证登录。
-- 浏览会话、搜索已加载会话，并分页查看消息和媒体。
-- 使用 Telegram 中的原始文件名下载；也可为单个文件指定名称。
-- 查看任务汇总和逐文件进度、速度、剩余时间；完成后打开下载目录。
-- 在 SQLite 历史记录中查看结果并打开文件目录。
+- **登录**：从 Telegram Desktop 导入现有会话，或用手机号 + 验证码 + 两步验证登录。
+- **浏览**：会话列表、会话内搜索、全局搜索（命中可直接定位到那条消息）、上下翻页加载更多；相册按组展示。
+- **下载**
+  - 单条「下载」弹系统另存为，可当场改目录和文件名；批量下载直接落页面目录，不弹窗。
+  - 支持消息链接（`t.me/...`）、官方导出的 JSON、应用自己导出的 JSON 三种入口。
+  - 断点续传：每个文件开工即落库，进程被杀/崩溃后重启会还原成「已暂停」卡，点「全部继续」接着下。
+  - 暂停 / 继续 / 全部暂停 / 全部继续 / 失败原地重试；任务卡一行显示实时速度、剩余时间。
+  - 命名：有原名用原名，否则用文案首行，再否则 `video_<消息ID>`；支持自定义模板、查找替换、批量改名（含「剧名1-2 → 剧名 第1-2集」的区间整理）。
+- **其它**：消息导出（JSON）、转发/上传到收藏夹、删除消息、会话订阅、本地 HTTP 服务给外部播放器取片、内置播放器。
+
+## 目录结构
+
+```
+main.go              Wails 入口，装配服务
+internal/service     暴露给前端的服务（下载、会话、消息、导出、发送、设置、播放）
+internal/download    下载管理器：任务、并发、断点、命名、历史落库
+internal/telegram    tdl client 封装：登录、拉会话/消息、取媒体
+internal/store       SQLite（历史 + 断点）与 bbolt（session + 设置）
+frontend/            React + TypeScript 界面
+docs/                每个 Phase 的改动说明与真机验证记录
+```
 
 ## 开发
 
-Windows 上推荐使用项目脚本。它会配置本项目使用的 Go 工具链和开发环境：
+需要 Go 1.26、Node.js 20+、Wails3 CLI。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File D:\tools\telegram-downloader\scripts\dev.ps1 -Check
-powershell -NoProfile -ExecutionPolicy Bypass -File D:\tools\telegram-downloader\scripts\dev.ps1
+# 后端
+go build ./...
+go test ./internal/download/ ./internal/store/ ./internal/telegram/
+
+# 前端类型检查
+cd frontend; npx tsc --noEmit; cd ..
+
+# 生成 Wails 绑定（改了 Go 服务签名后）
+wails3 generate bindings -clean -ts -i
+
+# 打包 exe（输出 bin/telegram-downloader.exe）
+wails3 task build
 ```
 
-前端入口是 `frontend/src/main.tsx`，Go/Wails 入口是 `main.go`。前端开发服务器使用 `http://localhost:9245`。
+前端开发服务器默认 `http://localhost:9245`。
 
-常用验证命令：
+## 本地数据
 
-```powershell
-$env:GOROOT = 'D:\tools\_toolchain\go-1.26.12'
-$env:PATH = "$env:GOROOT\bin;$env:USERPROFILE\go\bin;$env:PATH"
-$env:GOPROXY = 'https://goproxy.cn,direct'
-$env:GOTOOLCHAIN = 'local'
-go test ./...
-go vet ./...
-Push-Location frontend
-npm run build
-Pop-Location
-```
-
-修改 Go 服务或模型后，重新生成 Wails TypeScript 绑定：
-
-```powershell
-& "$env:USERPROFILE\go\bin\wails3.exe" generate bindings -clean=true -ts -i
-```
-
-## 本地数据和配置
-
-默认数据目录位于系统用户配置目录下的 `TelegramDownloader`。bbolt 保存 tdl session 和 peer 缓存，SQLite 保存下载历史。默认下载目录配置为用户 `Downloads\Telegram`；下载页面也允许为每次任务选择目录。
+默认数据目录在用户配置目录下的 `TelegramDownloader`：bbolt 保存 tdl session 与设置，SQLite 保存下载历史与断点。登录凭据、验证码、密码不会写入版本库。
 
 可用环境变量：
 
@@ -51,18 +57,18 @@ Pop-Location
 | --- | --- |
 | `TD_GUI_DATA_DIR` | 覆盖应用数据目录 |
 | `TD_GUI_DOWNLOAD_DIR` | 覆盖默认下载目录 |
-| `TD_GUI_PROXY` | Telegram 代理，例如 `socks5://127.0.0.1:1080` |
-| `TD_GUI_THREADS` | 单文件分片并发数，范围 1–32 |
-| `TD_GUI_POOL_SIZE` | DC 连接池大小，范围 1–64 |
-| `TD_GUI_LIMIT` | 同时下载文件数，范围 1–32 |
+| `TD_GUI_PROXY` | Telegram 代理，例如 `socks5://127.0.0.1:7890` |
+| `TD_GUI_THREADS` | 单文件分片并发数，1–32 |
+| `TD_GUI_POOL_SIZE` | DC 连接池大小，1–64 |
+| `TD_GUI_LIMIT` | 同时下载文件数，1–32 |
 | `TD_GUI_APP_ID` / `TD_GUI_APP_HASH` | 可选的 Telegram API 凭据覆盖 |
 
-登录凭据、验证码和密码不会写入 Git。不要将本地 bbolt session、`.env` 或其他认证数据提交到版本库。
+## 说明
 
-## 下载行为
-
-下载过程中写入 `.tmp` 文件，完整且大小校验通过后才改为最终文件名。取消或失败会删除未完成的临时文件。当前没有暂停功能，也没有字节级断点续传；重新开始时，未完成文件会重新下载。
+- 下载先写 `.tmp`，长度校验通过才改成最终文件名。
+- 断点记录以「任务 ID + 消息」为键，重启按任务还原，不会把同一个频道里分别下的文件合并成一张卡。
+- 受线路影响，Telegram 的实际带宽通常远低于本机带宽；客户端默认不限速，分片大小与 tdl 一致。
 
 ## 许可
 
-本项目采用 AGPL-3.0，第三方依赖和许可信息见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+AGPL-3.0，第三方组件与许可见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
