@@ -7,6 +7,7 @@ import * as DialogService from "./dialogservice.js";
 import * as DownloadService from "./downloadservice.js";
 import * as ExportService from "./exportservice.js";
 import * as HistoryService from "./historyservice.js";
+import * as IndexService from "./indexservice.js";
 import * as LoginService from "./loginservice.js";
 import * as PlayerService from "./playerservice.js";
 import * as SendService from "./sendservice.js";
@@ -20,6 +21,7 @@ export {
     DownloadService,
     ExportService,
     HistoryService,
+    IndexService,
     LoginService,
     PlayerService,
     SendService,
@@ -34,6 +36,8 @@ export type {
     DownloadPayload,
     ErrorPayload,
     ExportResult,
+    IndexPage,
+    IndexSyncResult,
     JSONInspect,
     LinkPreview,
     MessageExportRequest,

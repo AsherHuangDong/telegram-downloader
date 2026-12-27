@@ -11,9 +11,10 @@ import {HistoryPage} from "./pages/HistoryPage";
 import {SettingsPage} from "./pages/SettingsPage";
 import {LinkPage} from "./pages/LinkPage";
 import {SendPage} from "./pages/SendPage";
+import {LibraryPage} from "./pages/LibraryPage";
 import {errorMessage, formatSize} from "./utils";
 
-type Tab = "chats" | "tasks" | "history" | "tools" | "send" | "settings";
+type Tab = "chats" | "library" | "tasks" | "history" | "tools" | "send" | "settings";
 
 interface DownloadPayload {
     task: Task;
@@ -181,6 +182,7 @@ function App() {
     // 会话是底层常驻页面，不放进抽屉（抽屉里再给一个「会话」入口是多余的）。
     const navItems: {key: Tab; icon: string; label: string; badge?: number}[] = [
         {key: "tasks", icon: "📥", label: "下载任务", badge: tasks.length},
+        {key: "library", icon: "📚", label: "片库"},
         {key: "history", icon: "🕘", label: "历史记录"},
         {key: "tools", icon: "🔗", label: "链接与导出"},
         {key: "send", icon: "📤", label: "发送与上传"},
@@ -212,6 +214,14 @@ function App() {
         }
         if (active === "history") {
             return <HistoryPage />;
+        }
+        if (active === "library") {
+            return (
+                <LibraryPage
+                    defaultDir={defaultDir}
+                    onStartDownload={handleStartDownload}
+                />
+            );
         }
         if (active === "tools") {
             return <LinkPage defaultDir={defaultDir} />;

@@ -147,8 +147,62 @@ CREATE INDEX IF NOT EXISTS idx_partial_updated_at ON download_partial (updated_a
 		return errors.Wrap(err, "add download_partial.task_id")
 	}
 
+	// v4：本地索引（片库）。把消息的定位与识别信息落库，
+	// 浏览 / 搜索 / 筛选 / 去重都不再依赖实时 RPC。
+	const createMsgIndex = `
+CREATE TABLE IF NOT EXISTS msg_index (
+    chat_id       INTEGER NOT NULL,
+    message_id    INTEGER NOT NULL,
+    date          INTEGER NOT NULL DEFAULT 0,
+    kind          TEXT    NOT NULL DEFAULT '',
+    document_id   INTEGER NOT NULL DEFAULT 0,
+    size          INTEGER NOT NULL DEFAULT 0,
+    mime          TEXT    NOT NULL DEFAULT '',
+    name          TEXT    NOT NULL DEFAULT '',
+    caption       TEXT    NOT NULL DEFAULT '',
+    grouped_id    INTEGER NOT NULL DEFAULT 0,
+    duration      INTEGER NOT NULL DEFAULT 0,
+    width         INTEGER NOT NULL DEFAULT 0,
+    height        INTEGER NOT NULL DEFAULT 0,
+    fwd_chat_id   INTEGER NOT NULL DEFAULT 0,
+    fwd_name      TEXT    NOT NULL DEFAULT '',
+    fwd_msg_id    INTEGER NOT NULL DEFAULT 0,
+    indexed_at    TEXT    NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+)`
+	if _, err := h.db.ExecContext(ctx, createMsgIndex); err != nil {
+		return errors.Wrap(err, "create msg_index")
+	}
+
+	const createChatIndex = `
+CREATE TABLE IF NOT EXISTS chat_index (
+    chat_id        INTEGER PRIMARY KEY,
+    title          TEXT    NOT NULL DEFAULT '',
+    kind           TEXT    NOT NULL DEFAULT '',
+    messages       INTEGER NOT NULL DEFAULT 0,
+    bytes          INTEGER NOT NULL DEFAULT 0,
+    max_message_id INTEGER NOT NULL DEFAULT 0,
+    min_message_id INTEGER NOT NULL DEFAULT 0,
+    synced_at      TEXT    NOT NULL
+)`
+	if _, err := h.db.ExecContext(ctx, createChatIndex); err != nil {
+		return errors.Wrap(err, "create chat_index")
+	}
+
+	// 索引：按会话倒序翻页、按类型筛、按大小筛、按文档 ID 找重复份。
+	for name, ddl := range map[string]string{
+		"idx_msg_index_chat_date": `CREATE INDEX IF NOT EXISTS idx_msg_index_chat_date ON msg_index (chat_id, date DESC)`,
+		"idx_msg_index_kind":      `CREATE INDEX IF NOT EXISTS idx_msg_index_kind ON msg_index (chat_id, kind)`,
+		"idx_msg_index_size":      `CREATE INDEX IF NOT EXISTS idx_msg_index_size ON msg_index (chat_id, size DESC)`,
+		"idx_msg_index_doc":       `CREATE INDEX IF NOT EXISTS idx_msg_index_doc ON msg_index (document_id)`,
+	} {
+		if _, err := h.db.ExecContext(ctx, ddl); err != nil {
+			return errors.Wrap(err, "create index "+name)
+		}
+	}
+
 	// 记录迁移版本（幂等：主键冲突即视为已执行）。
-	for _, version := range []int{1, 2, 3} {
+	for _, version := range []int{1, 2, 3, 4} {
 		if _, err := h.db.ExecContext(ctx,
 			`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
 			version, time.Now().UTC().Format(time.RFC3339),

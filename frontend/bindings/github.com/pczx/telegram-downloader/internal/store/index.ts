@@ -3,5 +3,8 @@
 
 export type {
     HistoryRecord,
+    IndexChat,
+    MsgEntry,
+    MsgQuery,
     Settings
 } from "./models.js";

@@ -6,6 +6,9 @@
 import * as download$0 from "../download/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
+import * as store$0 from "../store/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
 import * as telegram$0 from "../telegram/models.js";
 
 /**
@@ -91,6 +94,92 @@ export interface ExportResult {
      * Count 实际写入的记录条数。
      */
     "count": number;
+}
+
+/**
+ * IndexPage 是本地索引的一页查询结果。
+ */
+export interface IndexPage {
+    /**
+     * Messages 命中的媒体条目。
+     */
+    "messages": store$0.MsgEntry[] | null;
+
+    /**
+     * Total 符合条件总数。
+     */
+    "total": number;
+
+    /**
+     * Kinds 当前会话（或全部）各类型条数，用于筛选条上的计数。
+     */
+    "kinds": { [_ in string]?: number } | null;
+
+    /**
+     * HasMore 是否还有下一页。
+     */
+    "hasMore": boolean;
+}
+
+/**
+ * IndexSyncResult 是一次同步的结果汇总。
+ */
+export interface IndexSyncResult {
+    /**
+     * ChatID 会话 ID。
+     */
+    "chatId": number;
+
+    /**
+     * Title 会话显示名。
+     */
+    "title": string;
+
+    /**
+     * ChatKind 会话类型。
+     */
+    "chatKind": string;
+
+    /**
+     * Mode 本次使用的同步模式：head / deep。
+     */
+    "mode": string;
+
+    /**
+     * Pages 实际翻了多少页。
+     */
+    "pages": number;
+
+    /**
+     * Written 本次写入（含更新）条数。
+     */
+    "written": number;
+
+    /**
+     * Added 其中新增条数。
+     */
+    "added": number;
+
+    /**
+     * Messages 同步后该会话索引总条数。
+     */
+    "messages": number;
+
+    /**
+     * Bytes 同步后该会话索引总字节数。
+     */
+    "bytes": number;
+
+    /**
+     * MaxMessageID / MinMessageID 同步后的消息区间。
+     */
+    "maxMessageId": number;
+    "minMessageId": number;
+
+    /**
+     * Exhausted 是否已经翻到了历史尽头（再点也不会有新东西）。
+     */
+    "exhausted": boolean;
 }
 
 /**

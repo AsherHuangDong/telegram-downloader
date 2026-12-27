@@ -62,6 +62,176 @@ export interface HistoryRecord {
 }
 
 /**
+ * IndexChat 是一个已索引会话的汇总。
+ */
+export interface IndexChat {
+    /**
+     * ChatID 会话 ID。
+     */
+    "chatId": number;
+
+    /**
+     * Title 会话显示名。
+     */
+    "title": string;
+
+    /**
+     * Kind 会话类型：channel / group / user / bot。
+     */
+    "kind": string;
+
+    /**
+     * Messages 已索引消息条数。
+     */
+    "messages": number;
+
+    /**
+     * Bytes 已索引媒体总字节数。
+     */
+    "bytes": number;
+
+    /**
+     * MaxMessageID / MinMessageID 已索引的消息 ID 区间，同步游标就是这两个值。
+     */
+    "maxMessageId": number;
+    "minMessageId": number;
+
+    /**
+     * SyncedAt 最近一次同步时间。
+     */
+    "syncedAt": string;
+}
+
+/**
+ * MsgEntry 是本地索引里的一条媒体消息。
+ * 
+ * 索引只存「定位与识别」需要的元数据，不存二进制，也不依赖 Telegram 在线：
+ * 关掉客户端重开、断网，照样能按关键词 / 类型 / 大小筛。
+ */
+export interface MsgEntry {
+    /**
+     * ChatID 所属会话 ID。
+     */
+    "chatId": number;
+
+    /**
+     * MessageID 源消息 ID。
+     */
+    "messageId": number;
+
+    /**
+     * Date 消息时间戳（秒）。
+     */
+    "date": number;
+
+    /**
+     * Kind 媒体种类：photo / video / audio / file。
+     */
+    "kind": string;
+
+    /**
+     * DocumentID Telegram 文档 ID（照片为 Photo ID）。转发后不变，是文件级去重的键。
+     */
+    "documentId": number;
+
+    /**
+     * Size 字节数。
+     */
+    "size": number;
+
+    /**
+     * Mime MIME 类型。
+     */
+    "mime": string;
+
+    /**
+     * Name 展示 / 落盘用的文件名（与下载时同名）。
+     */
+    "name": string;
+
+    /**
+     * Caption 消息文案。
+     */
+    "caption": string;
+
+    /**
+     * GroupedID 相册分组 ID，0 表示不是相册。
+     */
+    "groupedId": number;
+
+    /**
+     * Duration 音视频时长（秒）。
+     */
+    "duration": number;
+
+    /**
+     * Width / Height 像素尺寸。
+     */
+    "width": number;
+    "height": number;
+
+    /**
+     * ForwardChatID / ForwardName / ForwardMsgID 转发来源（原贴）。
+     */
+    "forwardChatId": number;
+    "forwardName": string;
+    "forwardMsgId": number;
+
+    /**
+     * IndexedAt 本条索引写入时间。
+     */
+    "indexedAt": string;
+
+    /**
+     * ChatTitle 会话显示名（查询时从 chat_index 关联出来，不落 msg_index）。
+     */
+    "chatTitle": string;
+}
+
+/**
+ * MsgQuery 是本地索引的查询条件。
+ */
+export interface MsgQuery {
+    /**
+     * ChatID 限定会话；0 表示跨全部已索引会话。
+     */
+    "chatId": number;
+
+    /**
+     * Keyword 在文件名与文案里模糊匹配。
+     */
+    "keyword": string;
+
+    /**
+     * Kinds 限定种类；空表示全部。
+     */
+    "kinds": string[] | null;
+
+    /**
+     * MinSize / MaxSize 字节数区间（0 表示不限）。
+     */
+    "minSize": number;
+    "maxSize": number;
+
+    /**
+     * Since / Until 时间区间（Unix 秒，0 表示不限）。
+     */
+    "since": number;
+    "until": number;
+
+    /**
+     * Order 排序：new（默认）/ old / big / small。
+     */
+    "order": string;
+
+    /**
+     * Limit / Offset 分页。
+     */
+    "limit": number;
+    "offset": number;
+}
+
+/**
  * Settings 是用户可调整的运行期设置。
  * 
  * 这几个值都会直接改变下载行为，所以每次启动都要读出来覆盖环境变量默认值，

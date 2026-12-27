@@ -52,6 +52,9 @@ func main() {
 	}
 	defer func() { _ = history.Close() }()
 
+	// 片库索引与下载历史共用同一个 SQLite：一次迁移、一个文件、不会写冲突。
+	indexStore := history.Index()
+
 	// 领域层：Telegram 客户端与登录管理。
 	tgClient := telegram.New(cfg, kv)
 	loginManager := telegram.NewLoginManager(tgClient, kv)
@@ -99,6 +102,7 @@ func main() {
 		Services: []application.Service{
 			application.NewService(service.NewLoginService(tgClient, loginManager)),
 			application.NewService(service.NewChatService(tgClient)),
+			application.NewService(service.NewIndexService(tgClient, indexStore)),
 			application.NewService(service.NewDownloadService(dlManager, history)),
 			application.NewService(service.NewBatchService(tgClient, dlManager)),
 			application.NewService(service.NewHistoryService(history)),

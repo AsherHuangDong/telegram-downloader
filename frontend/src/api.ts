@@ -16,6 +16,7 @@ import * as ExportService from "../bindings/github.com/pczx/telegram-downloader/
 import * as SendService from "../bindings/github.com/pczx/telegram-downloader/internal/service/sendservice";
 import * as ServeService from "../bindings/github.com/pczx/telegram-downloader/internal/service/serveservice";
 import * as PlayerService from "../bindings/github.com/pczx/telegram-downloader/internal/service/playerservice";
+import * as IndexService from "../bindings/github.com/pczx/telegram-downloader/internal/service/indexservice";
 import * as telegramModels from "../bindings/github.com/pczx/telegram-downloader/internal/telegram/models";
 import * as downloadModels from "../bindings/github.com/pczx/telegram-downloader/internal/download/models";
 import * as storeModels from "../bindings/github.com/pczx/telegram-downloader/internal/store/models";
@@ -47,6 +48,9 @@ export type {
 export type {
     HistoryRecord,
     Settings,
+    IndexChat,
+    MsgEntry,
+    MsgQuery,
 } from "../bindings/github.com/pczx/telegram-downloader/internal/store/models";
 
 export type {
@@ -57,6 +61,8 @@ export type {
     MessageExportRequest,
     ServeRequest,
     TargetPreview,
+    IndexPage,
+    IndexSyncResult,
 } from "../bindings/github.com/pczx/telegram-downloader/internal/service/models";
 
 export type {
@@ -294,6 +300,23 @@ export const batch = {
             await BatchService.StartChat(chatId, chatName, dir, kind, limit),
             "批量下载失败"
         ),
+};
+
+// ---- 片库（本地消息索引） ----
+
+export const library = {
+    /** sync 把一个会话的消息元数据同步进本地索引；mode 为 head（增量）或 deep（往前挖）。 */
+    sync: async (chatId: number, mode: string, pages: number) =>
+        unwrap(await IndexService.Sync(chatId, mode, pages), "同步片库失败"),
+    /** search 在本地索引里查询；chatId 为 0 表示跨全部已索引会话。 */
+    search: async (q: storeModels.MsgQuery) =>
+        unwrap(await IndexService.Search(q), "查询片库失败"),
+    /** chats 返回已索引的会话（纯本地，不需要联网）。 */
+    chats: async (): Promise<storeModels.IndexChat[]> =>
+        (await IndexService.Chats()) ?? [],
+    /** clearChat 清空一个会话的本地索引。 */
+    clearChat: async (chatId: number) =>
+        unwrapVoid(await IndexService.ClearChat(chatId)),
 };
 
 // ---- 历史 ----
