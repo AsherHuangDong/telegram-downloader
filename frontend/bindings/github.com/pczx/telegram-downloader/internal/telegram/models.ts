@@ -52,6 +52,36 @@ export interface Chat {
 }
 
 /**
+ * ChatTarget 是一条会话链接解析后的定位结果。
+ */
+export interface ChatTarget {
+    /**
+     * URL 原始链接。
+     */
+    "url": string;
+
+    /**
+     * Chat 会话。
+     */
+    "chat": Chat;
+
+    /**
+     * MessageID 要定位的消息 ID（0 表示只看会话最新消息）。
+     */
+    "messageId": number;
+
+    /**
+     * ThreadID 话题 ID（0 表示无）。
+     */
+    "threadId": number;
+
+    /**
+     * CommentID 评论 ID（0 表示无）。
+     */
+    "commentId": number;
+}
+
+/**
  * ChatType 是会话类型。
  */
 export enum ChatType {
@@ -419,6 +449,11 @@ export interface Message {
      * Outgoing 是否是自己发出的消息。
      */
     "outgoing": boolean;
+
+    /**
+     * Links 正文里的可点击链接（会按文字位置切好，前端直接渲染）。
+     */
+    "links"?: TextLink[] | null;
 }
 
 /**
@@ -661,6 +696,40 @@ export interface Status {
      * FirstName 已登录用户名字，未登录为空。
      */
     "firstName": string;
+}
+
+/**
+ * TextLink 是消息正文里的一段可点击链接。
+ * 
+ * Offset / Length 都按 Unicode 码点计（不是 UTF-16 码元），这样前端用
+ * Array.from(text) 切出来的下标与这里一一对应；Telegram 服务端返回的
+ * entities 是 UTF-16 码元，进这里之前已经换算过。
+ */
+export interface TextLink {
+    /**
+     * Offset 在正文里的起始位置（码点）。
+     */
+    "offset": number;
+
+    /**
+     * Length 长度（码点）。
+     */
+    "length": number;
+
+    /**
+     * Text 正文里显示的文字。
+     */
+    "text": string;
+
+    /**
+     * URL 归一化后的地址。
+     */
+    "url": string;
+
+    /**
+     * Kind 链接种类：tg=会话/消息，web=普通网页。
+     */
+    "kind": string;
 }
 
 /**

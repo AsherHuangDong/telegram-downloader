@@ -3007,3 +3007,28 @@ body {
     font-size: 13px;
     line-height: 1.5;
 }
+
+/* ---- 消息正文里的链接 ---- */
+
+.text-link {
+    color: var(--link, #6aa6ff);
+    cursor: pointer;
+    text-decoration: underline;
+    text-decoration-style: dotted;
+    text-underline-offset: 2px;
+    word-break: break-all;
+}
+
+.text-link:hover {
+    text-decoration-style: solid;
+    background: rgba(106, 166, 255, 0.12);
+}
+
+.text-link-tg {
+    font-weight: 600;
+}
+
+.text-link-invite {
+    color: var(--text-muted, #9aa4b2);
+    text-decoration-style: dashed;
+}

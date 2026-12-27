@@ -43,12 +43,42 @@ type MessageLink struct {
 
 // ParseMessageLink 解析一条消息链接。
 func ParseMessageLink(raw string) (MessageLink, error) {
+	return parseLink(raw, true)
+}
+
+// ParseChatLink 解析一条会话链接，消息 ID 可选（@name、t.me/name 也能解析）。
+func ParseChatLink(raw string) (MessageLink, error) {
+	return parseLink(raw, false)
+}
+
+// parseLink 是 ParseMessageLink / ParseChatLink 的公共实现。
+//
+// requireMessage 为 true 时强制要求带消息 ID（下载单条消息的场景），
+// 为 false 时允许只指向会话（点正文里的频道链接跳过去看最新消息）。
+func parseLink(raw string, requireMessage bool) (MessageLink, error) {
 	out := MessageLink{}
 	text := strings.TrimSpace(raw)
 	if text == "" {
 		return out, apperr.New(apperr.CodeInvalidArgument, "链接不能为空")
 	}
 	out.Raw = text
+
+	// 正文里的 @name 提法：等价于 t.me/name。
+	if strings.HasPrefix(text, "@") && !strings.ContainsAny(text, "/?#") {
+		name := strings.TrimPrefix(text, "@")
+		if name == "" {
+			return out, apperr.New(apperr.CodeInvalidArgument, "用户名不能为空")
+		}
+		out.Username = name
+		return out, nil
+	}
+	if !strings.Contains(text, "/") && !strings.Contains(text, "://") {
+		// 纯用户名也接受（调用方偶尔会直接传 name）。
+		if isPlainUsername(text) {
+			out.Username = text
+			return out, nil
+		}
+	}
 
 	// 补协议再按 URL 解析；tg://resolve?domain=... 也一并归一化。
 	normalized := text
@@ -145,11 +175,125 @@ func ParseMessageLink(raw string) (MessageLink, error) {
 	if out.Username == "" && out.InternalID == 0 {
 		return out, apperr.New(apperr.CodeInvalidArgument, "链接里没有可识别的会话："+text)
 	}
-	if out.MessageID <= 0 {
+	if requireMessage && out.MessageID <= 0 {
 		return out, apperr.New(apperr.CodeInvalidArgument,
 			"链接里没有消息 ID，请复制某条消息的链接（形如 https://t.me/name/123）")
 	}
 	return out, nil
+}
+
+// isPlainUsername 判断字符串是否像一个 Telegram 用户名（不需要协议与斜杠）。
+func isPlainUsername(s string) bool {
+	if len(s) < 4 || len(s) > 40 {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// 正文链接的两种种类。
+const (
+	// LinkKindTG Telegram 会话/消息链接（点开要跳到对应频道）。
+	LinkKindTG = "tg"
+	// LinkKindWeb 普通网页（交给系统浏览器打开）。
+	LinkKindWeb = "web"
+	// LinkKindInvite 频道邀请链接（t.me/+hash、t.me/joinchat/hash）。
+	//
+	// 这种链接没法用用户名解析，必须先加入才能跳，界面据此给提示。
+	LinkKindInvite = "invite"
+)
+
+// NormalizeTextLink 归一化正文里出现的链接，并判断它是会话链接还是普通网页。
+//
+// 返回 (可解析的地址, 种类, 是否有效)。tg://resolve?domain=… 保留成
+// https://resolve?domain=…，由 ParseChatLink 里的 resolve 分支处理。
+func NormalizeTextLink(raw string) (string, string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", false
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(s, "@") && isPlainUsername(strings.TrimPrefix(s, "@")) {
+		return "https://t.me/" + strings.TrimPrefix(s, "@"), LinkKindTG, true
+	}
+	if strings.HasPrefix(lower, "tg://") {
+		return "https://" + s[len("tg://"):], LinkKindTG, true
+	}
+
+	rest := lower
+	hasScheme := false
+	for _, prefix := range []string{"https://", "http://"} {
+		if strings.HasPrefix(rest, prefix) {
+			rest = strings.TrimPrefix(rest, prefix)
+			hasScheme = true
+			break
+		}
+	}
+	rest = strings.TrimPrefix(rest, "www.")
+
+	for _, host := range []string{"t.me/", "telegram.me/", "telegram.dog/"} {
+		if strings.HasPrefix(rest, host) {
+			tail := strings.TrimPrefix(rest, host)
+			// 邀请链接：t.me/+hash、t.me/joinchat/hash，走不了用户名校验。
+			if strings.HasPrefix(tail, "+") || strings.HasPrefix(tail, "joinchat/") {
+				return "https://" + rest, LinkKindInvite, true
+			}
+			return "https://" + rest, LinkKindTG, true
+		}
+	}
+	if hasScheme {
+		return s, LinkKindWeb, true
+	}
+	return "", "", false
+}
+
+// ChatTarget 是一条会话链接解析后的定位结果。
+type ChatTarget struct {
+	// URL 原始链接。
+	URL string `json:"url"`
+	// Chat 会话。
+	Chat Chat `json:"chat"`
+	// MessageID 要定位的消息 ID（0 表示只看会话最新消息）。
+	MessageID int `json:"messageId"`
+	// ThreadID 话题 ID（0 表示无）。
+	ThreadID int `json:"threadId"`
+	// CommentID 评论 ID（0 表示无）。
+	CommentID int `json:"commentId"`
+}
+
+// ResolveChatLink 把会话链接解析成会话与消息定位信息。
+//
+// 与 ResolveMessageLink 的区别：这里允许链接里没有消息 ID（@name、t.me/name），
+// 点正文里的频道链接时只需要跳到那个频道。
+func (c *Client) ResolveChatLink(ctx context.Context, raw string) (ChatTarget, error) {
+	link, err := ParseChatLink(raw)
+	if err != nil {
+		return ChatTarget{}, err
+	}
+
+	manager := c.Peers(ctx)
+	if manager == nil {
+		return ChatTarget{}, apperr.New(apperr.CodeNotLoggedIn, "尚未连接到 Telegram，请先登录")
+	}
+
+	peer, err := c.peerOfLink(ctx, manager, link)
+	if err != nil {
+		return ChatTarget{}, err
+	}
+
+	return ChatTarget{
+		URL:       raw,
+		Chat:      chatOfPeer(peer),
+		MessageID: link.MessageID,
+		ThreadID:  link.ThreadID,
+		CommentID: link.CommentID,
+	}, nil
 }
 
 // LinkTarget 是链接解析后的会话与消息定位信息。

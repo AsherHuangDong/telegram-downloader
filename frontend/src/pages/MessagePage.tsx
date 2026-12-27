@@ -1,4 +1,4 @@
-﻿// 消息页：浏览会话消息、搜索消息，勾选含媒体的消息加入下载队列。
+// 消息页：浏览会话消息、搜索消息，勾选含媒体的消息加入下载队列。
 import {useEffect, useMemo, useRef, useState} from "react";
 import {batch, chats, dialogs, player, send} from "../api";
 import type {
@@ -7,6 +7,7 @@ import type {
     ItemSpec,
     Message,
     SearchHit,
+    TextLink,
 } from "../api";
 import {
     errorMessage,
@@ -536,6 +537,75 @@ function renderText(text: string, onTag?: (tag: string) => void) {
     );
 }
 
+/** renderRich 渲染一段正文：链接可点（跳频道 / 开浏览器），其余照旧认 #标签。
+ *
+ * 链接位置来自后端（按码点算偏移），这里用 Array.from 切，避免 emoji、
+ * 中文被按 UTF-16 切错位导致点到的文字和链接对不上。
+ */
+function renderRich(
+    text: string,
+    links: TextLink[] | null | undefined,
+    onTag?: (tag: string) => void,
+    onLink?: (link: TextLink) => void
+) {
+    if (!links || links.length === 0) {
+        return renderText(text, onTag);
+    }
+
+    const chars = Array.from(text);
+    const sorted = [...links].sort((a, b) => a.offset - b.offset);
+    const segments: {text: string; link?: TextLink}[] = [];
+    let cursor = 0;
+    for (const link of sorted) {
+        const start = link.offset;
+        const end = link.offset + link.length;
+        if (start < cursor || link.length <= 0 || end > chars.length) {
+            continue;
+        }
+        if (start > cursor) {
+            segments.push({text: chars.slice(cursor, start).join("")});
+        }
+        segments.push({text: chars.slice(start, end).join(""), link});
+        cursor = end;
+    }
+    if (cursor < chars.length) {
+        segments.push({text: chars.slice(cursor).join("")});
+    }
+
+    return segments.map((seg, i) => {
+        if (!seg.link) {
+            return <span key={i}>{renderText(seg.text, onTag)}</span>;
+        }
+        const link = seg.link;
+        const cls =
+            link.kind === "tg"
+                ? "text-link text-link-tg"
+                : link.kind === "invite"
+                ? "text-link text-link-invite"
+                : "text-link";
+        return (
+            <span
+                key={i}
+                className={cls}
+                title={
+                    link.kind === "tg"
+                        ? `打开 ${link.url}`
+                        : link.kind === "invite"
+                        ? `频道邀请链接：需要先加入（用浏览器打开 ${link.url}）`
+                        : `用浏览器打开 ${link.url}`
+                }
+                onClick={(e) => {
+                    // 点链接不能顺带触发「定位到这条消息」。
+                    e.stopPropagation();
+                    onLink?.(link);
+                }}
+            >
+                {seg.text}
+            </span>
+        );
+    });
+}
+
 /** formatDuration 把秒数转成 mm:ss / h:mm:ss。 */
 function formatDuration(seconds: number) {
     const s = Math.max(0, Math.round(seconds));
@@ -711,6 +781,7 @@ function MessageRow({
     onSaveAs,
     onForward,
     onTag,
+    onLink,
     onOpen,
     onDelete,
     onReply,
@@ -729,6 +800,8 @@ function MessageRow({
     onSaveAs?: (msg: Message) => void;
     onForward?: (msgs: Message[]) => void;
     onTag?: (tag: string) => void;
+    /** onLink 点正文里的链接（跳频道 / 开浏览器）。 */
+    onLink?: (link: TextLink) => void;
     onOpen: (msg: Message) => void;
     onDelete?: (grp: MessageGroup) => void;
     onReply?: (msg: Message) => void;
@@ -738,7 +811,10 @@ function MessageRow({
     const multi = mediaMsgs.length > 1;
     const primary = msgs[0];
     // 相册的文案通常只挂在其中一条上，取第一条有文字的。
-    const text = msgs.find((m) => m.text)?.text ?? "";
+    // 链接的位置是相对「这条文案」算的，所以文案和链接必须取自同一条消息。
+    const textMsg = msgs.find((m) => m.text);
+    const text = textMsg?.text ?? "";
+    const textLinks = textMsg?.links;
     const allSelected =
         mediaMsgs.length > 0 && mediaMsgs.every((m) => sel[m.id]);
     const selectedItems = mediaMsgs.filter((m) => sel[m.id]);
@@ -813,7 +889,7 @@ function MessageRow({
                         </div>
                         {text && (
                             <div className="message-text media-caption">
-                                {renderText(text, onTag)}
+                                {renderRich(text, textLinks, onTag, onLink)}
                             </div>
                         )}
                         {selectedItems.length > 0 && (
@@ -914,7 +990,7 @@ function MessageRow({
                             放到上面会让人以为「文字」和「文件」是两条消息。 */}
                         {text && (
                             <div className="message-text media-caption">
-                                {renderText(text, onTag)}
+                                {renderRich(text, textLinks, onTag, onLink)}
                             </div>
                         )}
 
@@ -1008,6 +1084,7 @@ export function MessagePage({
     seedKeyword = "",
     onStartDownload,
     onStartChat,
+    onOpenChat,
 }: {
     chat: Chat;
     /** defaultDir 来自设置页的默认下载目录。 */
@@ -1020,6 +1097,8 @@ export function MessagePage({
     seedKeyword?: string;
     onStartDownload: (dir: string, items: ItemSpec[]) => Promise<void>;
     onStartChat: (chatName: string, dir: string, kind: string, limit: number) => Promise<void>;
+    /** onOpenChat 点消息里的 Telegram 链接时，切到目标会话并定位到消息。 */
+    onOpenChat?: (chat: Chat, messageId: number) => void;
 }) {
     const [messages, setMessages] = useState<Message[]>([]);
     const [offsetId, setOffsetId] = useState(0);
@@ -1348,6 +1427,45 @@ export function MessagePage({
         runSearch(q, 0, false);
         if (listRef.current) {
             listRef.current.scrollTop = 0;
+        }
+    };
+
+    /** openMsgLink 点正文里的链接：Telegram 链接跳到对应频道（带消息 ID 就定位那条），
+     * 普通网页交给系统浏览器；打不开时（没加入频道 / 用户名失效）用提示条说清楚。 */
+    const openMsgLink = async (link: TextLink) => {
+        if (link.kind === "invite") {
+            // 邀请链接没法用用户名解析，只能先把链接给浏览器，让人在 Telegram 里加入。
+            setNote(
+                "这是频道邀请链接：先在 Telegram 里加入该频道，之后点它就能跳过去"
+            );
+            try {
+                await dialogs.openUrl(link.url);
+            } catch {
+                // 提示已经给过了，这里不再覆盖。
+            }
+            return;
+        }
+        if (link.kind !== "tg") {
+            try {
+                await dialogs.openUrl(link.url);
+            } catch (err) {
+                setNote(errorMessage(err));
+            }
+            return;
+        }
+        setNote(`正在打开 ${link.url} …`);
+        try {
+            const target = await chats.openLink(link.url);
+            if (onOpenChat) {
+                onOpenChat(target.chat, target.messageId);
+            }
+            setNote(
+                target.messageId > 0
+                    ? `已跳到「${target.chat.title}」第 ${target.messageId} 条`
+                    : `已跳到「${target.chat.title}」`
+            );
+        } catch (err) {
+            setNote(`打不开这个链接：${errorMessage(err)}`);
         }
     };
 
@@ -2049,6 +2167,7 @@ export function MessagePage({
                         }
                         onForward={setForwardMsgs}
                         onTag={searchTag}
+                        onLink={openMsgLink}
                         onOpen={openMedia}
                         onDelete={(g) => setConfirmDelete(g)}
                         onReply={(m) => {

@@ -63,6 +63,8 @@ type Message struct {
 	GroupedID int `json:"groupedId"`
 	// Outgoing 是否是自己发出的消息。
 	Outgoing bool `json:"outgoing"`
+	// Links 正文里的可点击链接（会按文字位置切好，前端直接渲染）。
+	Links []TextLink `json:"links,omitempty"`
 }
 
 // MessageQuery 是消息历史查询参数。
@@ -246,6 +248,9 @@ func messageView(m *tg.Message) (Message, bool) {
 	}
 	if grouped, ok := m.GetGroupedID(); ok {
 		view.GroupedID = int(grouped)
+	}
+	if entities, ok := m.GetEntities(); ok {
+		view.Links = textLinks(m.Message, entities)
 	}
 
 	if rawMedia, ok := m.GetMedia(); ok {

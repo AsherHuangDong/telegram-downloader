@@ -41,6 +41,16 @@ export function ListMessages(chatID: number, offsetID: number, limit: number, ki
 }
 
 /**
+ * OpenLink 打开正文里的一条会话链接：解析出会话与目标消息，交给界面跳过去。
+ * 
+ * 链接可以是 t.me/name、t.me/name/123、t.me/c/<id>/123、@name 或 tg://。
+ * 频道没加入 / 用户名不存在时返回明确的错误，界面据此提示「打不开」。
+ */
+export function OpenLink(ref: string): $CancellablePromise<[telegram$0.ChatTarget, $models.ErrorPayload | null]> {
+    return $Call.ByID(3865761364, ref);
+}
+
+/**
  * SearchMessages 搜索消息：chatID 为 0 时在全部会话里搜，否则只搜该会话。
  * 
  * kind 取值 all / media / photo / document；photo 与 document 交给服务端过滤器，

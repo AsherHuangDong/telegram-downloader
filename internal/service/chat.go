@@ -16,6 +16,18 @@ func NewChatService(client *telegram.Client) *ChatService {
 	return &ChatService{client: client}
 }
 
+// OpenLink 打开正文里的一条会话链接：解析出会话与目标消息，交给界面跳过去。
+//
+// 链接可以是 t.me/name、t.me/name/123、t.me/c/<id>/123、@name 或 tg://。
+// 频道没加入 / 用户名不存在时返回明确的错误，界面据此提示「打不开」。
+func (s *ChatService) OpenLink(ref string) (telegram.ChatTarget, *ErrorPayload) {
+	target, err := s.client.ResolveChatLink(context.Background(), ref)
+	if err != nil {
+		return telegram.ChatTarget{}, ptr(Failure(err))
+	}
+	return target, nil
+}
+
 // ListChats 分页返回会话列表。
 func (s *ChatService) ListChats(offset int, limit int, search string) ([]telegram.Chat, *ErrorPayload) {
 	chats, err := s.client.ListChats(context.Background(), telegram.ChatQuery{

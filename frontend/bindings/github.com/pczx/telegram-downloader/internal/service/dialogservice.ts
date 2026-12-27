@@ -56,6 +56,13 @@ export function OpenFile(path: string): $CancellablePromise<$models.ErrorPayload
 }
 
 /**
+ * OpenURL 用系统默认浏览器打开一个 http/https 链接。
+ */
+export function OpenURL(raw: string): $CancellablePromise<$models.ErrorPayload | null> {
+    return $Call.ByID(2497975311, raw);
+}
+
+/**
  * RevealFile 在文件管理器中定位到指定文件。
  */
 export function RevealFile(path: string): $CancellablePromise<$models.ErrorPayload | null> {

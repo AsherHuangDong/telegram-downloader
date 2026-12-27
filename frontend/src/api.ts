@@ -30,6 +30,8 @@ export type {
     Message,
     MessageMedia,
     MessagePage,
+    TextLink,
+    ChatTarget,
     LoginState,
     LoginStage,
     DesktopAccount,
@@ -177,6 +179,9 @@ export const auth = {
 // ---- 会话与消息 ----
 
 export const chats = {
+    /** openLink 解析消息正文里的会话链接（t.me/name/123、@name 等），返回会话与目标消息。 */
+    openLink: async (ref: string) =>
+        unwrap(await ChatService.OpenLink(ref), "打不开这个链接"),
     list: async (offset: number, limit: number, search: string) =>
         unwrap(
             await ChatService.ListChats(offset, limit, search),
@@ -465,6 +470,9 @@ export const dialogs = {
         unwrapVoid(await DialogService.OpenDirectory(dir)),
     openFile: async (path: string) =>
         unwrapVoid(await DialogService.OpenFile(path)),
+    /** openUrl 用系统默认浏览器打开 http/https 链接。 */
+    openUrl: async (url: string) =>
+        unwrapVoid(await DialogService.OpenURL(url)),
     revealFile: async (path: string) =>
         unwrapVoid(await DialogService.RevealFile(path)),
 };

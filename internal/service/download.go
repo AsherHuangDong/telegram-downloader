@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -382,6 +383,18 @@ func (s *DialogService) OpenDirectory(dir string) *ErrorPayload {
 
 	if err = launch(dir); err != nil {
 		return ptr(Failuref(apperr.CodeIO, "打开目录失败："+err.Error()))
+	}
+	return nil
+}
+
+// OpenURL 用系统默认浏览器打开一个 http/https 链接。
+func (s *DialogService) OpenURL(raw string) *ErrorPayload {
+	u := strings.TrimSpace(raw)
+	if !strings.HasPrefix(strings.ToLower(u), "http://") && !strings.HasPrefix(strings.ToLower(u), "https://") {
+		return ptr(Failuref(apperr.CodeInvalidArgument, "只支持 http/https 链接："+raw))
+	}
+	if err := launch(u); err != nil {
+		return ptr(Failuref(apperr.CodeIO, "打开链接失败："+err.Error()))
 	}
 	return nil
 }

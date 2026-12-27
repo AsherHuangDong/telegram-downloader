@@ -9,6 +9,7 @@ export {
 
 export type {
     Chat,
+    ChatTarget,
     DeleteRequest,
     DesktopAccount,
     ExportResult,
@@ -27,6 +28,7 @@ export type {
     SendTextRequest,
     SendTextResult,
     Status,
+    TextLink,
     UploadProgress,
     UploadRequest,
     UploadResult

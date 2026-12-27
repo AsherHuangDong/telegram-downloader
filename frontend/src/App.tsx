@@ -187,6 +187,13 @@ function App() {
         [chat, refreshTasks]
     );
 
+    // 点消息正文里的 Telegram 链接：切到目标会话，并定位到那条消息（没有消息 ID 就只看最新）。
+    const handleOpenChat = useCallback((next: Chat, messageId: number) => {
+        setChat(next);
+        setSeedKeyword("");
+        setJump((prev) => ({id: messageId ?? 0, n: prev.n + 1}));
+    }, []);
+
     const handleLogout = async () => {
         try {
             await auth.logout();
@@ -354,6 +361,7 @@ function App() {
                                 seedKeyword={seedKeyword}
                                 onStartDownload={handleStartDownload}
                                 onStartChat={handleStartChat}
+                                onOpenChat={handleOpenChat}
                             />
                         ) : (
                             <div className="chat-empty">
