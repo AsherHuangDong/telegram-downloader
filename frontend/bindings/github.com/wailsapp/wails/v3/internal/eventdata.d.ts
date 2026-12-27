@@ -16,6 +16,7 @@ declare module "@wailsio/runtime" {
     namespace Events {
         interface CustomEvents {
             "dl:progress": service$0.DownloadPayload;
+            "rules:run": service$0.RuleRun;
             "send:progress": telegram$0.UploadProgress;
             "time": string;
         }

@@ -278,6 +278,22 @@ export interface MessageExportRequest {
 }
 
 /**
+ * RuleRun 是一次规则运行的结果。
+ */
+export interface RuleRun {
+    "ruleId": number;
+    "ruleName": string;
+    "scanned": number;
+    "matched": number;
+    "newHits": number;
+    "taskId": string;
+    "baseline": number;
+    "includeOld": boolean;
+    "message": string;
+    "at": number;
+}
+
+/**
  * ServeRequest 是启动服务的参数：既可以直接给链接，也可以给会话 + 消息 ID。
  */
 export interface ServeRequest {

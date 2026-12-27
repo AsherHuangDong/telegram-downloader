@@ -6,5 +6,7 @@ export type {
     IndexChat,
     MsgEntry,
     MsgQuery,
+    Rule,
+    RuleHit,
     Settings
 } from "./models.js";

@@ -2568,3 +2568,186 @@ body {
     font-size: 12px;
     margin-top: 2px;
 }
+
+/* ---- 规则页 ---- */
+.rules-page {
+    gap: 10px;
+}
+
+.rule-draft {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+}
+
+.rule-draft-row {
+    align-items: flex-end;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+}
+
+.rule-field {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    font-size: 12px;
+    gap: 4px;
+    min-width: 160px;
+}
+
+.rule-field-wide {
+    flex: 2;
+    min-width: 260px;
+}
+
+.rule-field-sm {
+    flex: 0 0 110px;
+    min-width: 90px;
+}
+
+.rule-field > span {
+    color: var(--text-muted);
+}
+
+.rule-select {
+    max-width: 100%;
+}
+
+.rule-dir {
+    display: flex;
+    gap: 6px;
+}
+
+.rule-dir .input {
+    flex: 1;
+}
+
+.rule-draft-actions {
+    display: flex;
+    gap: 8px;
+    justify-content: flex-end;
+}
+
+.rule-list {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: 6px;
+    min-height: 0;
+    overflow-y: auto;
+}
+
+.rule-card {
+    align-items: center;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    display: flex;
+    gap: 10px;
+    padding: 10px 12px;
+}
+
+.rule-card.is-off {
+    opacity: 0.62;
+}
+
+.rule-check {
+    display: flex;
+}
+
+.rule-main {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+}
+
+.rule-name {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    font-weight: 600;
+    gap: 6px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.rule-cond,
+.rule-meta {
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.rule-actions {
+    display: flex;
+    flex-shrink: 0;
+    gap: 4px;
+}
+
+.rule-hits-header {
+    align-items: center;
+    display: flex;
+    font-size: 13px;
+    font-weight: 600;
+    gap: 10px;
+    margin-top: 6px;
+}
+
+.rule-hits {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 240px;
+    overflow-y: auto;
+    padding: 8px 10px;
+}
+
+.rule-hits-empty {
+    font-size: 12px;
+    padding: 6px 0;
+}
+
+.rule-hit-row {
+    align-items: center;
+    display: flex;
+    font-size: 12px;
+    gap: 10px;
+    padding: 3px 0;
+}
+
+.rule-hit-time {
+    flex: 0 0 132px;
+}
+
+.rule-hit-rule {
+    flex: 0 0 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.rule-hit-name {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.rule-hit-detail {
+    flex: 0 0 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}

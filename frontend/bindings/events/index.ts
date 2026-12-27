@@ -14,6 +14,11 @@ import "../github.com/wailsapp/wails/v3/internal/eventcreate.js";
 export const DlProgress = "dl:progress";
 
 /**
+ * Name of the custom event "rules:run".
+ */
+export const RulesRun = "rules:run";
+
+/**
  * Name of the custom event "send:progress".
  */
 export const SendProgress = "send:progress";

@@ -261,6 +261,48 @@ export interface MsgQuery {
 }
 
 /**
+ * Rule 是一条自动追新规则。
+ * 
+ * 语义：盯着 rule.ChatID 这个会话，只处理比 LastSeenID 新的媒体消息；
+ * 关键词 / 类型 / 大小都满足时执行动作（下载 / 只记录）。
+ */
+export interface Rule {
+    "id": number;
+    "name": string;
+    "enabled": boolean;
+    "chatId": number;
+    "chatName": string;
+    "keyword": string;
+    "kinds": string;
+    "minSize": number;
+    "maxSize": number;
+    "action": string;
+    "targetDir": string;
+    "lastSeenId": number;
+    "lastRun": number;
+    "hits": number;
+    "createdAt": number;
+}
+
+/**
+ * RuleHit 是一条规则命中记录，同一条消息对同一条规则只记一次。
+ */
+export interface RuleHit {
+    "id": number;
+    "ruleId": number;
+    "ruleName": string;
+    "chatId": number;
+    "chatName": string;
+    "messageId": number;
+    "fileName": string;
+    "size": number;
+    "action": string;
+    "status": string;
+    "detail": string;
+    "createdAt": number;
+}
+
+/**
  * Settings 是用户可调整的运行期设置。
  * 
  * 这几个值都会直接改变下载行为，所以每次启动都要读出来覆盖环境变量默认值，

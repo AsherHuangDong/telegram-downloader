@@ -239,8 +239,57 @@ CREATE INDEX IF NOT EXISTS idx_history_doc ON download_history (doc_id, status, 
 		return errors.Wrap(err, "create history doc index")
 	}
 
+	// v6：规则触发引擎。规则表存条件与动作，命中表存「这条消息被哪条规则处理过」，
+	// 后者同时充当幂等键：同一条消息不会被同一条规则重复处理。
+	const createRules = `
+CREATE TABLE IF NOT EXISTS rules (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT    NOT NULL DEFAULT '',
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    chat_id      INTEGER NOT NULL DEFAULT 0,
+    chat_name    TEXT    NOT NULL DEFAULT '',
+    keyword      TEXT    NOT NULL DEFAULT '',
+    kinds        TEXT    NOT NULL DEFAULT '',
+    min_size     INTEGER NOT NULL DEFAULT 0,
+    max_size     INTEGER NOT NULL DEFAULT 0,
+    action       TEXT    NOT NULL DEFAULT 'download',
+    target_dir   TEXT    NOT NULL DEFAULT '',
+    last_seen_id INTEGER NOT NULL DEFAULT 0,
+    last_run     INTEGER NOT NULL DEFAULT 0,
+    hits         INTEGER NOT NULL DEFAULT 0,
+    created_at   INTEGER NOT NULL DEFAULT 0
+)`
+	if _, err := h.db.ExecContext(ctx, createRules); err != nil {
+		return errors.Wrap(err, "create rules")
+	}
+
+	const createRuleHits = `
+CREATE TABLE IF NOT EXISTS rule_hits (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_id    INTEGER NOT NULL,
+    chat_id    INTEGER NOT NULL,
+    chat_name  TEXT    NOT NULL DEFAULT '',
+    message_id INTEGER NOT NULL,
+    file_name  TEXT    NOT NULL DEFAULT '',
+    size       INTEGER NOT NULL DEFAULT 0,
+    action     TEXT    NOT NULL DEFAULT '',
+    status     TEXT    NOT NULL DEFAULT 'ok',
+    detail     TEXT    NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (rule_id, chat_id, message_id)
+)`
+	if _, err := h.db.ExecContext(ctx, createRuleHits); err != nil {
+		return errors.Wrap(err, "create rule_hits")
+	}
+
+	const createRuleHitIndex = `
+CREATE INDEX IF NOT EXISTS idx_rule_hits_rule ON rule_hits (rule_id, id DESC)`
+	if _, err := h.db.ExecContext(ctx, createRuleHitIndex); err != nil {
+		return errors.Wrap(err, "create rule_hits index")
+	}
+
 	// 记录迁移版本（幂等：主键冲突即视为已执行）。
-	for _, version := range []int{1, 2, 3, 4, 5} {
+	for _, version := range []int{1, 2, 3, 4, 5, 6} {
 		if _, err := h.db.ExecContext(ctx,
 			`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
 			version, time.Now().UTC().Format(time.RFC3339),

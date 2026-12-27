@@ -10,6 +10,7 @@ import * as HistoryService from "./historyservice.js";
 import * as IndexService from "./indexservice.js";
 import * as LoginService from "./loginservice.js";
 import * as PlayerService from "./playerservice.js";
+import * as RulesService from "./rulesservice.js";
 import * as SendService from "./sendservice.js";
 import * as ServeService from "./serveservice.js";
 import * as SettingsService from "./settingsservice.js";
@@ -24,6 +25,7 @@ export {
     IndexService,
     LoginService,
     PlayerService,
+    RulesService,
     SendService,
     ServeService,
     SettingsService,
@@ -41,6 +43,7 @@ export type {
     JSONInspect,
     LinkPreview,
     MessageExportRequest,
+    RuleRun,
     ServeRequest,
     TargetPreview,
     Variant,

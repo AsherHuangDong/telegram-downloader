@@ -32,15 +32,17 @@ func init() {
 	application.RegisterEvent[string]("time")
 }
 
-func main() {
-	// 集中加载配置，启动即校验，失败快速退出。
+func main() {	// 集中加载配置，启动即校验，失败快速退出。
 	cfg, err := appcfg.Load()
 	if err != nil {
 		log.Fatalf("[main] 配置加载失败: %v", err)
 	}
 
 	// 打开本地存储：session/peers 用 bbolt，历史记录用 SQLite。
-	kv, err := store.OpenKV(cfg.SessionDir() + "/kv.db")
+	//
+	// bbolt 是独占锁：追更脚本（tgsearch）跑一次搜索时也会打开同一个 kv.db。
+	// 那种情况不该让客户端起不来——等它几十秒，比直接退出友好得多。
+	kv, err := openKVWithRetry(cfg.SessionDir()+"/kv.db", 90*time.Second)
 	if err != nil {
 		log.Fatalf("[main] 打开会话存储失败: %v", err)
 	}
@@ -97,6 +99,11 @@ func main() {
 	serveService := service.NewServeService(tgClient)
 	playerService := service.NewPlayerService(tgClient)
 
+	// 规则触发引擎：后台盯会话里的新消息，命中条件自动入队或只记命中。
+	rulesService := service.NewRulesService(history, tgClient, dlManager, func() string {
+		return settingsService.Get().DownloadDir
+	})
+
 	app := application.New(application.Options{
 		Name:        "telegram-downloader",
 		Description: "Telegram 文件下载管理器",
@@ -114,6 +121,7 @@ func main() {
 			application.NewService(sendService),
 			application.NewService(serveService),
 			application.NewService(playerService),
+			application.NewService(rulesService),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),
@@ -137,6 +145,22 @@ func main() {
 	sendService.Notify = func(p telegram.UploadProgress) {
 		app.Event.Emit(service.SendEvent, p)
 	}
+
+	// 规则跑完推一次：规则页据此刷新命中列表，任务页据此刷新任务。
+	rulesService.Notify = func(run service.RuleRun) {
+		app.Event.Emit(service.RulesEvent, run)
+	}
+
+	// 规则巡检在后台上跑，页面关掉也继续追新。
+	go func() {
+		// 等会话恢复完成再开始扫，避免开局全是「未登录」。
+		time.Sleep(25 * time.Second)
+		ticker := time.NewTicker(service.RuleLoopInterval())
+		defer ticker.Stop()
+		for range ticker.C {
+			_, _ = rulesService.RunAll()
+		}
+	}()
 
 	app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Title:  "Telegram 下载管理器",
@@ -170,5 +194,26 @@ func main() {
 
 	if err = app.Run(); err != nil {
 		log.Fatal(err)
+	}
+}
+
+// openKVWithRetry 在超时时间内反复尝试打开 bbolt 会话库。
+//
+// 同一个数据目录可能正被命令行工具（追更脚本的 tgsearch）占着，
+// 对方的搜索跑完就会释放锁，这里等着就行，不用让用户重开客户端。
+func openKVWithRetry(path string, timeout time.Duration) (*store.KV, error) {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		kv, err := store.OpenKV(path)
+		if err == nil {
+			return kv, nil
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			return nil, lastErr
+		}
+		log.Printf("[main] 会话库被占用，%s 后重试…", time.Second)
+		time.Sleep(time.Second)
 	}
 }

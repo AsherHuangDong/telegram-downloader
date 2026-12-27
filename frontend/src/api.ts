@@ -17,6 +17,7 @@ import * as SendService from "../bindings/github.com/pczx/telegram-downloader/in
 import * as ServeService from "../bindings/github.com/pczx/telegram-downloader/internal/service/serveservice";
 import * as PlayerService from "../bindings/github.com/pczx/telegram-downloader/internal/service/playerservice";
 import * as IndexService from "../bindings/github.com/pczx/telegram-downloader/internal/service/indexservice";
+import * as RulesService from "../bindings/github.com/pczx/telegram-downloader/internal/service/rulesservice";
 import * as telegramModels from "../bindings/github.com/pczx/telegram-downloader/internal/telegram/models";
 import * as downloadModels from "../bindings/github.com/pczx/telegram-downloader/internal/download/models";
 import * as storeModels from "../bindings/github.com/pczx/telegram-downloader/internal/store/models";
@@ -51,6 +52,8 @@ export type {
     IndexChat,
     MsgEntry,
     MsgQuery,
+    Rule,
+    RuleHit,
 } from "../bindings/github.com/pczx/telegram-downloader/internal/store/models";
 
 export type {
@@ -63,6 +66,7 @@ export type {
     TargetPreview,
     IndexPage,
     IndexSyncResult,
+    RuleRun,
 } from "../bindings/github.com/pczx/telegram-downloader/internal/service/models";
 
 export type {
@@ -346,6 +350,24 @@ export const history = {
             await HistoryService.Export(status, keyword),
             "导出失败"
         ),
+};
+
+// ---- 规则（自动追新） ----
+
+export const rules = {
+    /** list 返回全部规则（纯本地库）。 */
+    list: async (): Promise<storeModels.Rule[]> =>
+        unwrap(await RulesService.List(), "读取规则失败"),
+    save: async (r: storeModels.Rule): Promise<number> =>
+        unwrap(await RulesService.Save(r), "保存规则失败"),
+    remove: async (id: number) => unwrapVoid(await RulesService.Delete(id)),
+    /** hits 拿命中记录；ruleId 为 0 表示全部规则。 */
+    hits: async (ruleId: number, limit: number): Promise<storeModels.RuleHit[]> =>
+        unwrap(await RulesService.Hits(ruleId, limit), "读取规则命中失败"),
+    /** run 跑一次；includeOld=true 忽略水位，扫最近一页试跑。 */
+    run: async (ruleId: number, includeOld: boolean) =>
+        unwrap(await RulesService.Run(ruleId, includeOld), "运行规则失败"),
+    runAll: async () => unwrap(await RulesService.RunAll(), "运行全部规则失败"),
 };
 
 // ---- 设置 ----
