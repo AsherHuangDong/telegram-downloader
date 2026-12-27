@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useState} from "react";
+import {useCallback, useEffect, useRef, useState} from "react";
 import {Events} from "@wailsio/runtime";
 import {DlProgress} from "../bindings/events";
 import type {GovernanceAlert} from "./api";
@@ -49,6 +49,14 @@ function App() {
     const [seedKeyword, setSeedKeyword] = useState("");
     const [tasks, setTasks] = useState<Task[]>([]);
     const [toast, setToast] = useState("");
+    // 返回栈：从链接 / 搜索结果跳走时把「原来的会话 + 正在看的那条」压进来，
+    // 点左上角「返回」按原样回去。普通点左侧会话列表会清空它。
+    const [frames, setFrames] = useState<{chat: Chat; messageId: number}[]>([]);
+    // 当前会话和「正在看的那条」用 ref 同步住，事件回调里要读最新值。
+    const chatRef = useRef<Chat | null>(null);
+    const anchorRef = useRef(0);
+    // framesRef 与 frames 同步保存，回调里要读到最新栈（state 是异步的）。
+    const framesRef = useRef<{chat: Chat; messageId: number}[]>([]);
     // 定时巡检发现新东西时的横幅（比 toast 久，等用户自己关）。
     const [govAlert, setGovAlert] = useState<GovernanceAlert | null>(null);
 
@@ -187,18 +195,68 @@ function App() {
         [chat, refreshTasks]
     );
 
-    // 点消息正文里的 Telegram 链接：切到目标会话，并定位到那条消息（没有消息 ID 就只看最新）。
-    const handleOpenChat = useCallback((next: Chat, messageId: number) => {
+    // chatRef 跟着 chat 同步，事件回调里读最新会话。
+    useEffect(() => {
+        chatRef.current = chat;
+    }, [chat]);
+
+    /** goChat 换会话并定位：cur 与目标不同就把「原来的会话 + 正在看的那条」压进返回栈。 */
+    const goChat = useCallback((next: Chat, messageId: number, push: boolean) => {
+        const cur = chatRef.current;
+        if (push && cur && cur.id !== next.id) {
+            const from = {chat: cur, messageId: anchorRef.current};
+            const nextFrames = [...framesRef.current, from];
+            framesRef.current = nextFrames;
+            setFrames(nextFrames);
+        }
+        anchorRef.current = messageId;
+        chatRef.current = next;
         setChat(next);
         setSeedKeyword("");
-        setJump((prev) => ({id: messageId ?? 0, n: prev.n + 1}));
+        setJump((prev) => ({id: messageId, n: prev.n + 1}));
     }, []);
+
+    // 点消息正文里的 Telegram 链接：切到目标会话，并定位到那条消息（没有消息 ID 就只看最新）。
+    const handleOpenChat = useCallback(
+        (next: Chat, messageId: number) => goChat(next, messageId, true),
+        [goChat]
+    );
+
+    /** goBack 回到上一个会话：定位回离开时正在看的那条。 */
+    const goBack = useCallback(() => {
+        const prev = framesRef.current;
+        if (prev.length === 0) {
+            return;
+        }
+        const from = prev[prev.length - 1];
+        const rest = prev.slice(0, -1);
+        framesRef.current = rest;
+        setFrames(rest);
+        anchorRef.current = from.messageId;
+        chatRef.current = from.chat;
+        setChat(from.chat);
+        setSeedKeyword("");
+        setJump((p) => ({id: from.messageId, n: p.n + 1}));
+    }, []);
+
+    // Alt+← 返回上一个会话，和浏览器 / 主流客户端的习惯一致。
+    useEffect(() => {
+        const onKey = (e: KeyboardEvent) => {
+            if (e.altKey && e.key === "ArrowLeft") {
+                e.preventDefault();
+                goBack();
+            }
+        };
+        window.addEventListener("keydown", onKey);
+        return () => window.removeEventListener("keydown", onKey);
+    }, [goBack]);
 
     const handleLogout = async () => {
         try {
             await auth.logout();
             setLoggedIn(false);
             setChat(null);
+            setFrames([]);
         } catch (err) {
             setToast(errorMessage(err));
         }
@@ -342,11 +400,14 @@ function App() {
                         <ChatListPage
                             activeId={chat?.id ?? 0}
                             onSelect={(next, messageId, keyword) => {
-                                setChat(next);
-                                setJump((prev) => ({
-                                    id: messageId ?? 0,
-                                    n: prev.n + 1,
-                                }));
+                                // 带 messageId 的是「从搜索结果跳进来」，算一次可返回的跳转；
+                                // 普通点会话则是一次全新选择，返回栈清空。
+                                const fromSearch = (messageId ?? 0) > 0;
+                                goChat(next, messageId ?? 0, fromSearch);
+                                if (!fromSearch) {
+                                    framesRef.current = [];
+                                    setFrames([]);
+                                }
                                 setSeedKeyword(keyword ?? "");
                             }}
                         />
@@ -362,6 +423,11 @@ function App() {
                                 onStartDownload={handleStartDownload}
                                 onStartChat={handleStartChat}
                                 onOpenChat={handleOpenChat}
+                                onAnchor={(id) => {
+                                    anchorRef.current = id;
+                                }}
+                                canGoBack={frames.length > 0}
+                                onBack={goBack}
                             />
                         ) : (
                             <div className="chat-empty">

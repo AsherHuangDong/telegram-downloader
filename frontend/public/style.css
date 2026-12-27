@@ -3032,3 +3032,57 @@ body {
     color: var(--text-muted, #9aa4b2);
     text-decoration-style: dashed;
 }
+
+/* ---- 会话标题栏：返回 + 标题 + 类型徽标 ---- */
+
+.chat-header {
+    flex-wrap: nowrap;
+    gap: 8px;
+}
+
+.btn-back {
+    align-items: center;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    color: var(--text-muted, #8a93a3);
+    cursor: pointer;
+    display: inline-flex;
+    flex: 0 0 auto;
+    gap: 4px;
+    font-size: 13px;
+    padding: 5px 8px 5px 6px;
+}
+
+.btn-back:hover {
+    background: var(--bg-hover, rgba(120, 140, 180, 0.12));
+    border-color: var(--border, rgba(120, 140, 180, 0.24));
+    color: var(--text, inherit);
+}
+
+.btn-back-arrow {
+    font-size: 15px;
+    line-height: 1;
+}
+
+.chat-header .header-title {
+    align-items: center;
+    min-width: 0;
+}
+
+.chat-header .header-title h2 {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.chat-type-badge {
+    border: 1px solid var(--border, rgba(120, 140, 180, 0.28));
+    border-radius: 999px;
+    color: var(--text-muted, #8a93a3);
+    flex: 0 0 auto;
+    font-size: 11px;
+    line-height: 1;
+    padding: 3px 7px;
+    white-space: nowrap;
+}

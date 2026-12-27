@@ -1,6 +1,7 @@
 // 消息页：浏览会话消息、搜索消息，勾选含媒体的消息加入下载队列。
 import {useEffect, useMemo, useRef, useState} from "react";
 import {batch, chats, dialogs, player, send} from "../api";
+import {ChatType} from "../api";
 import type {
     BatchPreview,
     Chat,
@@ -606,6 +607,18 @@ function renderRich(
     });
 }
 
+/** chatTypeLabel 会话类型的中文名：标题右侧的小徽标，和主流客户端一致。 */
+function chatTypeLabel(chat: Chat) {
+    switch (chat.type) {
+        case ChatType.ChatChannel:
+            return "频道";
+        case ChatType.ChatGroup:
+            return "群组";
+        default:
+            return "私聊";
+    }
+}
+
 /** formatDuration 把秒数转成 mm:ss / h:mm:ss。 */
 function formatDuration(seconds: number) {
     const s = Math.max(0, Math.round(seconds));
@@ -832,7 +845,7 @@ function MessageRow({
         .join(" ");
 
     return (
-        <div className={className}>
+        <div className={className} data-msg-id={primary.id}>
             <label className="message-check">
                 <input
                     type="checkbox"
@@ -1085,6 +1098,9 @@ export function MessagePage({
     onStartDownload,
     onStartChat,
     onOpenChat,
+    onAnchor,
+    canGoBack = false,
+    onBack,
 }: {
     chat: Chat;
     /** defaultDir 来自设置页的默认下载目录。 */
@@ -1099,6 +1115,11 @@ export function MessagePage({
     onStartChat: (chatName: string, dir: string, kind: string, limit: number) => Promise<void>;
     /** onOpenChat 点消息里的 Telegram 链接时，切到目标会话并定位到消息。 */
     onOpenChat?: (chat: Chat, messageId: number) => void;
+    /** onAnchor 滚动时把「正在看的那条」报给上层，返回上一个会话时用来回原位。 */
+    onAnchor?: (messageId: number) => void;
+    /** canGoBack 返回栈里还有没有上一个会话（决定左上角「返回」显不显示）。 */
+    canGoBack?: boolean;
+    onBack?: () => void;
 }) {
     const [messages, setMessages] = useState<Message[]>([]);
     const [offsetId, setOffsetId] = useState(0);
@@ -1138,6 +1159,8 @@ export function MessagePage({
     // 单文件下载默认直接落到当前下载目录（不弹系统窗口），想要系统窗口用行内「另存为」。
     const listRef = useRef<HTMLDivElement | null>(null);
     const footRef = useRef<HTMLTextAreaElement | null>(null);
+    // 返回栈用的「正在看哪条」：滚动时按时间节流上报，避免每帧都往上抛。
+    const lastAnchor = useRef({at: 0, id: 0});
 
     // 搜索状态：keyword 是输入框，activeKeyword 是已提交的查询；
     // activeKeyword 非空即进入「搜索结果」模式。
@@ -1469,6 +1492,30 @@ export function MessagePage({
         }
     };
 
+    /** reportAnchor 把当前列表顶上那条消息报给上层：返回上一个会话时靠它回到原位。
+     * 抬手指的是「正在看的那条」，不是最后一次跳转的那条。 */
+    const reportAnchor = (el: HTMLDivElement) => {
+        if (!onAnchor) {
+            return;
+        }
+        const now = Date.now();
+        if (now - lastAnchor.current.at < 600) {
+            return;
+        }
+        const slate = el.getBoundingClientRect().top;
+        const rows = el.querySelectorAll<HTMLElement>(".message-item[data-msg-id]");
+        for (const row of rows) {
+            if (row.getBoundingClientRect().bottom > slate + 8) {
+                const id = Number(row.dataset.msgId);
+                if (id > 0 && id !== lastAnchor.current.id) {
+                    lastAnchor.current = {at: now, id};
+                    onAnchor(id);
+                }
+                break;
+            }
+        }
+    };
+
     // 输入即搜：停顿 350ms 就查一次，清空输入回到历史列表。
     useEffect(() => {
         const q = keyword.trim();
@@ -1523,6 +1570,7 @@ export function MessagePage({
     };
 
     const onListScroll = (e: React.UIEvent<HTMLDivElement>) => {
+        reportAnchor(e.currentTarget);
         if (!isNearBottom(e.currentTarget)) {
             return;
         }
@@ -2045,13 +2093,26 @@ export function MessagePage({
 
     return (
         <div className="page message-page">
-            <div className="page-header">
+            <div className="page-header chat-header">
+                {canGoBack && (
+                    <button
+                        className="btn-back"
+                        title="返回上一个会话（Alt+←）"
+                        onClick={onBack}
+                    >
+                        <span className="btn-back-arrow">←</span>
+                        返回
+                    </button>
+                )}
                 <div className="header-title">
                     <ChatAvatar chat={chat} size={34} />
-                    <h2>{chat.title}</h2>
+                    <h2 title={chat.title}>{chat.title}</h2>
                     {chat.username && (
                         <span className="muted">@{chat.username}</span>
                     )}
+                    <span className="chat-type-badge" title="会话类型">
+                        {chatTypeLabel(chat)}
+                    </span>
                 </div>
                 <div className="batch-controls">
                     <button
