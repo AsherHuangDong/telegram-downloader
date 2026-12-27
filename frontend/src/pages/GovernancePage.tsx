@@ -4,10 +4,14 @@
 // - 统计：索引里有多少条、磁盘上还占多少、有多少记录已经找不到文件。
 // - 重复副本：同一份文件（document_id）被下了多次，留一份就够。
 // - 孤儿文件：下载目录里有、但库里没有任何记录的文件（手动放进去的、旧任务残留的）。
-import {useEffect, useState} from "react";
-import {dialogs, governance} from "../api";
-import type {Analysis, CleanResult, DupGroup} from "../api";
-import {errorMessage, formatDateTime, formatSize} from "../utils";
+import {useCallback, useEffect, useState} from "react";
+import {Events} from "@wailsio/runtime";
+import {dialogs, governance, settings} from "../api";
+import type {Analysis, CleanResult, DupGroup, GovernanceRunRecord, Settings} from "../api";
+import {errorMessage, formatDateTime, formatSize, formatTime} from "../utils";
+
+/** 可选巡检间隔（小时）。 */
+const INTERVAL_OPTIONS = [3, 6, 12, 24] as const;
 
 /** cleanSummary 把一次清理结果说成一句话。 */
 function cleanSummary(what: string, res: CleanResult): string {
@@ -23,6 +27,8 @@ function cleanSummary(what: string, res: CleanResult): string {
 
 export function GovernancePage() {
     const [data, setData] = useState<Analysis | null>(null);
+    const [runs, setRuns] = useState<GovernanceRunRecord[]>([]);
+    const [conf, setConf] = useState<Settings | null>(null);
     const [loading, setLoading] = useState(false);
     const [busy, setBusy] = useState("");
     const [error, setError] = useState("");
@@ -32,22 +38,49 @@ export function GovernancePage() {
     // 孤儿文件：勾选的路径。
     const [orphanSel, setOrphanSel] = useState<Record<string, boolean>>({});
 
+    /** applyData 把一次体检结果铺到界面上（保留已选的保留项，没变化就沿用）。 */
+    const applyData = useCallback((res: Analysis) => {
+        setData(res);
+        setDupKeep((prev) => {
+            const keep: Record<number, string> = {};
+            for (const g of res.groups ?? []) {
+                const copies = g.copies ?? [];
+                if (copies.length === 0) {
+                    continue;
+                }
+                const has = prev[g.docId] && copies.some((c) => c.path === prev[g.docId]);
+                // 用户选过、且那一份还在 → 沿用；否则默认留最新一份。
+                keep[g.docId] = has ? prev[g.docId] : copies[copies.length - 1].path;
+            }
+            return keep;
+        });
+        // 已经不存在的孤儿文件从勾选里去掉，避免删的时候报一堆失败。
+        setOrphanSel((prev) => {
+            const alive = new Set((res.orphans ?? []).map((o) => o.path));
+            const next: Record<string, boolean> = {};
+            for (const [k, v] of Object.entries(prev)) {
+                if (v && alive.has(k)) {
+                    next[k] = true;
+                }
+            }
+            return next;
+        });
+    }, []);
+
+    const loadRuns = useCallback(async () => {
+        try {
+            setRuns((await governance.runs(20)) ?? []);
+        } catch {
+            // 巡检历史读不到不影响体检结果，静默即可。
+        }
+    }, []);
+
     const analyze = async () => {
         setLoading(true);
         setError("");
         try {
-            const res = await governance.analyze();
-            setData(res);
-            const keep: Record<number, string> = {};
-            for (const g of res.groups ?? []) {
-                const copies = g.copies ?? [];
-                if (copies.length > 0) {
-                    // 默认留最后一份（最新下载的）。
-                    keep[g.docId] = copies[copies.length - 1].path;
-                }
-            }
-            setDupKeep(keep);
-            setOrphanSel({});
+            applyData(await governance.analyze());
+            await loadRuns();
         } catch (err) {
             setError(errorMessage(err));
         } finally {
@@ -55,9 +88,72 @@ export function GovernancePage() {
         }
     };
 
+    // 首次进页面：先看定时巡检有没有跑过，有就直接用缓存结果（不重复扫盘）。
     useEffect(() => {
-        void analyze();
-    }, []);
+        let alive = true;
+        void (async () => {
+            try {
+                const cached = await governance.last();
+                if (!alive) {
+                    return;
+                }
+                if (cached) {
+                    applyData(cached);
+                } else {
+                    await analyze();
+                }
+            } catch (err) {
+                if (alive) {
+                    setError(errorMessage(err));
+                }
+            }
+            if (alive) {
+                void loadRuns();
+                try {
+                    setConf(await settings.get());
+                } catch {
+                    // 设置读不到就只显示结果，不影响清理。
+                }
+            }
+        })();
+        return () => {
+            alive = false;
+        };
+    }, [applyData, loadRuns]);
+
+    // 后台巡检跑完会推事件：页面开着就实时刷新。
+    useEffect(() => {
+        const cancel = Events.On("governance:run", (event: any) => {
+            const res = event.data as Analysis;
+            if (res?.stats) {
+                applyData(res);
+                void loadRuns();
+            }
+        });
+        return () => {
+            cancel();
+        };
+    }, [applyData, loadRuns]);
+
+    /** saveConf 改设置（开关 / 间隔），失败就回滚提示。 */
+    const saveConf = async (patch: Partial<Settings>) => {
+        if (!conf) {
+            return;
+        }
+        const next = {...conf, ...patch};
+        setConf(next);
+        try {
+            const saved = await settings.update(next);
+            setConf(saved);
+        } catch (err) {
+            setError(errorMessage(err));
+            try {
+                setConf(await settings.get());
+            } catch {
+                // 读不回来就保持用户看到的选择，下次进页面会重新读。
+            }
+        }
+    };
 
     const cleanGroup = async (group: DupGroup) => {
         const keep = dupKeep[group.docId] ?? "";
@@ -185,6 +281,40 @@ export function GovernancePage() {
                     </div>
                     <div className="gov-card-sub">片库里可重新下载</div>
                 </div>
+            </div>
+
+            <div className="gov-auto">
+                <label className="gov-switch">
+                    <input
+                        type="checkbox"
+                        checked={conf?.governanceAuto ?? true}
+                        disabled={!conf}
+                        onChange={(e) =>
+                            void saveConf({governanceAuto: e.target.checked})
+                        }
+                    />
+                    <span>定时巡检</span>
+                </label>
+                <select
+                    className="input library-select library-select-sm"
+                    value={conf?.governanceIntervalHours ?? 6}
+                    disabled={!conf || !(conf?.governanceAuto ?? true)}
+                    onChange={(e) =>
+                        void saveConf({
+                            governanceIntervalHours: Number(e.target.value),
+                        })
+                    }
+                    title="多久跑一次巡检"
+                >
+                    {INTERVAL_OPTIONS.map((h) => (
+                        <option key={h} value={h}>
+                            每 {h} 小时
+                        </option>
+                    ))}
+                </select>
+                <span className="muted">
+                    定时巡检只读：扫库和下载目录，发现新的重复/孤儿才提醒，不会动任何文件。
+                </span>
             </div>
 
             <section className="gov-section">
@@ -349,6 +479,32 @@ export function GovernancePage() {
                                 {formatSize(o.size)} · {formatDateTime(o.modTime)}
                             </span>
                         </label>
+                    ))}
+                </div>
+            </section>
+            <section className="gov-section">
+                <div className="gov-section-head">
+                    <h3>巡检记录</h3>
+                    <span className="muted">
+                        最近 20 次（手动点「重新体检」与后台定时巡检都算）
+                    </span>
+                </div>
+                <div className="gov-body">
+                    {runs.length === 0 && (
+                        <div className="gov-empty">还没有巡检记录。</div>
+                    )}
+                    {runs.map((r) => (
+                        <div key={r.id} className="gov-run">
+                            <span className="gov-run-at">{formatTime(r.at)}</span>
+                            <span className={r.manual ? "badge" : "badge badge-done"}>
+                                {r.manual ? "手动" : "定时"}
+                            </span>
+                            <span className="muted gov-run-meta">
+                                重复 {r.dupGroups} 组（可回收 {formatSize(r.reclaimableBytes)}）
+                                · 孤儿 {r.orphans} 个 · 丢失 {r.missingFiles} 条 · 扫{" "}
+                                {r.scanned} 个文件
+                            </span>
+                        </div>
                     ))}
                 </div>
             </section>

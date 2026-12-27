@@ -300,8 +300,35 @@ CREATE INDEX IF NOT EXISTS idx_rule_hits_rule ON rule_hits (rule_id, id DESC)`
 		return errors.Wrap(err, "add download_history.file_missing")
 	}
 
+	// v8：治理巡检记录。每次体检（手动或定时）落一条，用来做「这次比上次多出什么」的比较，
+	// 也顺便给治理页留一份巡检历史。
+	const createGovRuns = `
+CREATE TABLE IF NOT EXISTS governance_runs (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    at               INTEGER NOT NULL,
+    manual           INTEGER NOT NULL DEFAULT 0,
+    index_entries    INTEGER NOT NULL DEFAULT 0,
+    downloaded_files INTEGER NOT NULL DEFAULT 0,
+    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+    missing_files    INTEGER NOT NULL DEFAULT 0,
+    dup_groups       INTEGER NOT NULL DEFAULT 0,
+    reclaimable_bytes INTEGER NOT NULL DEFAULT 0,
+    orphans          INTEGER NOT NULL DEFAULT 0,
+    orphan_bytes     INTEGER NOT NULL DEFAULT 0,
+    scanned          INTEGER NOT NULL DEFAULT 0,
+    dir              TEXT    NOT NULL DEFAULT ''
+)`
+	if _, err := h.db.ExecContext(ctx, createGovRuns); err != nil {
+		return errors.Wrap(err, "create governance_runs")
+	}
+	const createGovRunsIndex = `
+CREATE INDEX IF NOT EXISTS idx_governance_runs_at ON governance_runs (at DESC)`
+	if _, err := h.db.ExecContext(ctx, createGovRunsIndex); err != nil {
+		return errors.Wrap(err, "create governance_runs index")
+	}
+
 	// 记录迁移版本（幂等：主键冲突即视为已执行）。
-	for _, version := range []int{1, 2, 3, 4, 5, 6, 7} {
+	for _, version := range []int{1, 2, 3, 4, 5, 6, 7, 8} {
 		if _, err := h.db.ExecContext(ctx,
 			`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
 			version, time.Now().UTC().Format(time.RFC3339),

@@ -37,7 +37,8 @@ func TestSettingsRoundTrip(t *testing.T) {
 		t.Fatalf("未保存时应返回默认值，得到 %+v", got)
 	}
 
-	want := Settings{DownloadDir: `E:\media`, Threads: 8, FileLimit: 5, SpeedLimitKBps: 2048, SubfolderByChat: true}
+	want := Settings{DownloadDir: `E:\media`, Threads: 8, FileLimit: 5, SpeedLimitKBps: 2048,
+		SubfolderByChat: true, GovernanceIntervalHours: 6}
 	if err = SaveSettings(ctx, s, want); err != nil {
 		t.Fatal(err)
 	}

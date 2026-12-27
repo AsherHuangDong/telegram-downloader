@@ -4,6 +4,7 @@
 export type {
     DupCopy,
     DupGroup,
+    GovernanceRunRecord,
     HistoryRecord,
     IndexChat,
     MsgEntry,

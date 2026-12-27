@@ -47,9 +47,21 @@ export type {
     PartialRecord,
 } from "../bindings/github.com/pczx/telegram-downloader/internal/download/models";
 
+/** GovernanceAlert 是「定时巡检发现新情况」的提醒（只在事件里出现，不走 bindings）。 */
+export interface GovernanceAlert {
+    at: string;
+    newDupGroups: number;
+    newOrphans: number;
+    newMissing: number;
+    reclaimableBytes: number;
+    orphanBytes: number;
+    message: string;
+}
+
 export type {
     DupCopy,
     DupGroup,
+    GovernanceRunRecord,
     HistoryRecord,
     Settings,
     IndexChat,
@@ -385,6 +397,14 @@ export const governance = {
     /** analyze 做一次体检：统计 + 重复副本 + 下载目录里的孤儿文件。 */
     analyze: async (): Promise<serviceModels.Analysis> =>
         unwrap(await GovernanceService.Analyze(), "库体检失败"),
+    /** last 取最近一次体检的缓存结果（定时巡检跑过就不用重扫）。 */
+    last: async () => {
+        const [res, ok] = await GovernanceService.Last();
+        return ok ? res : null;
+    },
+    /** runs 取最近的巡检记录。 */
+    runs: async (limit: number) =>
+        unwrap(await GovernanceService.Runs(limit), "读取巡检记录失败"),
     /** deleteDuplicates 清掉某个文件除 keep 之外的所有副本（永久删除）。 */
     deleteDuplicates: async (
         docId: number,

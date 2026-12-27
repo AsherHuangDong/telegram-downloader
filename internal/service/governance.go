@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"os"
+	"sync"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -24,6 +25,8 @@ type GovernanceStore interface {
 	DupGroups(ctx context.Context, limit int) ([]store.DupGroup, error)
 	KnownPaths(ctx context.Context) (map[string]struct{}, error)
 	DeleteByPath(ctx context.Context, docID int64, path string) (int64, error)
+	AppendGovRun(ctx context.Context, rec store.GovernanceRunRecord) (int64, error)
+	ListGovRuns(ctx context.Context, limit int) ([]store.GovernanceRunRecord, error)
 }
 
 // Analysis 是一次「库体检」的结果。
@@ -58,10 +61,41 @@ type CleanResult struct {
 	Failed []string `json:"failed"`
 }
 
-// GovernanceService 负责库体检与重复/孤儿文件清理。
+// GovernanceEvent 是「体检跑完了」的推送事件名。
+const GovernanceEvent = "governance:run"
+
+// GovernanceAlertEvent 是「巡检发现新东西」的提醒事件名。
+const GovernanceAlertEvent = "governance:alert"
+
+// GovernanceAlert 是「这次巡检比上次多出需要处理的东西」的提醒。
+type GovernanceAlert struct {
+	// At 巡检时间。
+	At time.Time `json:"at"`
+	// NewDupGroups 新增的重复副本组数。
+	NewDupGroups int64 `json:"newDupGroups"`
+	// NewOrphans 新增的孤儿文件个数。
+	NewOrphans int64 `json:"newOrphans"`
+	// NewMissing 新增的「文件已不在」条数。
+	NewMissing int64 `json:"newMissing"`
+	// ReclaimableBytes / OrphanBytes 当前可回收和孤儿总字节。
+	ReclaimableBytes int64 `json:"reclaimableBytes"`
+	OrphanBytes      int64 `json:"orphanBytes"`
+	// Message 一句话说明，前端直接显示。
+	Message string `json:"message"`
+}
+
+// GovernanceService 负责库体检、重复/孤儿文件清理，以及定时巡检。
 type GovernanceService struct {
 	store GovernanceStore
 	dirFn func() string
+
+	mu   sync.Mutex
+	last *Analysis
+
+	// Notify 每次体检完都回调（前端可据此刷新治理页）。
+	Notify func(Analysis)
+	// Alert 只在「比上次多出要处理的东西」时回调。
+	Alert func(GovernanceAlert)
 }
 
 // NewGovernanceService 建治理服务；dirFn 返回当前下载目录。
@@ -69,8 +103,130 @@ func NewGovernanceService(s GovernanceStore, dirFn func() string) *GovernanceSer
 	return &GovernanceService{store: s, dirFn: dirFn}
 }
 
-// Analyze 做一次体检：统计 + 重复副本 + 孤儿文件。
+// Analyze 做一次手动体检，并落一条巡检记录。
 func (s *GovernanceService) Analyze() (Analysis, *ErrorPayload) {
+	return s.run(true)
+}
+
+// RunAuto 做一次定时巡检（与手动体检同一套流程，只是标记来源）。
+func (s *GovernanceService) RunAuto() (Analysis, *ErrorPayload) {
+	return s.run(false)
+}
+
+// Last 返回最近一次体检的缓存结果；还没跑过时 ok=false。
+func (s *GovernanceService) Last() (Analysis, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.last == nil {
+		return Analysis{}, false
+	}
+	return *s.last, true
+}
+
+// Runs 返回最近的巡检记录（新的在前）。
+func (s *GovernanceService) Runs(limit int) ([]store.GovernanceRunRecord, *ErrorPayload) {
+	list, err := s.store.ListGovRuns(context.Background(), limit)
+	if err != nil {
+		return nil, ptr(Failure(err))
+	}
+	return list, nil
+}
+
+// run 是体检的唯一入口：算结果 → 落库 → 和上次比 → 回调。
+func (s *GovernanceService) run(manual bool) (Analysis, *ErrorPayload) {
+	out, errp := s.analyze()
+	if errp != nil {
+		return out, errp
+	}
+
+	runs, err := s.store.ListGovRuns(context.Background(), 1)
+	if err != nil {
+		return out, ptr(Failure(err))
+	}
+	var prev *store.GovernanceRunRecord
+	if len(runs) > 0 {
+		prev = &runs[0]
+	}
+
+	rec := store.GovernanceRunRecord{
+		At:               out.At.Unix(),
+		Manual:           manual,
+		IndexEntries:     out.Stats.IndexEntries,
+		DownloadedFiles:  out.Stats.DownloadedFiles,
+		DownloadedBytes:  out.Stats.DownloadedBytes,
+		MissingFiles:     out.Stats.MissingFiles,
+		DupGroups:        out.Stats.DupGroups,
+		ReclaimableBytes: out.Stats.ReclaimableBytes,
+		Orphans:          int64(len(out.Orphans)),
+		OrphanBytes:      out.OrphanBytes,
+		Scanned:          int64(out.Scanned),
+		Dir:              out.Dir,
+	}
+	if _, err := s.store.AppendGovRun(context.Background(), rec); err != nil {
+		return out, ptr(Failure(err))
+	}
+
+	s.mu.Lock()
+	s.last = &out
+	s.mu.Unlock()
+
+	if s.Notify != nil {
+		s.Notify(out)
+	}
+
+	// 只有定时巡检才提醒，而且必须是「比上次更糟」才提醒，避免天天弹同样的东西。
+	if prev != nil && !manual && s.Alert != nil {
+		alert := GovernanceAlert{
+			At:               out.At,
+			NewDupGroups:     rec.DupGroups - prev.DupGroups,
+			NewOrphans:       rec.Orphans - prev.Orphans,
+			NewMissing:       rec.MissingFiles - prev.MissingFiles,
+			ReclaimableBytes: rec.ReclaimableBytes,
+			OrphanBytes:      rec.OrphanBytes,
+		}
+		if alert.NewDupGroups > 0 || alert.NewOrphans > 0 || alert.NewMissing > 0 {
+			alert.Message = buildAlertMessage(alert)
+			s.Alert(alert)
+		}
+	}
+	return out, nil
+}
+
+// buildAlertMessage 拼一句人话。
+func buildAlertMessage(a GovernanceAlert) string {
+	parts := make([]string, 0, 3)
+	if a.NewDupGroups > 0 {
+		parts = append(parts, "新增 "+itoa64(a.NewDupGroups)+" 组重复副本")
+	}
+	if a.NewOrphans > 0 {
+		parts = append(parts, "新增 "+itoa64(a.NewOrphans)+" 个孤儿文件")
+	}
+	if a.NewMissing > 0 {
+		parts = append(parts, "新增 "+itoa64(a.NewMissing)+" 条文件已不在的记录")
+	}
+	return strings.Join(parts, "，") + "。当前可回收 " + formatBytes(a.ReclaimableBytes) +
+		"，孤儿占 " + formatBytes(a.OrphanBytes)
+}
+
+// formatBytes 把字节数转成人看的大小。
+func formatBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return itoa64(n) + " B"
+	}
+	div, exp := int64(unit), 0
+	for x := n / unit; x >= unit && exp < 3; x /= unit {
+		div *= unit
+		exp++
+	}
+	whole := n / div
+	frac := (n % div) * 10 / div
+	units := []string{"KB", "MB", "GB", "TB"}
+	return itoa64(whole) + "." + itoa64(frac) + " " + units[exp]
+}
+
+// analyze 只算结果，不落库、不回调（清理后重算也走这里）。
+func (s *GovernanceService) analyze() (Analysis, *ErrorPayload) {
 	ctx := context.Background()
 	out := Analysis{At: time.Now(), Orphans: []store.OrphanFile{}, Groups: []store.DupGroup{}}
 

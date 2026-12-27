@@ -67,6 +67,60 @@ export interface DupGroup {
 }
 
 /**
+ * GovernanceRunRecord 是一条治理巡检记录（每次体检查完落一条）。
+ */
+export interface GovernanceRunRecord {
+    /**
+     * ID 主键。
+     */
+    "id": number;
+
+    /**
+     * At 巡检时间戳（秒）。
+     */
+    "at": number;
+
+    /**
+     * Manual 是否手动触发（false = 定时巡检）。
+     */
+    "manual": boolean;
+
+    /**
+     * IndexEntries / DownloadedFiles / DownloadedBytes 体检当时的库与磁盘汇总。
+     */
+    "indexEntries": number;
+    "downloadedFiles": number;
+    "downloadedBytes": number;
+
+    /**
+     * MissingFiles 文件已不在的条数。
+     */
+    "missingFiles": number;
+
+    /**
+     * DupGroups / ReclaimableBytes 重复副本组数与可回收字节。
+     */
+    "dupGroups": number;
+    "reclaimableBytes": number;
+
+    /**
+     * Orphans / OrphanBytes 孤儿文件个数与字节。
+     */
+    "orphans": number;
+    "orphanBytes": number;
+
+    /**
+     * Scanned 这次扫了多少个文件。
+     */
+    "scanned": number;
+
+    /**
+     * Dir 扫的是哪个目录。
+     */
+    "dir": string;
+}
+
+/**
  * HistoryRecord 是一条下载历史。
  */
 export interface HistoryRecord {
@@ -459,6 +513,18 @@ export interface Settings {
      * 而不是被零值悄悄关掉。
      */
     "dedupe"?: boolean | null;
+
+    /**
+     * GovernanceAuto 是否定时做库巡检（体检 + 提醒）。
+     * 
+     * 同样用指针：老设置文件里没有这个字段，缺失按「开启」处理。
+     */
+    "governanceAuto"?: boolean | null;
+
+    /**
+     * GovernanceIntervalHours 定时巡检间隔（小时），0 或越界按默认。
+     */
+    "governanceIntervalHours": number;
 }
 
 /**

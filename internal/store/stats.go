@@ -231,3 +231,91 @@ func (h *History) DeleteByPath(ctx context.Context, docID int64, path string) (i
 	n, _ := res.RowsAffected()
 	return n, nil
 }
+
+// GovernanceRunRecord 是一条治理巡检记录（每次体检查完落一条）。
+type GovernanceRunRecord struct {
+	// ID 主键。
+	ID int64 `json:"id"`
+	// At 巡检时间戳（秒）。
+	At int64 `json:"at"`
+	// Manual 是否手动触发（false = 定时巡检）。
+	Manual bool `json:"manual"`
+	// IndexEntries / DownloadedFiles / DownloadedBytes 体检当时的库与磁盘汇总。
+	IndexEntries    int64 `json:"indexEntries"`
+	DownloadedFiles int64 `json:"downloadedFiles"`
+	DownloadedBytes int64 `json:"downloadedBytes"`
+	// MissingFiles 文件已不在的条数。
+	MissingFiles int64 `json:"missingFiles"`
+	// DupGroups / ReclaimableBytes 重复副本组数与可回收字节。
+	DupGroups       int64 `json:"dupGroups"`
+	ReclaimableBytes int64 `json:"reclaimableBytes"`
+	// Orphans / OrphanBytes 孤儿文件个数与字节。
+	Orphans     int64 `json:"orphans"`
+	OrphanBytes int64 `json:"orphanBytes"`
+	// Scanned 这次扫了多少个文件。
+	Scanned int64 `json:"scanned"`
+	// Dir 扫的是哪个目录。
+	Dir string `json:"dir"`
+}
+
+// AppendGovRun 落一条巡检记录，返回主键。
+func (h *History) AppendGovRun(ctx context.Context, rec GovernanceRunRecord) (int64, error) {
+	res, err := h.db.ExecContext(ctx,
+		`INSERT INTO governance_runs
+		 (at, manual, index_entries, downloaded_files, downloaded_bytes, missing_files,
+		  dup_groups, reclaimable_bytes, orphans, orphan_bytes, scanned, dir)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.At, boolToInt(rec.Manual), rec.IndexEntries, rec.DownloadedFiles, rec.DownloadedBytes,
+		rec.MissingFiles, rec.DupGroups, rec.ReclaimableBytes, rec.Orphans, rec.OrphanBytes,
+		rec.Scanned, rec.Dir)
+	if err != nil {
+		return 0, errors.Wrap(err, "insert governance run")
+	}
+	id, _ := res.LastInsertId()
+	// 只留最近 50 条，巡检历史不用无限长。
+	if _, err := h.db.ExecContext(ctx,
+		`DELETE FROM governance_runs WHERE id NOT IN (
+		     SELECT id FROM governance_runs ORDER BY id DESC LIMIT 50)`); err != nil {
+		return id, errors.Wrap(err, "trim governance runs")
+	}
+	return id, nil
+}
+
+// ListGovRuns 按时间倒序返回最近的巡检记录。
+func (h *History) ListGovRuns(ctx context.Context, limit int) ([]GovernanceRunRecord, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := h.db.QueryContext(ctx,
+		`SELECT id, at, manual, index_entries, downloaded_files, downloaded_bytes, missing_files,
+		        dup_groups, reclaimable_bytes, orphans, orphan_bytes, scanned, dir
+		 FROM governance_runs ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, errors.Wrap(err, "query governance runs")
+	}
+	defer rows.Close()
+	out := make([]GovernanceRunRecord, 0, limit)
+	for rows.Next() {
+		var rec GovernanceRunRecord
+		var manual int
+		if err := rows.Scan(&rec.ID, &rec.At, &manual, &rec.IndexEntries, &rec.DownloadedFiles,
+			&rec.DownloadedBytes, &rec.MissingFiles, &rec.DupGroups, &rec.ReclaimableBytes,
+			&rec.Orphans, &rec.OrphanBytes, &rec.Scanned, &rec.Dir); err != nil {
+			return nil, errors.Wrap(err, "scan governance run")
+		}
+		rec.Manual = manual != 0
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, errors.Wrap(err, "iterate governance runs")
+	}
+	return out, nil
+}
+
+// boolToInt 把 bool 存成 SQLite 的 0/1。
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}

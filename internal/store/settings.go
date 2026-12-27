@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	"github.com/go-faster/errors"
 	"github.com/iyear/tdl/core/storage"
@@ -41,6 +42,26 @@ type Settings struct {
 	// 用指针：老版本的设置文件里没有这个字段，缺失要按「开启」处理，
 	// 而不是被零值悄悄关掉。
 	Dedupe *bool `json:"dedupe,omitempty"`
+	// GovernanceAuto 是否定时做库巡检（体检 + 提醒）。
+	//
+	// 同样用指针：老设置文件里没有这个字段，缺失按「开启」处理。
+	GovernanceAuto *bool `json:"governanceAuto,omitempty"`
+	// GovernanceIntervalHours 定时巡检间隔（小时），0 或越界按默认。
+	GovernanceIntervalHours int `json:"governanceIntervalHours"`
+}
+
+// GovernanceAutoOn 返回定时巡检开关的实际取值（未设置时默认开启）。
+func (s Settings) GovernanceAutoOn() bool {
+	return s.GovernanceAuto == nil || *s.GovernanceAuto
+}
+
+// GovernanceInterval 返回巡检间隔，未设置时用 6 小时。
+func (s Settings) GovernanceInterval() time.Duration {
+	h := s.GovernanceIntervalHours
+	if h <= 0 || h > 168 {
+		h = 6
+	}
+	return time.Duration(h) * time.Hour
 }
 
 // DedupeOn 返回秒传开关的实际取值（未设置时默认开启）。
@@ -95,5 +116,8 @@ func (s *Settings) normalize(def Settings) {
 	}
 	if s.SpeedLimitKBps < 0 {
 		s.SpeedLimitKBps = 0
+	}
+	if s.GovernanceIntervalHours <= 0 || s.GovernanceIntervalHours > 168 {
+		s.GovernanceIntervalHours = 6
 	}
 }

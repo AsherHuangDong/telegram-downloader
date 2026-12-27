@@ -104,6 +104,11 @@ func main() {	// 集中加载配置，启动即校验，失败快速退出。
 		return settingsService.Get().DownloadDir
 	})
 
+	// 治理服务：体检 / 清理 / 定时巡检。目录每次现取，设置里改了立刻生效。
+	govService := service.NewGovernanceService(history, func() string {
+		return settingsService.Get().DownloadDir
+	})
+
 	app := application.New(application.Options{
 		Name:        "telegram-downloader",
 		Description: "Telegram 文件下载管理器",
@@ -122,9 +127,7 @@ func main() {	// 集中加载配置，启动即校验，失败快速退出。
 			application.NewService(serveService),
 			application.NewService(playerService),
 			application.NewService(rulesService),
-			application.NewService(service.NewGovernanceService(history, func() string {
-				return settingsService.Get().DownloadDir
-			})),
+			application.NewService(govService),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),
@@ -153,6 +156,27 @@ func main() {	// 集中加载配置，启动即校验，失败快速退出。
 	rulesService.Notify = func(run service.RuleRun) {
 		app.Event.Emit(service.RulesEvent, run)
 	}
+
+	// 体检跑完推一次：治理页据此刷新，别的页面据此更新「可回收」提示。
+	govService.Notify = func(res service.Analysis) {
+		app.Event.Emit(service.GovernanceEvent, res)
+	}
+	// 定时巡检发现新东西才推：前端弹一条提醒。
+	govService.Alert = func(alert service.GovernanceAlert) {
+		app.Event.Emit(service.GovernanceAlertEvent, alert)
+	}
+
+	// 治理巡检：启动后等一会儿跑第一次，之后按设置里的间隔跑（改设置后下一轮生效）。
+	go func() {
+		time.Sleep(45 * time.Second)
+		for {
+			st := settingsService.Get()
+			if st.GovernanceAutoOn() {
+				_, _ = govService.RunAuto()
+			}
+			time.Sleep(st.GovernanceInterval())
+		}
+	}()
 
 	// 规则巡检在后台上跑，页面关掉也继续追新。
 	go func() {

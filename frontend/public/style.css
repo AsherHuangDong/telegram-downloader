@@ -2940,3 +2940,70 @@ body {
 .gov-orphan-bar .btn {
     margin-left: auto;
 }
+
+/* ---- 治理页：定时巡检开关 / 巡检记录 / 巡检提醒横幅 ---- */
+
+.gov-auto {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    background: var(--bg-soft, rgba(120, 140, 180, 0.06));
+    border: 1px solid var(--border, rgba(120, 140, 180, 0.16));
+    border-radius: var(--radius-sm);
+    padding: 8px 12px;
+}
+
+.gov-auto .muted {
+    font-size: 12px;
+}
+
+.gov-switch {
+    align-items: center;
+    cursor: pointer;
+    display: inline-flex;
+    gap: 6px;
+    font-size: 13px;
+}
+
+.gov-run {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 12px;
+    padding: 3px 0;
+}
+
+.gov-run-at {
+    color: var(--text-muted);
+    min-width: 130px;
+}
+
+.gov-run-meta {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.gov-alert {
+    align-items: center;
+    background: rgba(210, 153, 34, 0.16);
+    border: 1px solid rgba(210, 153, 34, 0.45);
+    border-radius: var(--radius-sm);
+    bottom: 72px;
+    display: flex;
+    gap: 10px;
+    left: 50%;
+    max-width: 720px;
+    padding: 10px 14px;
+    position: fixed;
+    transform: translateX(-50%);
+    z-index: 40;
+}
+
+.gov-alert-text {
+    color: var(--text, inherit);
+    font-size: 13px;
+    line-height: 1.5;
+}

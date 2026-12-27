@@ -16,6 +16,7 @@ type fakeGovStore struct {
 	groups  []store.DupGroup
 	known   map[string]struct{}
 	dropped []string
+	runs    []store.GovernanceRunRecord
 }
 
 func (f *fakeGovStore) StorageStats(ctx context.Context) (store.StorageStats, error) {
@@ -33,6 +34,18 @@ func (f *fakeGovStore) KnownPaths(ctx context.Context) (map[string]struct{}, err
 func (f *fakeGovStore) DeleteByPath(ctx context.Context, docID int64, path string) (int64, error) {
 	f.dropped = append(f.dropped, path)
 	return 1, nil
+}
+
+func (f *fakeGovStore) AppendGovRun(ctx context.Context, rec store.GovernanceRunRecord) (int64, error) {
+	f.runs = append([]store.GovernanceRunRecord{rec}, f.runs...)
+	return int64(len(f.runs)), nil
+}
+
+func (f *fakeGovStore) ListGovRuns(ctx context.Context, limit int) ([]store.GovernanceRunRecord, error) {
+	if limit > 0 && len(f.runs) > limit {
+		return f.runs[:limit], nil
+	}
+	return f.runs, nil
 }
 
 func TestScanOrphansFindsOnlyUnrecordedFiles(t *testing.T) {
@@ -151,5 +164,68 @@ func TestDeleteDuplicateCopiesKeepsSelected(t *testing.T) {
 	// 不是这一组的 docID 应该报错，而不是乱删。
 	if _, errp := svc.DeleteDuplicateCopies(778, keep); errp == nil {
 		t.Fatalf("不存在的重复组应该报错")
+	}
+}
+
+func TestRunAutoAlertsOnlyWhenWorse(t *testing.T) {
+	dir := t.TempDir()
+	fs := &fakeGovStore{known: map[string]struct{}{}}
+	svc := NewGovernanceService(fs, func() string { return dir })
+	var alerts []GovernanceAlert
+	svc.Alert = func(a GovernanceAlert) { alerts = append(alerts, a) }
+
+	// 第一次巡检：什么都没有，不该提醒。
+	if _, errp := svc.RunAuto(); errp != nil {
+		t.Fatalf("第一次巡检失败: %+v", errp)
+	}
+	if len(alerts) != 0 {
+		t.Fatalf("第一次不该提醒: %+v", alerts)
+	}
+
+	// 冒出一个孤儿文件 + 一组重复副本。
+	if err := os.WriteFile(filepath.Join(dir, "新孤儿.mp4"), []byte("1234"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fs.groups = []store.DupGroup{{
+		DocID: 9, Size: 10,
+		Copies: []store.DupCopy{{Path: "a.mp4"}, {Path: "b.mp4"}},
+	}}
+	fs.stats = store.StorageStats{DupGroups: 1, ReclaimableBytes: 10}
+	if _, errp := svc.RunAuto(); errp != nil {
+		t.Fatalf("第二次巡检失败: %+v", errp)
+	}
+	if len(alerts) != 1 {
+		t.Fatalf("应该提醒一次，实际 %d 次", len(alerts))
+	}
+	a := alerts[0]
+	if a.NewOrphans != 1 || a.NewDupGroups != 1 {
+		t.Fatalf("增量不对: %+v", a)
+	}
+	if a.Message == "" {
+		t.Fatalf("提醒文案不该为空")
+	}
+
+	// 第三次：没有新情况，不该再提醒。
+	if _, errp := svc.RunAuto(); errp != nil {
+		t.Fatalf("第三次巡检失败: %+v", errp)
+	}
+	if len(alerts) != 1 {
+		t.Fatalf("没有变化时不该提醒，实际 %d 次", len(alerts))
+	}
+
+	// Last 能拿到最近一次结果；Runs 落库条数对得上。
+	last, ok := svc.Last()
+	if !ok || last.Dir != dir {
+		t.Fatalf("Last 结果不对: ok=%v dir=%s", ok, last.Dir)
+	}
+	runs, errp := svc.Runs(10)
+	if errp != nil {
+		t.Fatalf("Runs 失败: %+v", errp)
+	}
+	if len(runs) != 3 {
+		t.Fatalf("应该落 3 条巡检记录，实际 %d", len(runs))
+	}
+	if runs[0].Manual {
+		t.Fatalf("最近一条应是定时巡检")
 	}
 }

@@ -1,6 +1,7 @@
 import {useCallback, useEffect, useState} from "react";
 import {Events} from "@wailsio/runtime";
 import {DlProgress} from "../bindings/events";
+import type {GovernanceAlert} from "./api";
 import {auth, batch, downloads, settings} from "./api";
 import type {Chat, ItemSpec, Settings, Task} from "./api";
 import {LoginPage} from "./pages/LoginPage";
@@ -48,6 +49,8 @@ function App() {
     const [seedKeyword, setSeedKeyword] = useState("");
     const [tasks, setTasks] = useState<Task[]>([]);
     const [toast, setToast] = useState("");
+    // 定时巡检发现新东西时的横幅（比 toast 久，等用户自己关）。
+    const [govAlert, setGovAlert] = useState<GovernanceAlert | null>(null);
 
     // 提示条自己消失：之前要手点，不点就一直挂在右下角，正好压住「开始下载」这种主按钮。
     useEffect(() => {
@@ -111,6 +114,19 @@ function App() {
                 setToast("已取消下载，已下载的部分已保留，可在任务页续传");
             } else if (payload.task.status === "paused") {
                 setToast("已暂停，可点「继续」接着下");
+            }
+        });
+        return () => {
+            cancel();
+        };
+    }, []);
+
+    // 订阅治理巡检提醒：定时巡检发现新的重复 / 孤儿 / 丢失时弹横幅。
+    useEffect(() => {
+        const cancel = Events.On("governance:alert", (event: any) => {
+            const alert = event.data as GovernanceAlert;
+            if (alert?.message) {
+                setGovAlert(alert);
             }
         });
         return () => {
@@ -352,6 +368,30 @@ function App() {
                     <div className="page-pane">{renderTab(tab)}</div>
                 )}
             </main>
+
+            {govAlert && (
+                <div className="gov-alert" role="status">
+                    <span className="gov-alert-text">
+                        库巡检：{govAlert.message}
+                    </span>
+                    <button
+                        className="btn btn-primary btn-sm"
+                        onClick={() => {
+                            setMenuOpen(true);
+                            setTab("governance");
+                            setGovAlert(null);
+                        }}
+                    >
+                        去治理
+                    </button>
+                    <button
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => setGovAlert(null)}
+                    >
+                        知道了
+                    </button>
+                </div>
+            )}
 
             {toast && (
                 <div
