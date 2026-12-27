@@ -5,7 +5,7 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from "react";
 import {chats, library, player} from "../api";
 import type {IndexChat, ItemSpec, MsgEntry, MsgQuery} from "../api";
-import {errorMessage, extIcon, formatSize, formatTime} from "../utils";
+import {errorMessage, extIcon, formatSize, formatTime, isNearBottom} from "../utils";
 
 const PAGE = 100;
 const MB = 1024 * 1024;
@@ -275,6 +275,30 @@ export function LibraryPage({
     useEffect(() => {
         void runQuery(0, false);
     }, [runQuery]);
+
+    const listRef = useRef<HTMLDivElement | null>(null);
+
+    // 滚到底部自动续页：不用再点按钮。
+    const onListScroll = (e: React.UIEvent<HTMLDivElement>) => {
+        if (!hasMore || loading) {
+            return;
+        }
+        if (isNearBottom(e.currentTarget, 240)) {
+            void runQuery(offset, true);
+        }
+    };
+
+    // 首页没填满容器时（大屏 / 筛选命中很少），滚不动也就触发不了滚动事件，
+    // 这里主动续一页，直到填满或者没有更多。
+    useEffect(() => {
+        const el = listRef.current;
+        if (!el || loading || !hasMore) {
+            return;
+        }
+        if (el.scrollHeight <= el.clientHeight + 40) {
+            void runQuery(offset, true);
+        }
+    }, [rows.length, loading, hasMore, offset, runQuery]);
 
     const doSync = async (mode: "head" | "deep") => {
         if (chatId === 0) {
@@ -552,14 +576,14 @@ export function LibraryPage({
                 </button>
             </div>
 
-            <div className="library-list">
+            <div className="library-list" ref={listRef} onScroll={onListScroll}>
                 {rows.length === 0 && !loading && (
                     <div className="empty library-empty">
                         {scopeTotal > 0 ? (
                             <>
                                 <div>没有符合条件的条目</div>
                                 <div className="hint">
-                                    把关键词或类型放宽一点；也可以点「加载更多」之外先清空筛选。
+                                    把关键词或类型放宽一点，或者先清空筛选。
                                 </div>
                             </>
                         ) : (
@@ -653,12 +677,9 @@ export function LibraryPage({
                         {loading ? (
                             <span className="muted">加载中…</span>
                         ) : hasMore ? (
-                            <button
-                                className="btn btn-ghost btn-sm"
-                                onClick={() => void runQuery(offset, true)}
-                            >
-                                加载更多（已显示 {rows.length} / {total}）
-                            </button>
+                            <span className="muted">
+                                向下滚动自动加载（已显示 {rows.length} / {total}）
+                            </span>
                         ) : (
                             <span className="muted">
                                 已经到底（共 {total} 条）
@@ -677,7 +698,7 @@ export function LibraryPage({
                             disabled={rows.length === 0}
                             onChange={toggleAllVisible}
                         />
-                        <span>全选本页</span>
+                        <span>全选已加载</span>
                     </label>
                     <span className="muted">
                         已选 {selectedList.length} 个
