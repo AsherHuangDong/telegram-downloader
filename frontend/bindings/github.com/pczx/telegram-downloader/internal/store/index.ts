@@ -8,5 +8,6 @@ export type {
     MsgQuery,
     Rule,
     RuleHit,
-    Settings
+    Settings,
+    VerifyResult
 } from "./models.js";

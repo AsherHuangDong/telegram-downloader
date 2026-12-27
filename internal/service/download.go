@@ -197,6 +197,17 @@ func (s *HistoryService) Count(status string, keyword string) (int64, *ErrorPayl
 	return n, nil
 }
 
+// VerifyFiles 核对「历史里说下完了」的记录，本地文件是否还在。
+//
+// 结果会写进 file_missing：秒传和片库「已下载」徽标都会跳过丢失的路径。
+func (s *HistoryService) VerifyFiles() (store.VerifyResult, *ErrorPayload) {
+	res, err := s.history.VerifyLocalFiles(context.Background(), 5000)
+	if err != nil {
+		return store.VerifyResult{}, ptr(Failure(err))
+	}
+	return res, nil
+}
+
 // ExportResult 是导出 CSV 的结果。
 type ExportResult struct {
 	// Path 导出文件的绝对路径。

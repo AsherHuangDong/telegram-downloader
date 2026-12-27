@@ -21,6 +21,7 @@ export function HistoryPage() {
     const [keyword, setKeyword] = useState("");
     const [status, setStatus] = useState("");
     const [loading, setLoading] = useState(false);
+    const [verifying, setVerifying] = useState(false);
     // query 是「已提交」的筛选条件。输入框里的文字改完点搜索才生效，
     // 否则每敲一个字都查一次库，几百条记录时会明显卡顿。
     const [query, setQuery] = useState({keyword: "", status: ""});
@@ -96,6 +97,24 @@ export function HistoryPage() {
         }
     };
 
+    /** verify 核对已完成记录里的文件是否还在。 */
+    const verify = async () => {
+        setVerifying(true);
+        setError("");
+        setNotice("");
+        try {
+            const res = await history.verifyFiles();
+            setNotice(
+                `核对完成：查了 ${res.checked} 条，丢失 ${res.missing} 条，恢复 ${res.restored} 条`
+            );
+            await loadPage(0, false);
+        } catch (err) {
+            setError(errorMessage(err));
+        } finally {
+            setVerifying(false);
+        }
+    };
+
     const reveal = async (path: string) => {
         try {
             await dialogs.revealFile(path);
@@ -127,6 +146,14 @@ export function HistoryPage() {
                         onClick={exportCsv}
                     >
                         导出 CSV
+                    </button>
+                    <button
+                        className="btn btn-ghost"
+                        disabled={verifying || records.length === 0}
+                        onClick={verify}
+                        title="检查「已完成」记录里的文件是否还在；被挪走或删掉的会标成「文件已不在」"
+                    >
+                        {verifying ? "核对中…" : "核对本地文件"}
                     </button>
                     <button
                         className="btn btn-ghost"
@@ -212,6 +239,14 @@ export function HistoryPage() {
                                 {rec.status !== "completed" && (
                                     <span className={`status status-${rec.status}`}>
                                         {rec.status === "canceled" ? "已取消" : "失败"}
+                                    </span>
+                                )}
+                                {rec.fileMissing && (
+                                    <span
+                                        className="status status-missing"
+                                        title={`记录里的路径已经没有文件了：${rec.path}。点「核对本地文件」可以重新扫一遍。`}
+                                    >
+                                        文件已不在
                                     </span>
                                 )}
                             </div>

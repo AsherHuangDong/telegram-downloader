@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -38,6 +39,11 @@ type HistoryRecord struct {
 	Status string `json:"status"`
 	// Error 失败原因（Status 为 failed 时有值）。
 	Error string `json:"error"`
+	// FileMissing 记录成功下载过，但本地文件已经不在了（被移动 / 删除 / 改名）。
+	//
+	// 这个标记让「已下载」徽标和秒传都不再认这条路径：文件都没了，
+	// 硬链接过去只会得到一个断链。
+	FileMissing bool `json:"fileMissing"`
 	// CreatedAt 记录创建时间。
 	CreatedAt time.Time `json:"createdAt"`
 }
@@ -288,8 +294,14 @@ CREATE INDEX IF NOT EXISTS idx_rule_hits_rule ON rule_hits (rule_id, id DESC)`
 		return errors.Wrap(err, "create rule_hits index")
 	}
 
+	// v7：本地文件核对。历史里记着「下完了」，但用户可能把文件挪走 / 删了 / 改名了。
+	// 用一列标记「这条路径上的文件已经不在了」，秒传和「已下载」徽标都不再认它。
+	if err := h.ensureColumn(ctx, "download_history", "file_missing", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return errors.Wrap(err, "add download_history.file_missing")
+	}
+
 	// 记录迁移版本（幂等：主键冲突即视为已执行）。
-	for _, version := range []int{1, 2, 3, 4, 5, 6} {
+	for _, version := range []int{1, 2, 3, 4, 5, 6, 7} {
 		if _, err := h.db.ExecContext(ctx,
 			`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
 			version, time.Now().UTC().Format(time.RFC3339),
@@ -419,7 +431,7 @@ func (h *History) List(ctx context.Context, q HistoryQuery) ([]HistoryRecord, er
 
 	where, filterArgs := q.where()
 	query := `
-SELECT id, chat_id, chat_name, message_id, doc_id, file_name, saved_as, path, size, status, error, created_at
+SELECT id, chat_id, chat_name, message_id, doc_id, file_name, saved_as, path, size, status, error, created_at, file_missing
 FROM download_history` + where + ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
 	args := append(filterArgs, limit, q.Offset)
 
@@ -432,14 +444,16 @@ FROM download_history` + where + ` ORDER BY created_at DESC, id DESC LIMIT ? OFF
 	recs := make([]HistoryRecord, 0, limit)
 	for rows.Next() {
 		var (
-			rec       HistoryRecord
-			createdAt string
+			rec        HistoryRecord
+			createdAt  string
+			fileMissing int
 		)
 		if err = rows.Scan(&rec.ID, &rec.ChatID, &rec.ChatName, &rec.MessageID, &rec.DocID,
 			&rec.FileName, &rec.SavedAs, &rec.Path, &rec.Size,
-			&rec.Status, &rec.Error, &createdAt); err != nil {
+			&rec.Status, &rec.Error, &createdAt, &fileMissing); err != nil {
 			return nil, errors.Wrap(err, "scan history")
 		}
+		rec.FileMissing = fileMissing != 0
 		if rec.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAt); err != nil {
 			return nil, errors.Wrap(err, "parse created_at")
 		}
@@ -464,7 +478,7 @@ func (h *History) PathsByDoc(ctx context.Context, docID int64, size int64, limit
 	}
 	rows, err := h.db.QueryContext(ctx, `
 SELECT path FROM download_history
-WHERE doc_id = ? AND size = ? AND status = ? AND path <> ''
+WHERE doc_id = ? AND size = ? AND status = ? AND path <> '' AND file_missing = 0
 ORDER BY created_at DESC, id DESC LIMIT ?`,
 		docID, size, StatusCompleted, limit)
 	if err != nil {
@@ -482,6 +496,102 @@ ORDER BY created_at DESC, id DESC LIMIT ?`,
 	}
 	if err = rows.Err(); err != nil {
 		return nil, errors.Wrap(err, "iterate history path")
+	}
+	return out, nil
+}
+
+// VerifyResult 是一次本地文件核对的结果。
+type VerifyResult struct {
+	// Checked 这次真正去磁盘上看过的条数。
+	Checked int64 `json:"checked"`
+	// Missing 这次新发现「文件不在了」的条数。
+	Missing int64 `json:"missing"`
+	// Restored 之前标成丢失、这次又找到了的条数（用户把文件搬回来了）。
+	Restored int64 `json:"restored"`
+}
+
+// VerifyLocalFiles 核对「历史里说下完了」的文件是否还在磁盘上。
+//
+// 只统计 completed 且路径非空的记录；发现不存在就把 file_missing 置 1，
+// 秒传查询与片库「已下载」徽标都会跳过它。反过来，之前标丢失、现在又存在的
+// （用户把文件搬回来了）会把标记清掉。
+// limit 控制单次核对条数，避免几万条历史一次 stat 卡住界面。
+func (h *History) VerifyLocalFiles(ctx context.Context, limit int) (VerifyResult, error) {
+	if limit <= 0 || limit > 20000 {
+		limit = 5000
+	}
+	var out VerifyResult
+
+	type row struct {
+		id   int64
+		path string
+	}
+	load := func(missingFlag int, n int) ([]row, error) {
+		rows, err := h.db.QueryContext(ctx, `
+SELECT id, path FROM download_history
+WHERE status = ? AND path <> '' AND file_missing = ?
+ORDER BY created_at DESC, id DESC LIMIT ?`, StatusCompleted, missingFlag, n)
+		if err != nil {
+			return nil, errors.Wrap(err, "query history for verify")
+		}
+		defer rows.Close()
+		list := make([]row, 0, 64)
+		for rows.Next() {
+			var r row
+			if err = rows.Scan(&r.id, &r.path); err != nil {
+				return nil, errors.Wrap(err, "scan verify row")
+			}
+			list = append(list, r)
+		}
+		return list, rows.Err()
+	}
+
+	mark := func(id int64, missing bool) error {
+		flag := 0
+		if missing {
+			flag = 1
+		}
+		if _, err := h.db.ExecContext(ctx,
+			`UPDATE download_history SET file_missing = ? WHERE id = ?`, flag, id); err != nil {
+			return errors.Wrap(err, "update file_missing")
+		}
+		return nil
+	}
+
+	seen := make(map[int64]bool, 64)
+	present, err := load(0, limit)
+	if err != nil {
+		return out, err
+	}
+	for _, r := range present {
+		if !seen[r.id] {
+			seen[r.id] = true
+			out.Checked++
+		}
+		if _, statErr := os.Stat(r.path); statErr != nil && os.IsNotExist(statErr) {
+			if err := mark(r.id, true); err != nil {
+				return out, err
+			}
+			out.Missing++
+		}
+	}
+
+	// 之前标丢失的再看一眼，文件被搬回来就恢复。
+	gone, err := load(1, limit)
+	if err != nil {
+		return out, err
+	}
+	for _, r := range gone {
+		if !seen[r.id] {
+			seen[r.id] = true
+			out.Checked++
+		}
+		if info, statErr := os.Stat(r.path); statErr == nil && !info.IsDir() {
+			if err := mark(r.id, false); err != nil {
+				return out, err
+			}
+			out.Restored++
+		}
 	}
 	return out, nil
 }

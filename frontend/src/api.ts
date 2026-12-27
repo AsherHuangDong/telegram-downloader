@@ -54,6 +54,7 @@ export type {
     MsgQuery,
     Rule,
     RuleHit,
+    VerifyResult,
 } from "../bindings/github.com/pczx/telegram-downloader/internal/store/models";
 
 export type {
@@ -344,6 +345,9 @@ export const history = {
     delete: async (id: number) =>
         unwrapVoid(await HistoryService.Delete(id)),
     clear: async () => unwrapVoid(await HistoryService.Clear()),
+    /** verifyFiles 核对已完成记录里的本地文件是否还在，返回 核对/丢失/恢复 三个数。 */
+    verifyFiles: async () =>
+        unwrap(await HistoryService.VerifyFiles(), "核对本地文件失败"),
     /** exportCsv 把当前筛选结果写成 CSV，返回路径与实际条数。 */
     exportCsv: async (status: string, keyword: string) =>
         unwrap(

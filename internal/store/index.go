@@ -377,6 +377,7 @@ SELECT m.chat_id, m.message_id, m.date, m.kind, m.document_id, m.size, m.mime,
        ELSE 0 END,
        COALESCE((SELECT h.path FROM download_history h
                  WHERE h.doc_id = m.document_id AND h.status = 'completed' AND h.path <> ''
+                   AND h.file_missing = 0
                  ORDER BY h.created_at DESC, h.id DESC LIMIT 1), '')
 FROM msg_index m
 LEFT JOIN chat_index c ON c.chat_id = m.chat_id` + where + q.orderBy() + ` LIMIT ? OFFSET ?`

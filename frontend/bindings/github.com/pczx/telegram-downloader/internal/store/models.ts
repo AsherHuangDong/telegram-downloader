@@ -64,6 +64,14 @@ export interface HistoryRecord {
     "error": string;
 
     /**
+     * FileMissing 记录成功下载过，但本地文件已经不在了（被移动 / 删除 / 改名）。
+     * 
+     * 这个标记让「已下载」徽标和秒传都不再认这条路径：文件都没了，
+     * 硬链接过去只会得到一个断链。
+     */
+    "fileMissing": boolean;
+
+    /**
      * CreatedAt 记录创建时间。
      */
     "createdAt": string;
@@ -366,4 +374,24 @@ export interface Settings {
      * 而不是被零值悄悄关掉。
      */
     "dedupe"?: boolean | null;
+}
+
+/**
+ * VerifyResult 是一次本地文件核对的结果。
+ */
+export interface VerifyResult {
+    /**
+     * Checked 这次真正去磁盘上看过的条数。
+     */
+    "checked": number;
+
+    /**
+     * Missing 这次新发现「文件不在了」的条数。
+     */
+    "missing": number;
+
+    /**
+     * Restored 之前标成丢失、这次又找到了的条数（用户把文件搬回来了）。
+     */
+    "restored": number;
 }

@@ -54,3 +54,12 @@ export function Export(status: string, keyword: string): $CancellablePromise<[$m
 export function List(offset: number, limit: number, status: string, keyword: string): $CancellablePromise<[store$0.HistoryRecord[] | null, $models.ErrorPayload | null]> {
     return $Call.ByID(2096349184, offset, limit, status, keyword);
 }
+
+/**
+ * VerifyFiles 核对「历史里说下完了」的记录，本地文件是否还在。
+ * 
+ * 结果会写进 file_missing：秒传和片库「已下载」徽标都会跳过丢失的路径。
+ */
+export function VerifyFiles(): $CancellablePromise<[store$0.VerifyResult, $models.ErrorPayload | null]> {
+    return $Call.ByID(2989319744);
+}

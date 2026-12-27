@@ -3,7 +3,7 @@
 // 与「会话」页的区别：这一页的数据来自本地 SQLite（msg_index），
 // 关掉客户端/断网也能搜索、筛选、多选、入队；同步只是把新消息补进来。
 import {useCallback, useEffect, useMemo, useRef, useState} from "react";
-import {chats, library, player} from "../api";
+import {chats, history, library, player} from "../api";
 import type {IndexChat, ItemSpec, MsgEntry, MsgQuery} from "../api";
 import {errorMessage, extIcon, formatSize, formatTime, isNearBottom} from "../utils";
 
@@ -138,6 +138,111 @@ function LibThumb({entry}: {entry: MsgEntry}) {
     );
 }
 
+/** 一行显示：单条条目，或者一整组相册（groupedId 相同的多条）。 */
+interface LibGroup {
+    /** 组标识：单条是 chatId:messageId，相册是 chatId:g<groupedId>。 */
+    key: string;
+    /** 相册整组为 true。 */
+    album: boolean;
+    /** 组内条目，顺序与列表一致。 */
+    members: MsgEntry[];
+}
+
+/** groupRows 把同会话同 groupedId 的条目收成一组，其余各自成组。 */
+function groupRows(rows: MsgEntry[]): LibGroup[] {
+    const out: LibGroup[] = [];
+    const index = new Map<string, LibGroup>();
+    for (const entry of rows) {
+        const single = `${entry.chatId}:${entry.messageId}`;
+        if (entry.groupedId === 0) {
+            out.push({key: single, album: false, members: [entry]});
+            continue;
+        }
+        const key = `${entry.chatId}:g${entry.groupedId}`;
+        const hit = index.get(key);
+        if (hit) {
+            hit.members.push(entry);
+            continue;
+        }
+        const group: LibGroup = {key, album: true, members: [entry]};
+        index.set(key, group);
+        out.push(group);
+    }
+    return out;
+}
+
+/** LibRow 是列表里的一条（相册展开后的一条也在用）。 */
+function LibRow({
+    entry,
+    isSel,
+    inAlbum,
+    onToggle,
+}: {
+    entry: MsgEntry;
+    isSel: boolean;
+    /** 是否是相册展开出来的成员行（缩进、不再重复「相册」徽标）。 */
+    inAlbum: boolean;
+    onToggle: (entry: MsgEntry) => void;
+}) {
+    const dur = durationText(entry.duration);
+    return (
+        <div
+            className={
+                "library-row" +
+                (isSel ? " is-selected" : "") +
+                (inAlbum ? " library-row-in-album" : "")
+            }
+            onClick={() => onToggle(entry)}
+            title={entry.caption || entry.name}
+        >
+            <label className="library-check" onClick={(e) => e.stopPropagation()}>
+                <input type="checkbox" checked={isSel} onChange={() => onToggle(entry)} />
+            </label>
+            <LibThumb entry={entry} />
+            <div className="library-main">
+                <div className="library-name">{entry.name}</div>
+                <div className="library-meta muted">
+                    <span className="library-chat-name">
+                        {entry.chatTitle || `会话 ${entry.chatId}`}
+                    </span>
+                    <span>{formatSize(entry.size)}</span>
+                    <span>{formatTime(entry.date)}</span>
+                    {dur && <span>{dur}</span>}
+                    {entry.width > 0 && entry.height > 0 && (
+                        <span>
+                            {entry.width}×{entry.height}
+                        </span>
+                    )}
+                    {!inAlbum && entry.groupedId !== 0 && (
+                        <span className="badge">相册</span>
+                    )}
+                    {entry.dupCount > 1 && (
+                        <span
+                            className="badge badge-dup"
+                            title={`同一份文件在片库里出现 ${entry.dupCount} 次（转发 / 多会话搬运）；下载时只会占一份空间`}
+                        >
+                            重复 ×{entry.dupCount}
+                        </span>
+                    )}
+                    {entry.downloaded && (
+                        <span
+                            className="badge badge-done"
+                            title={entry.savedPath ? `本地已有：${entry.savedPath}` : "本地已有同一份文件"}
+                        >
+                            已下载
+                        </span>
+                    )}
+                    {entry.forwardName !== "" && (
+                        <span className="badge">转发自 {entry.forwardName}</span>
+                    )}
+                </div>
+                {entry.caption && <div className="library-caption">{entry.caption}</div>}
+            </div>
+            <span className="library-kind">{kindLabel(entry.kind)}</span>
+        </div>
+    );
+}
+
 export function LibraryPage({
     defaultDir,
     onStartDownload,
@@ -173,6 +278,9 @@ export function LibraryPage({
 
     // 多选：key 是 chatId:messageId，值保留整条记录，入队时不用再查。
     const [selected, setSelected] = useState<Record<string, MsgEntry>>({});
+    // 相册整组是否展开（默认折叠成一行）。
+    const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+    const [verifying, setVerifying] = useState(false);
 
     const reqSeq = useRef(0);
 
@@ -345,6 +453,27 @@ export function LibraryPage({
         }
     };
 
+    /** 核对本地文件：把「历史说下完了、文件却没了」的记录标出来。 */
+    const verifyFiles = async () => {
+        setVerifying(true);
+        setError("");
+        setNotice("");
+        try {
+            const res = await history.verifyFiles();
+            setNotice(
+                `核对完成：查了 ${res.checked} 条，丢失 ${res.missing} 条，恢复 ${res.restored} 条` +
+                    (res.missing > 0
+                        ? "（丢失的条目已取消「已下载」标记，可重新下载）"
+                        : "")
+            );
+            await runQuery(0, false);
+        } catch (err) {
+            setError(errorMessage(err));
+        } finally {
+            setVerifying(false);
+        }
+    };
+
     const toggle = (entry: MsgEntry) => {
         const key = `${entry.chatId}:${entry.messageId}`;
         setSelected((prev) => {
@@ -357,6 +486,24 @@ export function LibraryPage({
             return next;
         });
     };
+
+    /** toggleMany 一次勾/取消一整组（相册整组、全选都走这里）。 */
+    const toggleMany = (entries: MsgEntry[], on: boolean) => {
+        setSelected((prev) => {
+            const next = {...prev};
+            for (const e of entries) {
+                const key = `${e.chatId}:${e.messageId}`;
+                if (on) {
+                    next[key] = e;
+                } else {
+                    delete next[key];
+                }
+            }
+            return next;
+        });
+    };
+
+    const groups = useMemo(() => groupRows(rows), [rows]);
 
     const selectedList = useMemo(() => Object.values(selected), [selected]);
     const selectedBytes = useMemo(
@@ -472,6 +619,14 @@ export function LibraryPage({
                         title="只删本地索引，不动已下载的文件"
                     >
                         清空索引
+                    </button>
+                    <button
+                        className="btn btn-ghost btn-sm"
+                        disabled={verifying}
+                        onClick={() => void verifyFiles()}
+                        title="检查已下载记录里的文件是否还在；被挪走/删掉的会取消「已下载」标记"
+                    >
+                        {verifying ? "核对中…" : "核对本地文件"}
                     </button>
                     <button
                         className="btn btn-ghost btn-sm"
@@ -598,76 +753,96 @@ export function LibraryPage({
                     </div>
                 )}
 
-                {rows.map((entry) => {
-                    const key = `${entry.chatId}:${entry.messageId}`;
-                    const isSel = Boolean(selected[key]);
-                    const dur = durationText(entry.duration);
+                {groups.map((group) => {
+                    if (!group.album || group.members.length === 1) {
+                        const entry = group.members[0];
+                        const key = `${entry.chatId}:${entry.messageId}`;
+                        return (
+                            <LibRow
+                                key={group.key}
+                                entry={entry}
+                                isSel={Boolean(selected[key])}
+                                inAlbum={false}
+                                onToggle={toggle}
+                            />
+                        );
+                    }
+                    const allOn = group.members.every(
+                        (m) => selected[`${m.chatId}:${m.messageId}`]
+                    );
+                    const doneCount = group.members.filter((m) => m.downloaded).length;
+                    const bytes = group.members.reduce((s, m) => s + (m.size || 0), 0);
+                    const open = Boolean(expanded[group.key]);
+                    const first = group.members[0];
                     return (
-                        <div
-                            key={key}
-                            className={isSel ? "library-row is-selected" : "library-row"}
-                            onClick={() => toggle(entry)}
-                            title={entry.caption || entry.name}
-                        >
-                            <label
-                                className="library-check"
-                                onClick={(e) => e.stopPropagation()}
+                        <div key={group.key} className="library-group">
+                            <div
+                                className={
+                                    "library-row library-row-album" +
+                                    (allOn ? " is-selected" : "")
+                                }
+                                onClick={() => toggleMany(group.members, !allOn)}
+                                title={`相册整组 ${group.members.length} 项，点这行一次全选`}
                             >
-                                <input
-                                    type="checkbox"
-                                    checked={isSel}
-                                    onChange={() => toggle(entry)}
-                                />
-                            </label>
-                            <LibThumb entry={entry} />
-                            <div className="library-main">
-                                <div className="library-name">{entry.name}</div>
-                                <div className="library-meta muted">
-                                    <span className="library-chat-name">
-                                        {entry.chatTitle || `会话 ${entry.chatId}`}
-                                    </span>
-                                    <span>{formatSize(entry.size)}</span>
-                                    <span>{formatTime(entry.date)}</span>
-                                    {dur && <span>{dur}</span>}
-                                    {entry.width > 0 && entry.height > 0 && (
-                                        <span>
-                                            {entry.width}×{entry.height}
+                                <label
+                                    className="library-check"
+                                    onClick={(e) => e.stopPropagation()}
+                                >
+                                    <input
+                                        type="checkbox"
+                                        checked={allOn}
+                                        onChange={() => toggleMany(group.members, !allOn)}
+                                    />
+                                </label>
+                                <LibThumb entry={first} />
+                                <div className="library-main">
+                                    <div className="library-name">
+                                        相册 {group.members.length} 项
+                                        <span className="muted library-album-lead">
+                                            {" · "}
+                                            {first.name}
                                         </span>
-                                    )}
-                                    {entry.groupedId !== 0 && (
-                                        <span className="badge">相册</span>
-                                    )}
-                                    {entry.dupCount > 1 && (
-                                        <span
-                                            className="badge badge-dup"
-                                            title={`同一份文件在片库里出现 ${entry.dupCount} 次（转发 / 多会话搬运）；下载时只会占一份空间`}
-                                        >
-                                            重复 ×{entry.dupCount}
-                                        </span>
-                                    )}
-                                    {entry.downloaded && (
-                                        <span
-                                            className="badge badge-done"
-                                            title={entry.savedPath ? `本地已有：${entry.savedPath}` : "本地已有同一份文件"}
-                                        >
-                                            已下载
-                                        </span>
-                                    )}
-                                    {entry.forwardName !== "" && (
-                                        <span className="badge">
-                                            转发自 {entry.forwardName}
-                                        </span>
-                                    )}
-                                </div>
-                                {entry.caption && (
-                                    <div className="library-caption">
-                                        {entry.caption}
                                     </div>
-                                )}
+                                    <div className="library-meta muted">
+                                        <span className="library-chat-name">
+                                            {first.chatTitle || `会话 ${first.chatId}`}
+                                        </span>
+                                        <span>{formatSize(bytes)}</span>
+                                        <span>{formatTime(first.date)}</span>
+                                        <span className="badge">相册</span>
+                                        {doneCount > 0 && (
+                                            <span className="badge badge-done">
+                                                已下载 {doneCount}/{group.members.length}
+                                            </span>
+                                        )}
+                                    </div>
+                                </div>
+                                <button
+                                    className="btn btn-ghost btn-xs library-album-toggle"
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        setExpanded((prev) => ({
+                                            ...prev,
+                                            [group.key]: !prev[group.key],
+                                        }));
+                                    }}
+                                    title={open ? "收起这一组" : "展开这一组的每一项"}
+                                >
+                                    {open ? "收起" : `展开 ${group.members.length}`}
+                                </button>
                             </div>
-                            <span className="library-kind">
-                                {kindLabel(entry.kind)}
-                            </span>
+                            {open &&
+                                group.members.map((m) => (
+                                    <LibRow
+                                        key={`${m.chatId}:${m.messageId}`}
+                                        entry={m}
+                                        isSel={Boolean(
+                                            selected[`${m.chatId}:${m.messageId}`]
+                                        )}
+                                        inAlbum
+                                        onToggle={toggle}
+                                    />
+                                ))}
                         </div>
                     );
                 })}
