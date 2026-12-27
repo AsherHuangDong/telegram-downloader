@@ -556,6 +556,11 @@ export interface SearchHit {
     "chatName": string;
 
     /**
+     * ChatUsername 会话公开用户名（私有会话为空）：复制链接时用它拼 t.me 地址。
+     */
+    "chatUsername": string;
+
+    /**
      * ChatKind 会话实体类型（user / chat / channel），翻页与取相册时要用。
      */
     "chatKind": string;

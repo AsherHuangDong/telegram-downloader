@@ -47,6 +47,8 @@ type SearchHit struct {
 	ChatID int64 `json:"chatId"`
 	// ChatName 会话显示名。
 	ChatName string `json:"chatName"`
+	// ChatUsername 会话公开用户名（私有会话为空）：复制链接时用它拼 t.me 地址。
+	ChatUsername string `json:"chatUsername"`
 	// ChatKind 会话实体类型（user / chat / channel），翻页与取相册时要用。
 	ChatKind string `json:"chatKind"`
 	// Message 命中的消息。
@@ -241,7 +243,7 @@ func (c *Client) scanMessages(ctx context.Context, manager *peers.Manager,
 			if !ok || !view.HasMedia {
 				continue
 			}
-			page.Hits = append(page.Hits, SearchHit{ChatID: chatID, ChatName: name, ChatKind: inputPeerKind(inputPeer), Message: view})
+			page.Hits = append(page.Hits, SearchHit{ChatID: chatID, ChatName: name, ChatUsername: chatUsernameOf(ctx, manager, chatID), ChatKind: inputPeerKind(inputPeer), Message: view})
 			if len(page.Hits) >= limit {
 				cursor = msg.ID
 				stop = true
@@ -313,7 +315,7 @@ func (c *Client) searchInChat(ctx context.Context, manager *peers.Manager,
 				continue
 			}
 			seen[msg.ID] = struct{}{}
-			page.Hits = append(page.Hits, SearchHit{ChatID: q.ChatID, ChatName: chatName, ChatKind: inputPeerKind(inputPeer), Message: view})
+			page.Hits = append(page.Hits, SearchHit{ChatID: q.ChatID, ChatName: chatName, ChatUsername: chatUsernameOf(ctx, manager, q.ChatID), ChatKind: inputPeerKind(inputPeer), Message: view})
 			if len(page.Hits) >= limit {
 				cursor = msg.ID
 				stop = true
@@ -408,7 +410,9 @@ func (c *Client) searchGlobal(ctx context.Context, manager *peers.Manager,
 			if name == "" {
 				name = "会话 " + strconv.FormatInt(lastPeerID, 10)
 			}
-			page.Hits = append(page.Hits, SearchHit{ChatID: lastPeerID, ChatName: name, ChatKind: lastPeerKind, Message: view})
+			page.Hits = append(page.Hits, SearchHit{ChatID: lastPeerID, ChatName: name,
+				ChatUsername: chatUsernameOf(ctx, manager, lastPeerID),
+				ChatKind:     lastPeerKind, Message: view})
 			if len(page.Hits) >= limit {
 				page.HasMore = true
 				page.NextRate = sliceNextRate
@@ -588,6 +592,32 @@ func chatNameOf(ctx context.Context, manager *peers.Manager, inputPeer tg.InputP
 		}
 	}
 	return "会话 " + strconv.FormatInt(chatID, 10)
+}
+
+// chatUsernameOf 取会话来公开用户名（私有会话返回空）。
+//
+// 复制链接要用：t.me/<username>/<id> 才是别人能打开的地址。
+func chatUsernameOf(ctx context.Context, manager *peers.Manager, chatID int64) string {
+	if manager == nil || chatID == 0 {
+		return ""
+	}
+	// 三个 Resolve 返回的具体类型不同，逐个试；命中任一就把用户名带回去。
+	if user, err := manager.ResolveUserID(ctx, chatID); err == nil {
+		if name, ok := user.Username(); ok && name != "" {
+			return name
+		}
+	}
+	if group, err := manager.ResolveChatID(ctx, chatID); err == nil {
+		if name, ok := group.Username(); ok && name != "" {
+			return name
+		}
+	}
+	if channel, err := manager.ResolveChannelID(ctx, chatID); err == nil {
+		if name, ok := channel.Username(); ok && name != "" {
+			return name
+		}
+	}
+	return ""
 }
 
 // chatTitles 汇总搜索结果里带回来的会话/用户名字，key 为 ID。

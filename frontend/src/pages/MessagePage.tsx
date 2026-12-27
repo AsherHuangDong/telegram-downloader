@@ -1101,6 +1101,7 @@ export function MessagePage({
     onAnchor,
     canGoBack = false,
     onBack,
+    active = true,
 }: {
     chat: Chat;
     /** defaultDir 来自设置页的默认下载目录。 */
@@ -1117,6 +1118,8 @@ export function MessagePage({
     onOpenChat?: (chat: Chat, messageId: number) => void;
     /** onAnchor 滚动时把「正在看的那条」报给上层，返回上一个会话时用来回原位。 */
     onAnchor?: (messageId: number) => void;
+    /** active 当前这个会话页是否正在显示（隐藏的标签页不再轮询）。 */
+    active?: boolean;
     /** canGoBack 返回栈里还有没有上一个会话（决定左上角「返回」显不显示）。 */
     canGoBack?: boolean;
     onBack?: () => void;
@@ -2050,7 +2053,8 @@ export function MessagePage({
     };
 
     useEffect(() => {
-        if (!subscribed) {
+        // 隐藏的标签页不轮询：会话开着但没在看时没必要一直拉。
+        if (!subscribed || !active) {
             return;
         }
         let stopped = false;
@@ -2077,7 +2081,7 @@ export function MessagePage({
             clearInterval(timer);
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [subscribed, chat.id, filter, searching, sending]);
+    }, [subscribed, active, chat.id, filter, searching, sending]);
 
     const footerText = searching
         ? searchHasMore

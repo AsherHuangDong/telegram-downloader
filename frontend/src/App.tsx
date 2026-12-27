@@ -35,6 +35,16 @@ interface DownloadPayload {
     };
 }
 
+interface ChatTab {
+    chat: Chat;
+    /** init 这一次打开/跳转要定位的消息 ID（0 表示只看最新）。 */
+    init: number;
+    /** nonce 每次显式定位都变，保证同一个目标连点也能再触发一次。 */
+    nonce: number;
+    /** seed 从全局搜索带进来的关键词，进到会话里直接按它搜。 */
+    seed: string;
+}
+
 function App() {
     const [loggedIn, setLoggedIn] = useState(false);
     const [checking, setChecking] = useState(true);
@@ -42,11 +52,9 @@ function App() {
     // 左侧菜单默认收起，点 ☰ 才展开。
     const [menuOpen, setMenuOpen] = useState(false);
     const [chat, setChat] = useState<Chat | null>(null);
-    // 从全局搜索结果跳进会话时要定位的消息 ID。
-    // n 每次点击都 +1：连点同一条命中也要能重新定位（否则 state 没变化不触发）。
-    const [jump, setJump] = useState({id: 0, n: 0});
-    // 从全局搜索里点会话时带过去的关键词，右栏直接按它在频道内搜。
-    const [seedKeyword, setSeedKeyword] = useState("");
+    // 会话标签区：打开过的会话都常驻，只切显隐。这样「返回」不重建页面、
+    // 不重新拉消息，滚动条也停在原处。
+    const [tabs, setTabs] = useState<ChatTab[]>([]);
     const [tasks, setTasks] = useState<Task[]>([]);
     const [toast, setToast] = useState("");
     // 返回栈：从链接 / 搜索结果跳走时把「原来的会话 + 正在看的那条」压进来，
@@ -55,8 +63,11 @@ function App() {
     // 当前会话和「正在看的那条」用 ref 同步住，事件回调里要读最新值。
     const chatRef = useRef<Chat | null>(null);
     const anchorRef = useRef(0);
-    // framesRef 与 frames 同步保存，回调里要读到最新栈（state 是异步的）。
+    // framesRef / tabsRef 与 state 同步保存，回调里要读到最新栈（state 是异步的）。
     const framesRef = useRef<{chat: Chat; messageId: number}[]>([]);
+    const tabsRef = useRef<ChatTab[]>([]);
+    // 每次「显式定位 / 重新搜索」都 +1：同一个目标连点两次也要能再触发一次。
+    const nonceRef = useRef(0);
     // 定时巡检发现新东西时的横幅（比 toast 久，等用户自己关）。
     const [govAlert, setGovAlert] = useState<GovernanceAlert | null>(null);
 
@@ -200,21 +211,77 @@ function App() {
         chatRef.current = chat;
     }, [chat]);
 
-    /** goChat 换会话并定位：cur 与目标不同就把「原来的会话 + 正在看的那条」压进返回栈。 */
-    const goChat = useCallback((next: Chat, messageId: number, push: boolean) => {
-        const cur = chatRef.current;
-        if (push && cur && cur.id !== next.id) {
-            const from = {chat: cur, messageId: anchorRef.current};
-            const nextFrames = [...framesRef.current, from];
-            framesRef.current = nextFrames;
-            setFrames(nextFrames);
-        }
-        anchorRef.current = messageId;
-        chatRef.current = next;
-        setChat(next);
-        setSeedKeyword("");
-        setJump((prev) => ({id: messageId, n: prev.n + 1}));
+    const syncTabs = useCallback((next: ChatTab[]) => {
+        tabsRef.current = next;
+        setTabs(next);
     }, []);
+
+    /** pushFrame 把「当前会话 + 正在看的那条」压进返回栈。 */
+    const pushFrame = useCallback(() => {
+        const cur = chatRef.current;
+        if (!cur) {
+            return;
+        }
+        const next = [
+            ...framesRef.current,
+            {chat: cur, messageId: anchorRef.current},
+        ];
+        framesRef.current = next;
+        setFrames(next);
+    }, []);
+
+    /** activate 切到某个会话。
+     *
+     * 关键点：每个会话是一个常驻的标签页（只是显隐切换），所以「返回」不会重建
+     * 页面、不会重新拉消息，滚动条还停在原来的位置。
+     * messageId > 0 表示这次要定位到某条消息；seed 非空表示要在会话里搜关键词。
+     */
+    const activate = useCallback(
+        (next: Chat, messageId: number, seed: string) => {
+            const prev = tabsRef.current;
+            const idx = prev.findIndex((t) => t.chat.id === next.id);
+            if (idx === -1) {
+                nonceRef.current += 1;
+                // 最多常驻 6 个会话，超出就丢最老的（丢掉的只是缓存，重新打开会再拉一次）。
+                const base = prev.length >= 6 ? prev.slice(prev.length - 5) : prev;
+                syncTabs([
+                    ...base,
+                    {chat: next, init: messageId, nonce: nonceRef.current, seed},
+                ]);
+            } else {
+                const cur = prev[idx];
+                let tab: ChatTab = {...cur, chat: next};
+                if (messageId > 0) {
+                    nonceRef.current += 1;
+                    tab = {...tab, init: messageId, nonce: nonceRef.current};
+                } else if (seed && seed !== cur.seed) {
+                    nonceRef.current += 1;
+                    tab = {...tab, seed, nonce: nonceRef.current};
+                }
+                if (tab.init !== cur.init || tab.nonce !== cur.nonce || tab.seed !== cur.seed) {
+                    const copy = prev.slice();
+                    copy[idx] = tab;
+                    syncTabs(copy);
+                }
+            }
+            anchorRef.current = messageId;
+            chatRef.current = next;
+            setChat(next);
+        },
+        [syncTabs]
+    );
+
+    /** openChat 切会话并定位：会话不同就压返回栈（链接跳转、搜索命中都用这个）。 */
+    const goChat = useCallback(
+        (next: Chat, messageId: number, push: boolean, seed = "") => {
+            const cur = chatRef.current;
+            if (push && cur && cur.id !== next.id) {
+                pushFrame();
+            }
+            activate(next, messageId, seed);
+        },
+        [activate, pushFrame]
+    );
 
     // 点消息正文里的 Telegram 链接：切到目标会话，并定位到那条消息（没有消息 ID 就只看最新）。
     const handleOpenChat = useCallback(
@@ -222,7 +289,7 @@ function App() {
         [goChat]
     );
 
-    /** goBack 回到上一个会话：定位回离开时正在看的那条。 */
+    /** goBack 回到上一个会话：页面本来就常驻，这里只切显隐，滚动位置原样保留。 */
     const goBack = useCallback(() => {
         const prev = framesRef.current;
         if (prev.length === 0) {
@@ -235,9 +302,11 @@ function App() {
         anchorRef.current = from.messageId;
         chatRef.current = from.chat;
         setChat(from.chat);
-        setSeedKeyword("");
-        setJump((p) => ({id: from.messageId, n: p.n + 1}));
-    }, []);
+        // 会话要是已经被挤出标签区，才需要重新打开一次并按离开时的位置定位。
+        if (!tabsRef.current.some((t) => t.chat.id === from.chat.id)) {
+            activate(from.chat, from.messageId, "");
+        }
+    }, [activate]);
 
     // Alt+← 返回上一个会话，和浏览器 / 主流客户端的习惯一致。
     useEffect(() => {
@@ -399,39 +468,58 @@ function App() {
                     <div className="chat-col list">
                         <ChatListPage
                             activeId={chat?.id ?? 0}
+                            defaultDir={defaultDir}
+                            onStartDownload={handleStartDownload}
                             onSelect={(next, messageId, keyword) => {
                                 // 带 messageId 的是「从搜索结果跳进来」，算一次可返回的跳转；
                                 // 普通点会话则是一次全新选择，返回栈清空。
                                 const fromSearch = (messageId ?? 0) > 0;
-                                goChat(next, messageId ?? 0, fromSearch);
+                                goChat(next, messageId ?? 0, fromSearch, keyword ?? "");
                                 if (!fromSearch) {
                                     framesRef.current = [];
                                     setFrames([]);
                                 }
-                                setSeedKeyword(keyword ?? "");
                             }}
                         />
                     </div>
                     <div className="chat-col main">
-                        {chat ? (
-                            <MessagePage
-                                chat={chat}
-                                defaultDir={defaultDir}
-                                initialMessageId={jump.id}
-                                jumpNonce={jump.n}
-                                seedKeyword={seedKeyword}
-                                onStartDownload={handleStartDownload}
-                                onStartChat={handleStartChat}
-                                onOpenChat={handleOpenChat}
-                                onAnchor={(id) => {
-                                    anchorRef.current = id;
-                                }}
-                                canGoBack={frames.length > 0}
-                                onBack={goBack}
-                            />
-                        ) : (
+                        {tabs.length === 0 ? (
                             <div className="chat-empty">
                                 从左侧选择一个会话
+                            </div>
+                        ) : (
+                            /* 每个会话一个常驻标签页，只有当前那个可见：
+                               返回时只切 display，DOM、滚动位置、已加载的消息都原样留着。 */
+                            <div className="chat-tabs">
+                                {tabs.map((t) => (
+                                    <div
+                                        key={t.chat.id}
+                                        className={
+                                            chat?.id === t.chat.id
+                                                ? "chat-tab is-active"
+                                                : "chat-tab"
+                                        }
+                                    >
+                                        <MessagePage
+                                            chat={t.chat}
+                                            defaultDir={defaultDir}
+                                            active={chat?.id === t.chat.id}
+                                            initialMessageId={t.init}
+                                            jumpNonce={t.nonce}
+                                            seedKeyword={t.seed}
+                                            onStartDownload={handleStartDownload}
+                                            onStartChat={handleStartChat}
+                                            onOpenChat={handleOpenChat}
+                                            onAnchor={(id) => {
+                                                if (chatRef.current?.id === t.chat.id) {
+                                                    anchorRef.current = id;
+                                                }
+                                            }}
+                                            canGoBack={frames.length > 0}
+                                            onBack={goBack}
+                                        />
+                                    </div>
+                                ))}
                             </div>
                         )}
                     </div>
