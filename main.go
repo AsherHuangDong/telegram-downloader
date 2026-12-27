@@ -62,7 +62,8 @@ func main() {
 	// 领域层：下载管理器。
 	dlManager := download.NewManager(download.Options{
 		Resolver: &download.MediaResolver{
-			Resolve: tgClient.ResolveMedia,
+			Resolve:    tgClient.ResolveMedia,
+			ResolveDoc: tgClient.ResolveDocID,
 		},
 		History: service.NewHistoryWriter(history),
 		Partial: service.NewPartialStore(history),

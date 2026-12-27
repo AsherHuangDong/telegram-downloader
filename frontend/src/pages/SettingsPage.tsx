@@ -329,6 +329,28 @@ export function SettingsPage({
 
                 <div className="settings-row">
                     <div className="settings-label">
+                        <div>同内容只存一份（秒传）</div>
+                        <div className="settings-hint">
+                            同一个文件在别的会话或转发里已经下过时，不再走网络：同一磁盘上做硬链接
+                            （不额外占空间），跨盘时复制；「另存为」指定的路径仍然会复制一份独立文件。
+                        </div>
+                    </div>
+                    <div className="settings-control">
+                        <label className="checkbox">
+                            <input
+                                type="checkbox"
+                                checked={draft.dedupe ?? true}
+                                onChange={(e) =>
+                                    patch({dedupe: e.target.checked})
+                                }
+                            />
+                            启用
+                        </label>
+                    </div>
+                </div>
+
+                <div className="settings-row">
+                    <div className="settings-label">
                         <div>按内容纠正扩展名</div>
                         <div className="settings-hint">
                             下载完成后按文件头识别真实类型并改名（对齐 tdl --rewrite-ext）。

@@ -47,6 +47,13 @@ type MsgEntry struct {
 	IndexedAt time.Time `json:"indexedAt"`
 	// ChatTitle 会话显示名（查询时从 chat_index 关联出来，不落 msg_index）。
 	ChatTitle string `json:"chatTitle"`
+	// DupCount 同一个 document_id 在索引里出现的次数（含本条）。
+	// 0 或 1 表示只此一份；>1 表示同一份文件在多处出现（转发 / 多会话搬运）。
+	DupCount int `json:"dupCount"`
+	// Downloaded 本地是否已经有这份文件（下载历史里有过同一 document_id 的成功记录）。
+	Downloaded bool `json:"downloaded"`
+	// SavedPath 本地那份文件的路径（未下载时为空）。
+	SavedPath string `json:"savedPath"`
 }
 
 // IndexChat 是一个已索引会话的汇总。
@@ -84,6 +91,8 @@ type MsgQuery struct {
 	Until int64 `json:"until"`
 	// Order 排序：new（默认）/ old / big / small。
 	Order string `json:"order"`
+	// OnlyDup 只看「同一份文件出现多次」的条目。
+	OnlyDup bool `json:"onlyDup"`
 	// Limit / Offset 分页。
 	Limit  int `json:"limit"`
 	Offset int `json:"offset"`
@@ -319,6 +328,11 @@ func (q MsgQuery) where() (string, []any) {
 		conds = append(conds, `(m.name LIKE ? ESCAPE '\' OR m.caption LIKE ? ESCAPE '\')`)
 		args = append(args, pattern, pattern)
 	}
+	if q.OnlyDup {
+		// 同一份文件（document_id 相同）在索引里出现不止一次才算重复。
+		conds = append(conds, `(m.document_id > 0 AND (SELECT COUNT(*) FROM msg_index d
+            WHERE d.document_id = m.document_id) > 1)`)
+	}
 	if len(conds) == 0 {
 		return "", args
 	}
@@ -357,7 +371,13 @@ func (ix *Index) Search(ctx context.Context, q MsgQuery) ([]MsgEntry, error) {
 SELECT m.chat_id, m.message_id, m.date, m.kind, m.document_id, m.size, m.mime,
        m.name, m.caption, m.grouped_id, m.duration, m.width, m.height,
        m.fwd_chat_id, m.fwd_name, m.fwd_msg_id, m.indexed_at,
-       COALESCE(c.title, '')
+       COALESCE(c.title, ''),
+       CASE WHEN m.document_id > 0 THEN
+            (SELECT COUNT(*) FROM msg_index d WHERE d.document_id = m.document_id)
+       ELSE 0 END,
+       COALESCE((SELECT h.path FROM download_history h
+                 WHERE h.doc_id = m.document_id AND h.status = 'completed' AND h.path <> ''
+                 ORDER BY h.created_at DESC, h.id DESC LIMIT 1), '')
 FROM msg_index m
 LEFT JOIN chat_index c ON c.chat_id = m.chat_id` + where + q.orderBy() + ` LIMIT ? OFFSET ?`
 	args = append(args, limit, q.Offset)
@@ -377,10 +397,11 @@ LEFT JOIN chat_index c ON c.chat_id = m.chat_id` + where + q.orderBy() + ` LIMIT
 		if err = rows.Scan(&e.ChatID, &e.MessageID, &e.Date, &e.Kind, &e.DocumentID,
 			&e.Size, &e.Mime, &e.Name, &e.Caption, &e.GroupedID, &e.Duration,
 			&e.Width, &e.Height, &e.ForwardChatID, &e.ForwardName, &e.ForwardMsgID,
-			&indexedAt, &e.ChatTitle); err != nil {
+			&indexedAt, &e.ChatTitle, &e.DupCount, &e.SavedPath); err != nil {
 			return nil, errors.Wrap(err, "scan msg index")
 		}
 		e.IndexedAt = parseTimeOrZero(indexedAt)
+		e.Downloaded = e.SavedPath != ""
 		out = append(out, e)
 	}
 	if err = rows.Err(); err != nil {

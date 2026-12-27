@@ -45,6 +45,8 @@ type Elem struct {
 	Handle *os.File
 	// TaskID 是所属任务 ID。
 	TaskID string
+	// DocID 是这条消息的内容标识（Telegram 文档 ID / 照片 ID），0 表示未知。
+	DocID int64
 	// ChatID 是所属会话 ID。
 	ChatID int64
 	// ChatName 是所属会话名称。
@@ -205,6 +207,8 @@ type FileProgress struct {
 	Status string `json:"status"`
 	// Error 失败原因。
 	Error string `json:"error"`
+	// Note 一句话说明：秒传 / 同名跳过这类「没有走网络但已经完成」的情况。
+	Note string `json:"note,omitempty"`
 }
 
 // 文件状态常量。

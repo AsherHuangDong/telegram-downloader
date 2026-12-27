@@ -21,6 +21,11 @@ type HistoryRecord struct {
 	ChatName string `json:"chatName"`
 	// MessageID 源消息 ID。
 	MessageID int `json:"messageId"`
+	// DocID Telegram 文档 ID（照片为 Photo ID）。
+	//
+	// 转发后不变，是「同一份文件只存一份」的键：下次在别的会话里下到同一个文件时，
+	// 直接复用本地已有的那份，不再走网络。
+	DocID int64 `json:"docId"`
 	// FileName 原始文件名。
 	FileName string `json:"fileName"`
 	// SavedAs 实际落盘的文件名（可能被用户改过）。
@@ -201,8 +206,41 @@ CREATE TABLE IF NOT EXISTS chat_index (
 		}
 	}
 
+	// v5：下载历史带上内容标识（document_id）。
+	// 同一个 Telegram 文件在任何会话、任何转发链里都保持同一个 document_id，
+	// 所以它能把「本地已有的那份文件」和「马上要下的这份」对上——这是秒传的键。
+	if err := h.ensureColumn(ctx, "download_history", "doc_id", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return errors.Wrap(err, "add download_history.doc_id")
+	}
+
+	// 老历史没有 doc_id。片库里已经有 (会话, 消息) → document_id 的映射，
+	// 直接回填：先前的下载不用重下一遍，下一次遇到同一个文件就能命中。
+	if _, err := h.db.ExecContext(ctx, `
+UPDATE download_history
+SET doc_id = (
+    SELECT i.document_id FROM msg_index i
+    WHERE i.chat_id = download_history.chat_id
+      AND i.message_id = download_history.message_id
+      AND i.document_id > 0
+)
+WHERE doc_id = 0
+  AND EXISTS (
+    SELECT 1 FROM msg_index i
+    WHERE i.chat_id = download_history.chat_id
+      AND i.message_id = download_history.message_id
+      AND i.document_id > 0
+)`); err != nil {
+		return errors.Wrap(err, "backfill download_history.doc_id")
+	}
+
+	const createDocIndex = `
+CREATE INDEX IF NOT EXISTS idx_history_doc ON download_history (doc_id, status, size)`
+	if _, err := h.db.ExecContext(ctx, createDocIndex); err != nil {
+		return errors.Wrap(err, "create history doc index")
+	}
+
 	// 记录迁移版本（幂等：主键冲突即视为已执行）。
-	for _, version := range []int{1, 2, 3, 4} {
+	for _, version := range []int{1, 2, 3, 4, 5} {
 		if _, err := h.db.ExecContext(ctx,
 			`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
 			version, time.Now().UTC().Format(time.RFC3339),
@@ -262,9 +300,9 @@ func (h *History) Append(ctx context.Context, rec HistoryRecord) (int64, error) 
 
 	res, err := h.db.ExecContext(ctx, `
 INSERT INTO download_history
-    (chat_id, chat_name, message_id, file_name, saved_as, path, size, status, error, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		rec.ChatID, rec.ChatName, rec.MessageID, rec.FileName, rec.SavedAs,
+    (chat_id, chat_name, message_id, doc_id, file_name, saved_as, path, size, status, error, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ChatID, rec.ChatName, rec.MessageID, rec.DocID, rec.FileName, rec.SavedAs,
 		rec.Path, rec.Size, rec.Status, rec.Error,
 		rec.CreatedAt.UTC().Format(time.RFC3339Nano),
 	)
@@ -332,7 +370,7 @@ func (h *History) List(ctx context.Context, q HistoryQuery) ([]HistoryRecord, er
 
 	where, filterArgs := q.where()
 	query := `
-SELECT id, chat_id, chat_name, message_id, file_name, saved_as, path, size, status, error, created_at
+SELECT id, chat_id, chat_name, message_id, doc_id, file_name, saved_as, path, size, status, error, created_at
 FROM download_history` + where + ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
 	args := append(filterArgs, limit, q.Offset)
 
@@ -348,7 +386,7 @@ FROM download_history` + where + ` ORDER BY created_at DESC, id DESC LIMIT ? OFF
 			rec       HistoryRecord
 			createdAt string
 		)
-		if err = rows.Scan(&rec.ID, &rec.ChatID, &rec.ChatName, &rec.MessageID,
+		if err = rows.Scan(&rec.ID, &rec.ChatID, &rec.ChatName, &rec.MessageID, &rec.DocID,
 			&rec.FileName, &rec.SavedAs, &rec.Path, &rec.Size,
 			&rec.Status, &rec.Error, &createdAt); err != nil {
 			return nil, errors.Wrap(err, "scan history")
@@ -362,6 +400,41 @@ FROM download_history` + where + ` ORDER BY created_at DESC, id DESC LIMIT ? OFF
 		return nil, errors.Wrap(err, "iterate history")
 	}
 	return recs, nil
+}
+
+// PathsByDoc 返回「同一个文档 ID + 同一个大小」且已成功下载过的本地路径。
+//
+// 秒传的查找入口：document_id 在 Telegram 里是内容标识，转发多少次都不变，
+// 所以命中的就是同一份字节。只返回记录，文件是否还在磁盘上由调用方核实。
+func (h *History) PathsByDoc(ctx context.Context, docID int64, size int64, limit int) ([]string, error) {
+	if docID <= 0 {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 32 {
+		limit = 8
+	}
+	rows, err := h.db.QueryContext(ctx, `
+SELECT path FROM download_history
+WHERE doc_id = ? AND size = ? AND status = ? AND path <> ''
+ORDER BY created_at DESC, id DESC LIMIT ?`,
+		docID, size, StatusCompleted, limit)
+	if err != nil {
+		return nil, errors.Wrap(err, "query history by doc")
+	}
+	defer rows.Close()
+
+	out := make([]string, 0, limit)
+	for rows.Next() {
+		var p string
+		if err = rows.Scan(&p); err != nil {
+			return nil, errors.Wrap(err, "scan history path")
+		}
+		out = append(out, p)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, errors.Wrap(err, "iterate history path")
+	}
+	return out, nil
 }
 
 // Count 返回历史记录总数。

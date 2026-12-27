@@ -59,6 +59,11 @@ export interface FileProgress {
      * Error 失败原因。
      */
     "error": string;
+
+    /**
+     * Note 一句话说明：秒传 / 同名跳过这类「没有走网络但已经完成」的情况。
+     */
+    "note"?: string;
 }
 
 /**
@@ -79,6 +84,12 @@ export interface ItemSpec {
      * MessageID 消息 ID。
      */
     "messageId": number;
+
+    /**
+     * DocID 内容标识（Telegram 文档 ID / 照片 ID）。调用方知道就带上，
+     * 省一次解析；不知道时留 0，下载前会按消息现查。
+     */
+    "docId"?: number;
 
     /**
      * OriginalName 原始文件名。

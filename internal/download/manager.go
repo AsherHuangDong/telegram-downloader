@@ -72,6 +72,9 @@ type ItemSpec struct {
 	ChatName string `json:"chatName"`
 	// MessageID 消息 ID。
 	MessageID int `json:"messageId"`
+	// DocID 内容标识（Telegram 文档 ID / 照片 ID）。调用方知道就带上，
+	// 省一次解析；不知道时留 0，下载前会按消息现查。
+	DocID int64 `json:"docId,omitempty"`
 	// OriginalName 原始文件名。
 	OriginalName string `json:"originalName"`
 	// CustomName 用户自定义文件名（可为空）。
@@ -181,9 +184,9 @@ type Resolver interface {
 
 // HistoryWriter 写入下载历史。
 type HistoryWriter interface {
-	// Append 写入一条历史记录。
+	// Append 写入一条历史记录。docID 是内容标识（0 表示未知）。
 	Append(ctx context.Context, taskID string, chatID int64, chatName string,
-		messageID int, fileName, savedAs, path string, size int64, status, errMsg string) error
+		messageID int, docID int64, fileName, savedAs, path string, size int64, status, errMsg string) error
 }
 
 // Manager 管理下载任务。
@@ -226,6 +229,8 @@ type Manager struct {
 	exclude    []string
 	skipSame   bool
 	rewriteExt bool
+	// dedupe 同内容只存一份（秒传）。默认开：用户要的就是「同一文件不占两份空间」。
+	dedupe bool
 }
 
 // Options 是 Manager 的构造参数。
@@ -273,6 +278,8 @@ func NewManager(opts Options) *Manager {
 		pendingFlush:       make(map[string]bool),
 		activeTmp:          make(map[string]struct{}),
 		speed:              newRateLimiter(0),
+		// 秒传默认开启；设置页里可以关掉。
+		dedupe: true,
 	}
 	go m.monitorLoop()
 	return m
@@ -699,7 +706,7 @@ func (m *Manager) settlePending(taskID string, seq int, status, message string) 
 		if !ok {
 			continue
 		}
-		m.appendHistory(taskID, item.ChatID, item.ChatName, item.MessageID,
+		m.appendHistory(taskID, item.ChatID, item.ChatName, item.MessageID, item.DocID,
 			item.OriginalName, item.OriginalName, "", 0, status, message)
 	}
 }
@@ -808,6 +815,12 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec, seq
 		default:
 		}
 
+		// 内容标识只在开启秒传时才解析：没开就别多走一次 RPC。
+		docID := int64(0)
+		if m.dedupeOn() {
+			docID = m.docIDFor(ctx, item)
+		}
+
 		media, err := m.resolver.ResolveMedia(ctx, item.ChatID, item.MessageID)
 		if err != nil {
 			// 单个消息解析失败不应中断整个任务。
@@ -819,7 +832,7 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec, seq
 				Status:    StatusFailed,
 				Error:     apperr.MessageOf(err),
 			})
-			m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
+			m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID, docID,
 				item.OriginalName, item.OriginalName, "", 0, StatusFailed, apperr.MessageOf(err))
 			return nil
 		}
@@ -832,7 +845,7 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec, seq
 				Status:    StatusFailed,
 				Error:     "该消息没有可下载的媒体",
 			})
-			m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
+			m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID, docID,
 				item.OriginalName, item.OriginalName, "", 0, StatusFailed, "该消息没有可下载的媒体")
 			return nil
 		}
@@ -856,7 +869,7 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec, seq
 					Status:    StatusFailed,
 					Error:     apperr.MessageOf(err),
 				})
-				m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
+				m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID, docID,
 					media.Name, rec.SaveName, filepath.Join(rec.Dir, rec.SaveName),
 					media.Size, StatusFailed, apperr.MessageOf(err))
 				return nil
@@ -868,42 +881,58 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec, seq
 			return elem
 		}
 
-		var finalPath string
-		var f *os.File
 		targetDir := task.Dir
 		if explicit {
 			targetDir = filepath.Dir(item.TargetPath)
-			if err := os.MkdirAll(targetDir, 0o755); err != nil {
-				reason := "无法创建目标目录：" + apperr.MessageOf(err)
-				m.emitFile(task.ID, seq, FileProgress{
-					TaskID:    task.ID,
-					ChatID:    item.ChatID,
-					MessageID: item.MessageID,
-					Name:      saveName,
-					Status:    StatusFailed,
-					Error:     reason,
-				})
-				m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
-					media.Name, saveName, item.TargetPath, media.Size, StatusFailed, reason)
-				return nil
-			}
 		} else if m.subfolderByChat() {
 			targetDir = filepath.Join(task.Dir, SubfolderName(item.ChatName, item.ChatID))
-			if err := os.MkdirAll(targetDir, 0o755); err != nil {
-				reason := "无法创建会话目录：" + apperr.MessageOf(err)
-				m.emitFile(task.ID, seq, FileProgress{
-					TaskID:    task.ID,
-					ChatID:    item.ChatID,
-					MessageID: item.MessageID,
-					Name:      saveName,
-					Status:    StatusFailed,
-					Error:     reason,
-				})
-				m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
-					media.Name, saveName, targetDir, media.Size, StatusFailed, reason)
-				return nil
+		}
+
+		// 秒传（内容寻址去重）：同一个 document_id + 同大小已经在本地成功下过，
+		// 就把那份文件放到目标位置，不再走一遍网络。跨会话、跨转发链都算同一份。
+		if docID := m.docIDFor(ctx, item); docID > 0 && m.dedupeOn() {
+			if src, ok := m.existingLocalFile(ctx, docID, media.Size); ok {
+				final, note, derr := m.materialize(src, targetDir, saveName, item.TargetPath)
+				if derr == nil {
+					m.mu.Lock()
+					task.TotalBytes += media.Size
+					m.mu.Unlock()
+					m.emitFile(task.ID, seq, FileProgress{
+						TaskID:     task.ID,
+						ChatID:     item.ChatID,
+						MessageID:  item.MessageID,
+						Name:       filepath.Base(final),
+						Path:       final,
+						Total:      media.Size,
+						Downloaded: media.Size,
+						Status:     StatusCompleted,
+						Note:       note,
+					})
+					m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID, docID,
+						media.Name, filepath.Base(final), final, media.Size, StatusCompleted, note)
+					return nil
+				}
+				// 链接 / 复制失败只说明这次秒传没成，退回正常下载，别把文件卡死。
 			}
 		}
+
+		if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			reason := "无法创建目标目录：" + apperr.MessageOf(err)
+			m.emitFile(task.ID, seq, FileProgress{
+				TaskID:    task.ID,
+				ChatID:    item.ChatID,
+				MessageID: item.MessageID,
+				Name:      saveName,
+				Status:    StatusFailed,
+				Error:     reason,
+			})
+			m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID, docID,
+				media.Name, saveName, filepath.Join(targetDir, saveName), media.Size, StatusFailed, reason)
+			return nil
+		}
+
+		var finalPath string
+		var f *os.File
 		// --skip-same：同名（去扩展）+ 同大小的文件已经在目标目录时直接跳过。
 		// 用户明确用「另存为」指定了路径时不跳过，按他的选择覆盖。
 		if m.skipSameOn() && !explicit {
@@ -920,9 +949,10 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec, seq
 					Total:      media.Size,
 					Downloaded: media.Size,
 					Status:     StatusCompleted,
+					Note:       "目标目录已有同名同大小的文件，已跳过",
 				}
 				m.emitFile(task.ID, seq, skipped)
-				m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
+				m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID, docID,
 					media.Name, filepath.Base(existing), existing, media.Size, StatusCompleted,
 					"同名同大小，已跳过")
 				return nil
@@ -968,7 +998,7 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec, seq
 				Status:    StatusFailed,
 				Error:     reason,
 			})
-			m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID,
+			m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID, docID,
 				media.Name, saveName, finalPath, media.Size, StatusFailed, reason)
 			return nil
 		}
@@ -981,6 +1011,7 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec, seq
 			Handle:    f,
 			TmpPath:   filepath.Join(filepath.Dir(finalPath), saveName+TempExt),
 			TaskID:    task.ID,
+			DocID:     docID,
 			ChatID:    item.ChatID,
 			ChatName:  item.ChatName,
 			MessageID: item.MessageID,
@@ -1045,6 +1076,7 @@ func (m *Manager) prepareResume(task *Task, item ItemSpec, media *tmedia.Media,
 		Handle:    f,
 		TmpPath:   rec.TmpPath,
 		TaskID:    task.ID,
+		DocID:     item.DocID,
 		ChatID:    item.ChatID,
 		ChatName:  item.ChatName,
 		MessageID: item.MessageID,
@@ -1880,17 +1912,17 @@ func (m *Manager) finalize(taskID string, seq int, elems []*Elem, states []FileP
 			continue
 		}
 		m.onFileProgress(taskID, state)
-		m.appendHistory(task.ID, e.ChatID, e.ChatName, e.MessageID,
+		m.appendHistory(task.ID, e.ChatID, e.ChatName, e.MessageID, e.DocID,
 			e.Media.Name, e.SaveName, finalPath, e.Media.Size,
 			state.Status, state.Error)
 	}
 }
 
 func (m *Manager) appendHistory(taskID string, chatID int64, chatName string,
-	messageID int, fileName, savedAs, path string, size int64, status, errMsg string) {
+	messageID int, docID int64, fileName, savedAs, path string, size int64, status, errMsg string) {
 	if m.history != nil {
 		_ = m.history.Append(context.Background(), taskID, chatID, chatName,
-			messageID, fileName, savedAs, path, size, status, errMsg)
+			messageID, docID, fileName, savedAs, path, size, status, errMsg)
 	}
 }
 
@@ -2513,6 +2545,8 @@ func cloneTask(task *Task) Task {
 type MediaResolver struct {
 	// Resolve 是实际的解析函数。
 	Resolve func(ctx context.Context, chatID int64, messageID int) (*tmedia.Media, error)
+	// ResolveDoc 返回消息的内容标识（文档 ID / 照片 ID），可为 nil。
+	ResolveDoc func(ctx context.Context, chatID int64, messageID int) (int64, error)
 }
 
 // ResolveMedia 实现 Resolver 接口。
@@ -2521,6 +2555,14 @@ func (r *MediaResolver) ResolveMedia(ctx context.Context, chatID int64, messageI
 		return nil, apperr.New(apperr.CodeUnknown, "媒体解析器未配置")
 	}
 	return r.Resolve(ctx, chatID, messageID)
+}
+
+// ResolveDocID 实现 DocIDResolver 接口（秒传用）。
+func (r *MediaResolver) ResolveDocID(ctx context.Context, chatID int64, messageID int) (int64, error) {
+	if r == nil || r.ResolveDoc == nil {
+		return 0, apperr.New(apperr.CodeUnknown, "内容标识解析器未配置")
+	}
+	return r.ResolveDoc(ctx, chatID, messageID)
 }
 
 // 编译期断言。

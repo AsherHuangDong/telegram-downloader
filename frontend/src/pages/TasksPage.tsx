@@ -648,6 +648,11 @@ export function TasksPage({
                                                         {file.error}
                                                     </div>
                                                 )}
+                                                {file.note && !file.error && (
+                                                    <div className="file-progress-note">
+                                                        {file.note}
+                                                    </div>
+                                                )}
                                             </div>
                                         );
                                     })}

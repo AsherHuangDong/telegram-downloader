@@ -26,6 +26,14 @@ export interface HistoryRecord {
     "messageId": number;
 
     /**
+     * DocID Telegram 文档 ID（照片为 Photo ID）。
+     * 
+     * 转发后不变，是「同一份文件只存一份」的键：下次在别的会话里下到同一个文件时，
+     * 直接复用本地已有的那份，不再走网络。
+     */
+    "docId": number;
+
+    /**
      * FileName 原始文件名。
      */
     "fileName": string;
@@ -186,6 +194,22 @@ export interface MsgEntry {
      * ChatTitle 会话显示名（查询时从 chat_index 关联出来，不落 msg_index）。
      */
     "chatTitle": string;
+
+    /**
+     * DupCount 同一个 document_id 在索引里出现的次数（含本条）。
+     * 0 或 1 表示只此一份；>1 表示同一份文件在多处出现（转发 / 多会话搬运）。
+     */
+    "dupCount": number;
+
+    /**
+     * Downloaded 本地是否已经有这份文件（下载历史里有过同一 document_id 的成功记录）。
+     */
+    "downloaded": boolean;
+
+    /**
+     * SavedPath 本地那份文件的路径（未下载时为空）。
+     */
+    "savedPath": string;
 }
 
 /**
@@ -223,6 +247,11 @@ export interface MsgQuery {
      * Order 排序：new（默认）/ old / big / small。
      */
     "order": string;
+
+    /**
+     * OnlyDup 只看「同一份文件出现多次」的条目。
+     */
+    "onlyDup": boolean;
 
     /**
      * Limit / Offset 分页。
@@ -287,4 +316,12 @@ export interface Settings {
      * RewriteExt 按文件头 MIME 纠正扩展名（对齐 tdl --rewrite-ext）。
      */
     "rewriteExt": boolean;
+
+    /**
+     * Dedupe 同内容只存一份（秒传）：本地已有同一个文件时不再重复下载。
+     * 
+     * 用指针：老版本的设置文件里没有这个字段，缺失要按「开启」处理，
+     * 而不是被零值悄悄关掉。
+     */
+    "dedupe"?: boolean | null;
 }

@@ -36,6 +36,16 @@ type Settings struct {
 	SkipSame bool `json:"skipSame"`
 	// RewriteExt 按文件头 MIME 纠正扩展名（对齐 tdl --rewrite-ext）。
 	RewriteExt bool `json:"rewriteExt"`
+	// Dedupe 同内容只存一份（秒传）：本地已有同一个文件时不再重复下载。
+	//
+	// 用指针：老版本的设置文件里没有这个字段，缺失要按「开启」处理，
+	// 而不是被零值悄悄关掉。
+	Dedupe *bool `json:"dedupe,omitempty"`
+}
+
+// DedupeOn 返回秒传开关的实际取值（未设置时默认开启）。
+func (s Settings) DedupeOn() bool {
+	return s.Dedupe == nil || *s.Dedupe
 }
 
 // SettingsStore 是设置的读写接口，便于用假实现做测试。

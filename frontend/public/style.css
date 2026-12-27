@@ -2541,3 +2541,30 @@ body {
 .library-notice {
     font-size: 12px;
 }
+
+/* 片库：重复份 / 已下载标记 */
+.badge-dup {
+    background: rgba(245, 178, 66, 0.14);
+    color: #f5b242;
+}
+
+.badge-done {
+    background: rgba(63, 195, 128, 0.14);
+    color: #3fc380;
+}
+
+.library-chip-dup {
+    margin-left: auto;
+}
+
+.library-chip-dup.active {
+    border-color: rgba(245, 178, 66, 0.55);
+    color: #f5b242;
+}
+
+/* 任务卡里「秒传 / 已跳过」的一句话说明 */
+.file-progress-note {
+    color: #3fc380;
+    font-size: 12px;
+    margin-top: 2px;
+}

@@ -31,6 +31,9 @@ type AdvancedOptions struct {
 	SkipSame bool `json:"skipSame"`
 	// RewriteExt 按文件头 MIME 纠正扩展名。
 	RewriteExt bool `json:"rewriteExt"`
+	// Dedupe 同内容只存一份：本地已有同一份文件（document_id 相同）时不再走网络，
+	// 直接硬链接 / 复制到目标位置，历史里记一句「秒传」。
+	Dedupe bool `json:"dedupe"`
 }
 
 // SetAdvanced 更新高级下载选项（对之后发起的下载生效）。
@@ -41,6 +44,7 @@ func (m *Manager) SetAdvanced(opts AdvancedOptions) {
 	m.exclude = normalizeExtList(opts.Exclude)
 	m.skipSame = opts.SkipSame
 	m.rewriteExt = opts.RewriteExt
+	m.dedupe = opts.Dedupe
 	m.cfgMu.Unlock()
 }
 
@@ -54,6 +58,7 @@ func (m *Manager) advanced() AdvancedOptions {
 		Exclude:    append([]string(nil), m.exclude...),
 		SkipSame:   m.skipSame,
 		RewriteExt: m.rewriteExt,
+		Dedupe:     m.dedupe,
 	}
 }
 
@@ -69,6 +74,13 @@ func (m *Manager) rewriteExtOn() bool {
 	m.cfgMu.RLock()
 	defer m.cfgMu.RUnlock()
 	return m.rewriteExt
+}
+
+// dedupeOn 读取「同内容只存一份（秒传）」开关。
+func (m *Manager) dedupeOn() bool {
+	m.cfgMu.RLock()
+	defer m.cfgMu.RUnlock()
+	return m.dedupe
 }
 
 // normalizeExtList 统一扩展名写法：去点、小写、去空白。

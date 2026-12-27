@@ -160,6 +160,8 @@ export function LibraryPage({
     const [kind, setKind] = useState("");
     const [sizeKey, setSizeKey] = useState<string>("all");
     const [order, setOrder] = useState<string>("new");
+    // 只看重复：同一份文件（document_id 相同）在索引里出现多次的条目。
+    const [onlyDup, setOnlyDup] = useState(false);
 
     // ---- 结果 ----
     const [rows, setRows] = useState<MsgEntry[]>([]);
@@ -239,6 +241,7 @@ export function LibraryPage({
                 since: 0,
                 until: 0,
                 order,
+                onlyDup,
                 limit: PAGE,
                 offset: nextOffset,
             };
@@ -265,7 +268,7 @@ export function LibraryPage({
                 }
             }
         },
-        [chatId, debounced, kind, sizeKey, order]
+        [chatId, debounced, kind, sizeKey, order, onlyDup]
     );
 
     // 条件一变就回到第一页（保留已选，方便连续挑）。
@@ -370,6 +373,7 @@ export function LibraryPage({
             chatId: e.chatId,
             chatName: e.chatTitle,
             messageId: e.messageId,
+            docId: e.documentId,
             originalName: e.name,
             customName: "",
             caption: e.caption,
@@ -447,8 +451,12 @@ export function LibraryPage({
                     </button>
                     <button
                         className="btn btn-ghost btn-sm"
-                        onClick={() => void refreshChats()}
-                        title="重新读取会话列表"
+                        onClick={() => {
+                            // 会话列表和「已下载」标记都会变，两样一起刷。
+                            void refreshChats();
+                            void runQuery(0, false);
+                        }}
+                        title="重新读取会话列表，并刷新「已下载」标记"
                     >
                         刷新
                     </button>
@@ -530,6 +538,18 @@ export function LibraryPage({
                         </option>
                     ))}
                 </select>
+
+                <button
+                    className={
+                        onlyDup
+                            ? "library-chip library-chip-dup active"
+                            : "library-chip library-chip-dup"
+                    }
+                    onClick={() => setOnlyDup((v) => !v)}
+                    title="同一份文件（转发 / 多会话搬运）在片库里出现多次的条目；下载时只会占一份空间"
+                >
+                    只看重复
+                </button>
             </div>
 
             <div className="library-list">
@@ -592,6 +612,22 @@ export function LibraryPage({
                                     )}
                                     {entry.groupedId !== 0 && (
                                         <span className="badge">相册</span>
+                                    )}
+                                    {entry.dupCount > 1 && (
+                                        <span
+                                            className="badge badge-dup"
+                                            title={`同一份文件在片库里出现 ${entry.dupCount} 次（转发 / 多会话搬运）；下载时只会占一份空间`}
+                                        >
+                                            重复 ×{entry.dupCount}
+                                        </span>
+                                    )}
+                                    {entry.downloaded && (
+                                        <span
+                                            className="badge badge-done"
+                                            title={entry.savedPath ? `本地已有：${entry.savedPath}` : "本地已有同一份文件"}
+                                        >
+                                            已下载
+                                        </span>
                                     )}
                                     {entry.forwardName !== "" && (
                                         <span className="badge">

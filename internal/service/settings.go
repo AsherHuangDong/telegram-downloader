@@ -98,6 +98,7 @@ func (s *SettingsService) apply(v store.Settings) {
 		Exclude:    splitExts(v.ExcludeExts),
 		SkipSame:   v.SkipSame,
 		RewriteExt: v.RewriteExt,
+		Dedupe:     v.DedupeOn(),
 	})
 }
 
