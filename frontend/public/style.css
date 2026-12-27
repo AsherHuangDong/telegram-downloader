@@ -2786,3 +2786,157 @@ body {
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+
+/* ---- 治理页（库体检 / 重复副本 / 孤儿文件） ---- */
+
+.governance-page {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    height: 100%;
+    overflow-y: auto;
+    padding-bottom: 24px;
+}
+
+.gov-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 10px;
+}
+
+.gov-card {
+    background: var(--bg-soft, rgba(120, 140, 180, 0.06));
+    border: 1px solid var(--border, rgba(120, 140, 180, 0.16));
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+}
+
+.gov-card-warn {
+    border-color: rgba(210, 153, 34, 0.4);
+}
+
+.gov-card-label {
+    color: var(--text-muted);
+    font-size: 12px;
+}
+
+.gov-card-value {
+    font-size: 20px;
+    font-weight: 600;
+    line-height: 1.5;
+}
+
+.gov-card-sub {
+    color: var(--text-dim, var(--text-muted));
+    font-size: 12px;
+}
+
+.gov-section {
+    border-top: 1px solid var(--border, rgba(120, 140, 180, 0.16));
+    padding-top: 12px;
+}
+
+.gov-section-head {
+    align-items: baseline;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 8px;
+}
+
+.gov-section-head h3 {
+    font-size: 14px;
+    margin: 0;
+}
+
+.gov-section-head .muted {
+    font-size: 12px;
+}
+
+.gov-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.gov-empty {
+    color: var(--text-muted);
+    font-size: 12px;
+    padding: 10px 0;
+}
+
+.gov-group {
+    border: 1px solid var(--border, rgba(120, 140, 180, 0.16));
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+}
+
+.gov-group-head {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.gov-group-title {
+    font-weight: 600;
+    font-size: 13px;
+}
+
+.gov-group-head .btn {
+    margin-left: auto;
+}
+
+.gov-copies {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 6px;
+}
+
+.gov-copy,
+.gov-orphan {
+    align-items: center;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    display: flex;
+    gap: 8px;
+    padding: 4px 6px;
+}
+
+.gov-copy:hover,
+.gov-orphan:hover {
+    background: var(--bg-hover);
+}
+
+.gov-copy-keep {
+    background: var(--accent-dim);
+}
+
+.gov-copy-name {
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 55%;
+}
+
+.gov-copy-meta {
+    font-size: 12px;
+    margin-left: auto;
+}
+
+.gov-orphan-bar {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.gov-orphan-bar .muted {
+    font-size: 12px;
+}
+
+.gov-orphan-bar .btn {
+    margin-left: auto;
+}

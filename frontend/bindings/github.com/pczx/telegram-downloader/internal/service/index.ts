@@ -6,6 +6,7 @@ import * as ChatService from "./chatservice.js";
 import * as DialogService from "./dialogservice.js";
 import * as DownloadService from "./downloadservice.js";
 import * as ExportService from "./exportservice.js";
+import * as GovernanceService from "./governanceservice.js";
 import * as HistoryService from "./historyservice.js";
 import * as IndexService from "./indexservice.js";
 import * as LoginService from "./loginservice.js";
@@ -21,6 +22,7 @@ export {
     DialogService,
     DownloadService,
     ExportService,
+    GovernanceService,
     HistoryService,
     IndexService,
     LoginService,
@@ -33,8 +35,10 @@ export {
 };
 
 export type {
+    Analysis,
     BatchPreview,
     BatchResult,
+    CleanResult,
     DownloadPayload,
     ErrorPayload,
     ExportResult,

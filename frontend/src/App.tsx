@@ -12,10 +12,11 @@ import {SettingsPage} from "./pages/SettingsPage";
 import {LinkPage} from "./pages/LinkPage";
 import {SendPage} from "./pages/SendPage";
 import {LibraryPage} from "./pages/LibraryPage";
+import {GovernancePage} from "./pages/GovernancePage";
 import {RulesPage} from "./pages/RulesPage";
 import {errorMessage, formatSize} from "./utils";
 
-type Tab = "chats" | "library" | "rules" | "tasks" | "history" | "tools" | "send" | "settings";
+type Tab = "chats" | "library" | "rules" | "governance" | "tasks" | "history" | "tools" | "send" | "settings";
 
 interface DownloadPayload {
     task: Task;
@@ -185,6 +186,7 @@ function App() {
         {key: "tasks", icon: "📥", label: "下载任务", badge: tasks.length},
         {key: "library", icon: "📚", label: "片库"},
         {key: "rules", icon: "⚡", label: "规则"},
+        {key: "governance", icon: "🧹", label: "治理"},
         {key: "history", icon: "🕘", label: "历史记录"},
         {key: "tools", icon: "🔗", label: "链接与导出"},
         {key: "send", icon: "📤", label: "发送与上传"},
@@ -227,6 +229,9 @@ function App() {
         }
         if (active === "rules") {
             return <RulesPage defaultDir={defaultDir} />;
+        }
+        if (active === "governance") {
+            return <GovernancePage />;
         }
         if (active === "tools") {
             return <LinkPage defaultDir={defaultDir} />;

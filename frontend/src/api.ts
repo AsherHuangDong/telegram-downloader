@@ -18,6 +18,7 @@ import * as ServeService from "../bindings/github.com/pczx/telegram-downloader/i
 import * as PlayerService from "../bindings/github.com/pczx/telegram-downloader/internal/service/playerservice";
 import * as IndexService from "../bindings/github.com/pczx/telegram-downloader/internal/service/indexservice";
 import * as RulesService from "../bindings/github.com/pczx/telegram-downloader/internal/service/rulesservice";
+import * as GovernanceService from "../bindings/github.com/pczx/telegram-downloader/internal/service/governanceservice";
 import * as telegramModels from "../bindings/github.com/pczx/telegram-downloader/internal/telegram/models";
 import * as downloadModels from "../bindings/github.com/pczx/telegram-downloader/internal/download/models";
 import * as storeModels from "../bindings/github.com/pczx/telegram-downloader/internal/store/models";
@@ -47,6 +48,8 @@ export type {
 } from "../bindings/github.com/pczx/telegram-downloader/internal/download/models";
 
 export type {
+    DupCopy,
+    DupGroup,
     HistoryRecord,
     Settings,
     IndexChat,
@@ -58,8 +61,10 @@ export type {
 } from "../bindings/github.com/pczx/telegram-downloader/internal/store/models";
 
 export type {
+    Analysis,
     BatchPreview,
     BatchResult,
+    CleanResult,
     JSONInspect,
     LinkPreview,
     MessageExportRequest,
@@ -374,6 +379,25 @@ export const rules = {
     runAll: async () => unwrap(await RulesService.RunAll(), "运行全部规则失败"),
 };
 
+// ---- 库治理（体检 / 重复副本 / 孤儿文件） ----
+
+export const governance = {
+    /** analyze 做一次体检：统计 + 重复副本 + 下载目录里的孤儿文件。 */
+    analyze: async (): Promise<serviceModels.Analysis> =>
+        unwrap(await GovernanceService.Analyze(), "库体检失败"),
+    /** deleteDuplicates 清掉某个文件除 keep 之外的所有副本（永久删除）。 */
+    deleteDuplicates: async (
+        docId: number,
+        keep: string
+    ): Promise<serviceModels.CleanResult> =>
+        unwrap(
+            await GovernanceService.DeleteDuplicateCopies(docId, keep),
+            "清理重复副本失败"
+        ),
+    /** deleteOrphans 删掉选中的孤儿文件（只接受下载目录里、没有记录的）。 */
+    deleteOrphans: async (paths: string[]): Promise<serviceModels.CleanResult> =>
+        unwrap(await GovernanceService.DeleteOrphans(paths), "清理孤儿文件失败"),
+};
 // ---- 设置 ----
 
 export const settings = {

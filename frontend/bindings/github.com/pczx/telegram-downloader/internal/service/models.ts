@@ -12,6 +12,51 @@ import * as store$0 from "../store/models.js";
 import * as telegram$0 from "../telegram/models.js";
 
 /**
+ * Analysis 是一次「库体检」的结果。
+ */
+export interface Analysis {
+    /**
+     * Stats 库与磁盘汇总。
+     */
+    "stats": store$0.StorageStats;
+
+    /**
+     * Groups 重复副本组。
+     */
+    "groups": store$0.DupGroup[] | null;
+
+    /**
+     * Orphans 下载目录里没有记录的文件。
+     */
+    "orphans": store$0.OrphanFile[] | null;
+
+    /**
+     * OrphanBytes 孤儿文件总字节。
+     */
+    "orphanBytes": number;
+
+    /**
+     * Scanned 这次扫了多少个文件。
+     */
+    "scanned": number;
+
+    /**
+     * Truncated 孤儿文件是否被截断（超过上限）。
+     */
+    "truncated": boolean;
+
+    /**
+     * Dir 扫的是哪个目录。
+     */
+    "dir": string;
+
+    /**
+     * At 体检时间。
+     */
+    "at": string;
+}
+
+/**
  * BatchPreview 是批量下载前的规模预览。
  */
 export interface BatchPreview {
@@ -49,6 +94,31 @@ export interface BatchResult {
      * Bytes 入队文件的总字节数。
      */
     "bytes": number;
+}
+
+/**
+ * CleanResult 是一次清理的结果。
+ */
+export interface CleanResult {
+    /**
+     * Removed 删掉的文件数。
+     */
+    "removed": number;
+
+    /**
+     * Freed 释放的字节。
+     */
+    "freed": number;
+
+    /**
+     * Dropped 顺手删掉的记录条数。
+     */
+    "dropped": number;
+
+    /**
+     * Failed 失败项说明。
+     */
+    "failed": string[] | null;
 }
 
 /**

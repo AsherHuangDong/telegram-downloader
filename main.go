@@ -122,6 +122,9 @@ func main() {	// 集中加载配置，启动即校验，失败快速退出。
 			application.NewService(serveService),
 			application.NewService(playerService),
 			application.NewService(rulesService),
+			application.NewService(service.NewGovernanceService(history, func() string {
+				return settingsService.Get().DownloadDir
+			})),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),
