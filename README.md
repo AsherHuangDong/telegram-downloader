@@ -205,8 +205,12 @@ internal/store       SQLite（历史/断点/索引）与 bbolt（session + 设�
 cmd/tgsearch         命令行搜索工具（给追更脚本）
 frontend/            React + TypeScript 界面
 docs/                每个 Phase 的改动说明与真机验证记录
+docs/SKILL.md        给 Agent 用的技能文档（怎么用它、怎么改它、护栏、tgsearch 参数）
+docs/skill/          SKILL.md 的深读材料（架构、踩坑清单、构建与验证配方）
 scripts/             build.ps1 / dev.ps1
 ```
+
+> 用 Agent（豆包/Claude 等）来操作或改造这个项目时，把 [docs/SKILL.md](docs/SKILL.md) 交给它即可：里面的路径都是「默认值 + 可覆盖」，换机器只改路径不改流程。
 
 ## 开发
 

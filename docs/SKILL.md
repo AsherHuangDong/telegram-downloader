@@ -1,0 +1,134 @@
+---
+name: telegram-downloader-tool
+description: 使用与维护 Telegram 桌面下载器（Wails3 + React/TS + Go + tdl/core，单窗口浏览会话与搜索、按会话或 t.me 链接或 JSON 下载、断点续传与暂停继续、消息导出、转发上传、内置播放）。当用户要启动或操作这个下载器下载 Telegram 媒体、排查下载失败/续传丢失/任务卡合并/清理误删/速度不准等问题，或继续开发、打包、验证这个客户端时使用。
+---
+
+# Telegram 下载器（Wails3 + React + Go）
+
+## 工具定位
+
+Windows 桌面客户端，给 `tdl` 补一个微信式的单窗口界面：登录或导入 Telegram Desktop 会话 → 浏览会话与消息 → 勾选或贴链接 → 由 tdl core 真实下载，进度与速度来自下载回调 → 落 SQLite 历史，未完成落断点。工程跑在本机，不是云端服务。
+
+## 环境与默认路径（都是默认值，都可以覆盖）
+
+下表是开发机上的默认值。换一台机器时**只改路径，不改流程**；带 `$` 的地方在下面命令里是变量。
+
+| 项 | 默认值 | 怎么覆盖 |
+| --- | --- | --- |
+| 工程根 `$REPO` | `D:\tools\telegram-downloader` | `git clone https://github.com/AsherHuangDong/telegram-downloader.git` 到任意目录，把 `$REPO` 换成实际路径 |
+| Go 工具链 `$GO` | `D:\tools\_toolchain\go-1.26.12` | `scripts\build.ps1 -GoRoot <路径>`；或先 `$env:GOROOT` 指过去；或 PATH 里已有 `go`（需 **Go 1.26+**） |
+| Wails CLI | `%USERPROFILE%\go\bin\wails3.exe` | 缺就 `go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0`（`build.ps1` 会自动装）；**不在默认 PATH，要手动加** |
+| Node | `C:\Program Files\nodejs` | 任意 **Node 20+**，PATH 里能 `npx` 即可 |
+| 数据目录 | `%APPDATA%\TelegramDownloader` | 环境变量 `TD_GUI_DATA_DIR`（`session\kv.db` bbolt、`history.db` SQLite、`localapi.json`、`localapi.log`） |
+| 下载目录 | `%USERPROFILE%\Downloads\Telegram Desktop` | 设置页「下载目录」，或 `TD_GUI_DOWNLOAD_DIR` |
+| 成品 | `$REPO\bin\telegram-downloader.exe` | `wails3 task build` / `scripts\build.ps1` 产出；版本号只在 `internal/version/version.go` 维护，与 git tag / Release 对齐（当前 `v0.2.0`） |
+| 对照工具（可选） | `C:\tdl\tdl.exe`（tdl v0.20.4） | 任意 tdl 二进制；没有就不做速度对照，不影响主流程 |
+
+对外文档是 `README.md`（三种跑法）。`.ps1` 必须存成 **UTF-8 with BOM**，否则 PowerShell 5.1 按 GBK 读会把中文写坏。
+
+发版：`scripts\build.ps1` 会打印 SHA-256 并写 `bin\telegram-downloader.exe.sha256`；Release 挂 exe + `.sha256`，**不要把 exe 提交进 git**。上传 51 MB 的 exe 到 `uploads.github.com` 时不限速会 `curl: (55) Send failure: Connection was reset`、`Invoke-RestMethod` 报 `Error while copying content to a stream`——加 `--limit-rate 1500k` 用 curl 上传即可成功（小文件不限速没问题）。
+
+## 用法：让它干活
+
+1. **启动**：`Start-Process "$REPO\bin\telegram-downloader.exe"`。单实例，重复启动会顶到前台。
+2. **首次登录**：登录页「导入 Telegram Desktop」或手机号 + 验证码 + 两步验证。登录态存 `session\kv.db`，之后免登录。
+3. **按会话下载**：会话页选会话 → 消息页勾选文件 → 「下载勾选的 N 个」落到页面顶部目录；单条行内「下载」弹系统另存为，可当场改目录和文件名。
+4. **按链接下载**：链接与导出页 → 粘贴 `t.me/name/123`、`t.me/c/<id>/123`（支持 `?thread=` / `?comment=`，整段聊天记录粘进去会自动挑出链接）→ 预览 → 勾选 → 下载；可开「整组下载相册」。
+5. **从 JSON 下载**：同页 JSON 分页，导入官方客户端导出或本应用导出的 JSON。
+6. **暂停/继续**：任务页「全部暂停」「全部继续」；单任务有暂停/继续/取消。重启后未完成任务自动还原成「已暂停」卡，点继续接着下。
+7. **确认真的下好了**：看下载目录里有没有最终文件（`.tmp` 表示未完成），再看历史页或 `history.db`（读法与排障配方见 [skill/build-and-verify.md](skill/build-and-verify.md)）。
+
+> 桌面 GUI 自动化在本机历史上不可用（`listApps`/`listWindows` 超时、主桌面授权超时）。需要点击的步骤交给用户；Agent 负责构建、数据层验证、日志与库分析。
+
+## 用法：改它
+
+1. **构建链**（PowerShell；`&&`/`||` 在 5.1 下不可用）：
+
+```powershell
+$REPO = 'D:\tools\telegram-downloader'      # 换成你的 clone 路径
+$GO   = 'D:\tools\_toolchain\go-1.26.12'    # 换成你的 Go 根目录；PATH 里有 go 也可省略
+$env:GOROOT = $GO
+$env:PATH = "$GO\bin;C:\Program Files\nodejs;$env:USERPROFILE\go\bin;" + $env:PATH
+$env:GOTOOLCHAIN = 'local'
+cd $REPO
+go build ./...
+wails3 generate bindings -clean -ts -i   # 仅 Go 服务签名/模型变化后需要
+wails3 task build                        # 产出 bin\telegram-downloader.exe
+cd frontend; npx tsc --noEmit; cd ..
+go test ./internal/download/ ./internal/store/ ./internal/telegram/ ./internal/localapi/ ./internal/service/
+```
+
+也可以一条命令走 `scripts\build.ps1`（自动找 Go、装 wails3、算 SHA-256，`-Run` 直接起窗、`-Check` 只自检）。
+
+`wails3 task build` 末尾会 `Remove-item *.syso`，退出码偶尔为 1——以 exe 时间戳判断成败，别被退出码误导。改前端样式时 `frontend/index.html` 里 `style.css?v=N` 要递增，否则 WebView 用旧缓存。
+
+2. **写 Go 文件禁用 shell 重定向**：不要用 `Set-Content`/`Out-File`/字符串 `-replace` 改 Go 源码（会把中文写坏、破坏 `\n`、加 BOM，报 `expected 'package', found 'import'`）。只用 Read/Edit/Write，改完跑 `gofmt -l -w`。
+
+3. **改完必须**：`go build ./...`、相关包 `go test`、`npx tsc --noEmit`、重建 exe、重启客户端。新行为补单测，优先覆盖断点、状态迁移、清理这类语义。
+
+4. **真机验证走沙箱**：用 `TD_GUI_DATA_DIR` / `TD_GUI_DOWNLOAD_DIR` 指向临时目录，复制一份 `session\kv.db`，起任务后 `os.Exit(0)` 模拟强杀，再启动看还原结果。模板见 [skill/build-and-verify.md](skill/build-and-verify.md)。
+
+## 护栏（踩过的坑，勿回退）
+
+- **断点开工即落库**：建 `.tmp` 后立刻写 `bytes=0` 的断点，否则「没拿到字节就关掉」会让任务凭空消失。
+- **0 字节语义**：失败/暂停/被杀 → 保留 `.tmp` 与记录；用户取消 → 两者都删。
+- **进度只增不减**：`SavePartial` upsert 用 `MAX(旧, 新)`，只有 `size` 变了才允许归零。
+- **任务按 TaskID 分组还原**：`RestoreResumable` 按 `TaskID`（老断点退回 `legacy|chatID|dir`）分组，同一频道分开下的文件不能合并成一张卡；还原 ID 为 `resume-<shortHash(TaskID)>`。
+- **「清理已结束」只删终态**：completed/failed/canceled；running/pending/**paused** 一律保留，同时清掉被删任务残留的断点与 `.tmp`。
+- **落盘路径**：单条下载弹另存为（`ItemSpec.TargetPath`，覆盖会话子目录与命名模板）；批量下载直接落页面目录，**不要**一次弹一堆系统窗口。
+- **速度与进度单一来源**：一个任务一行、一条进度条，速度用真实回调算，不要两套数字打架。
+- **命名**：有真实文件名用原名 → 否则文案首行 → 再否则 `video_<msgID>`；**禁止日期命名**。重下同名文件先清无主 0 字节 `.tmp`，避免被逼成 `xxx (1).mp4`。
+- **失败重试原地进行**：不新建任务卡；「全部继续」= 继续所有未完成的（含失败）。
+- `session\kv.db`、`history.db` 绝不进版本库（`.gitignore` 已挡 `*.db`、`session/`）。
+
+## 会话库互斥与两条查询路径（Phase51 起）
+
+`session\kv.db` 是 bbolt，**独占文件锁**。下载器开着时命令行工具打不开它，历史上有两套做法，现在两条都在：
+
+1. **快照兜底（默认可用，不用开任何开关）**：`bin\tgsearch.exe` 先 `store.OpenKVWithTimeout(..., 250ms)` 短探锁；失败且属锁超时（文案含 `open bolt` + `timeout`）才复制快照：
+   - 每轮**连拷两次比 SHA-256**（间隔 120ms、最多 3 hop），两次字节一致才认为「这瞬间源库没在写」；
+   - 打开副本后跑 `store.KV.Verify()` 全遍历（bucket 缺失即报错），用 `recover` 接住 bbolt panic；
+   - 不通过就重拷，退避 `150ms×attempt`，最多 4 轮；副本在临时目录、结束 `os.RemoveAll`，**对原库零写入**；
+   - stderr 打一行「会话库被其它进程占用，改用只读快照继续（N 个键，无需关闭下载器）」。
+   - 单拷一次是不够的：bbolt 的 meta 提交与页落盘不原子，拷到一半源库提交，副本 meta 会指向未落盘页（打开即炸，或结构完整但读某个 key 才炸）。
+2. **直连（Phase52，默认关闭）**：设置页「本机只读查询接口（给 tgsearch 用）」打开后，下载器进程内起 `127.0.0.1` 只读接口，`tgsearch -direct=auto` 自动发现并优先直连，不复制库。边界与实现见下节。
+
+`-direct` 三档：`auto`（默认，能连就连，失败回落快照）/ `on`（必须直连，连不上报错 rc=1，排查用）/ `off`（始终本地）。默认状态（没开接口）时 auto **不打印**提示，避免刷追更日志；描述文件存在但连不上才提示。
+
+## 只读查询接口（internal/localapi）
+
+- 发现方式：启动时把 `{port, token, pid, version, startedAt, readOnly}` 写到 `<数据目录>\localapi.json`（0600，Windows 不体现权限位），停止时删除；`tgsearch` 用 `localapi.ReadDesc()` 读它，读不到走快照。
+- 端点只有三个，全部只读：`GET /v1/ping`、`POST /v1/search`、`POST /v1/batch`（单次最多 50 条）。请求体字段 `{chat,q,kind,limit}`，返回字段与 tgsearch 完全一致（`chatId/chatTitle/query/kind/total/scanned/hasMore/hits[{id,text,date,groupedId,album[]}]`）。
+- 安全：只绑 `127.0.0.1`，校验来源回环 + `X-TD-Token`（`subtle.ConstantTimeCompare`，token 每次启动随机 24 字节 hex），并发上限 3，请求体上限 1 MB，每次调用写 `<数据目录>\localapi.log`（超 2 MB 滚成 `.1`），拒绝也记一行。
+- 开关：`store.Settings.LocalAPI *bool`（缺省 = 关闭）；`SettingsService` 保存后调 `LocalAPIHook.Apply` 立即启停；`main` 里构造后要 `settingsService.Reapply()`，否则上次开着的人重启不会自动起。
+- 排障：接口起不来去看 `localapi.log`（现在启动失败也写一行）；`localapi.json` 残留但 ping 不通，tgsearch 会报「只读接口不通」并回落快照。进程被强杀时 `localapi.json` 会残留（`Stop()` 没跑到），下一次以关闭状态启动会删掉它并记一行「只读接口已关闭」。
+- 单测：`go test ./internal/localapi/` 用 stub Searcher 覆盖鉴权、payload 形状、批量、描述文件生命周期，不碰网络。
+
+## 破坏性操作与口径（Phase51）
+
+- **删除消息**：走「为双方删除」，必须先弹确认（写明不可恢复、会删对方副本）；删除按钮与「回复」之间有分隔线 + `msg-action-danger` 红字，防误点。
+- **本页全选**：先弹确认「将选中 N 个文件（共 X），选中只是打勾，还要点开始下载才入队」；已全选时再点是取消。
+- **整会话下载**：`.batch-confirm` 文案写「将影响 N 个文件，共 X」，确认后才入队。
+- **全部已读**：`internal/telegram/read.go` 的 `MarkAllRead` 逐会话 `channels.readHistory` / `messages.readHistory`（MaxID 0），`messages.getDialogs` 100/批手动分页、每 20 个让 250ms、遇 FLOOD 立即停并如实返回；服务端**没有**一键接口。这条会真清零未读，属于外部副作用——交付时让用户自己点一次，不要代点。
+
+## tgsearch 参数与限制
+
+| 参数 | 含义 |
+| --- | --- |
+| `-chat` | `t.me/xxx`、`https://t.me/xxx`、`@name`、数字 ID；PowerShell 里 `@name` 容易被吃成参数，建议用 `t.me/xxx` |
+| `-q` | 关键词；空表示不按文本过滤（配 `-kind media` 用） |
+| `-kind` | `all` / `media` / `photo` / `document` |
+| `-limit` | 命中上限（最大 100） |
+| `-timeout` | 超时秒数（默认 150） |
+| `-out` | 结果 JSON 路径；留空打标准输出 |
+| `-batch` | 批量请求 JSON（`[{"chat","q","kind","limit"}]`），走批量模式 |
+| `-jobs` | 批量并发 1–5（进程内并发；**不要**并起多个进程抢 bbolt） |
+| `-direct` | `auto`（默认）/ `on` / `off` |
+
+限制：批量模式服务端单次最多 50 条（tgsearch 会自动分片拼接）；结果里 `kind` 原样回填，`media` 是本地筛（服务端只有 photo/document 过滤器）；下载器没开接口时自动回落快照，每次多约 1 秒。
+
+## 参考文档
+
+- [skill/architecture.md](skill/architecture.md) — 分层与文件地图、数据流、SQLite 表结构、命名与环境变量。
+- [skill/pitfalls.md](skill/pitfalls.md) — Phase 1–36 踩坑清单（现象 → 根因 → 修法），改相关模块前先看。
+- [skill/build-and-verify.md](skill/build-and-verify.md) — 构建/测试/打包细节、真机沙箱 harness 模板、读库与排障配方。
