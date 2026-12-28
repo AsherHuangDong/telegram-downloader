@@ -72,6 +72,15 @@ function kindMatched(kind: string, entry: MsgEntry): boolean {
     }
 }
 
+/** mergeCounts 翻页时把新一页的类型计数累加到已有序上。 */
+function mergeCounts(base: Record<string, number>, add: Record<string, number>) {
+    const out: Record<string, number> = {...base};
+    for (const [k, n] of Object.entries(add)) {
+        out[k] = (out[k] ?? 0) + n;
+    }
+    return out;
+}
+
 /** entryOf 把服务端的一条消息（或相册里的一项）变成列表行。 */
 function entryOf(hit: SearchHit, msg: SearchHit["message"]): MsgEntry | null {
     const media = msg.media;
@@ -100,7 +109,11 @@ function entryOf(hit: SearchHit, msg: SearchHit["message"]): MsgEntry | null {
     };
 }
 
-/** hitsToEntries 展开命中：相册命中整组铺开，纯文本命中保留一行（方便定位）。 */
+/** hitsToEntries 展开命中：相册命中整组铺开。
+ *
+ * 片库只收「带媒体」的命中：纯文本（比如只贴了个链接的通知）不属于这一页，
+ * 之前把它们也塞进来，导致「全部」有数、视频/音频/图片全是 0。
+ */
 function hitsToEntries(hits: SearchHit[]): MsgEntry[] {
     const out: MsgEntry[] = [];
     for (const hit of hits) {
@@ -112,6 +125,9 @@ function hitsToEntries(hits: SearchHit[]): MsgEntry[] {
                     out.push(e);
                 }
             }
+            continue;
+        }
+        if (!hit.message.media) {
             continue;
         }
         const e = entryOf(hit, hit.message);
@@ -406,7 +422,6 @@ export function LibraryPage({
             const global = chatId === 0;
             const fresh = resetGlobal || !append;
             const seq = ++reqSeq.current;
-            const size = SIZE_FILTERS.find((s) => s.key === sizeKey) ?? SIZE_FILTERS[0];
 
             // 跨频道搜必须有词：服务端不接受「空关键词 + 全部会话」。
             if (global && !debounced) {
@@ -418,16 +433,10 @@ export function LibraryPage({
                 return;
             }
 
-            // 范围映射：视频 / 音频 / 文件都走服务端的 document，图片走 photo；
-            // 没有关键词（只在选了单个频道时允许）就取该频道最新媒体。
-            const kindParam =
-                kind === "photo"
-                    ? "photo"
-                    : kind === "video" || kind === "audio" || kind === "file"
-                      ? "document"
-                      : debounced
-                        ? "all"
-                        : "media";
+            // 服务端范围固定要「全部媒体」：这样一次请求里就有图片和文件，
+            // 类型 chip 只是本地筛，四个 chip 的数字才对得上；单按 document 请求
+            // 会让「图片」永远是 0，按 all 请求又会混进纯文本。
+            const kindParam = "media";
 
             setLoading(true);
             setError("");
@@ -450,31 +459,22 @@ export function LibraryPage({
                     return;
                 }
                 const hits = page.hits ?? [];
-                let entries = hitsToEntries(hits);
-                // 服务端只区分 document，视频 / 音频 / 文件在这里再筛一道。
-                if (kind) {
-                    entries = entries.filter((e) => kindMatched(kind, e));
-                }
-                if (size.min > 0) {
-                    entries = entries.filter((e) => e.size >= size.min);
-                }
-                if (size.max > 0) {
-                    entries = entries.filter((e) => e.size <= size.max);
-                }
+                const loaded = hitsToEntries(hits);
+                // 各类型数量按「未筛类型」的这批结果算，否则切到某个 chip 后其它都变 0。
                 const counts: Record<string, number> = {};
-                for (const e of entries) {
+                for (const e of loaded) {
                     counts[e.kind] = (counts[e.kind] ?? 0) + 1;
                 }
                 setRows((prev) => {
                     if (!append) {
-                        return entries;
+                        return loaded;
                     }
                     const seen = new Set(prev.map((r) => `${r.chatId}:${r.messageId}`));
-                    return [...prev, ...entries.filter((r) => !seen.has(`${r.chatId}:${r.messageId}`))];
+                    return [...prev, ...loaded.filter((r) => !seen.has(`${r.chatId}:${r.messageId}`))];
                 });
-                setTotal(page.total ?? entries.length);
-                setHitTotal(page.total ?? entries.length);
-                setKinds(counts);
+                setTotal(page.total ?? loaded.length);
+                setHitTotal(loaded.length > 0 ? page.total ?? loaded.length : 0);
+                setKinds((prev) => (append ? mergeCounts(prev, counts) : counts));
                 setHasMore(Boolean(page.hasMore));
                 if (global) {
                     gCursorRef.current = {
@@ -496,7 +496,7 @@ export function LibraryPage({
                 }
             }
         },
-        [chatId, debounced, kind, sizeKey]
+        [chatId, debounced]
     );
 
     // 条件一变就回到第一页（保留已选，方便连续挑）。
@@ -578,20 +578,37 @@ export function LibraryPage({
         });
     };
 
-    const groups = useMemo(() => groupRows(rows), [rows]);
+    // 类型 / 大小是纯本地筛：切 chip 不该重新问服务端，所以放在渲染层算。
+    const shown = useMemo(() => {
+        const size = SIZE_FILTERS.find((s) => s.key === sizeKey) ?? SIZE_FILTERS[0];
+        return rows.filter((e) => {
+            if (kind && !kindMatched(kind, e)) {
+                return false;
+            }
+            if (size.min > 0 && e.size < size.min) {
+                return false;
+            }
+            if (size.max > 0 && e.size > size.max) {
+                return false;
+            }
+            return true;
+        });
+    }, [rows, kind, sizeKey]);
+
+    const groups = useMemo(() => groupRows(shown), [shown]);
 
     const selectedList = useMemo(() => Object.values(selected), [selected]);
     const selectedBytes = useMemo(
         () => selectedList.reduce((sum, e) => sum + (e.size || 0), 0),
         [selectedList]
     );
-    const allVisibleSelected = rows.length > 0 && rows.every((r) => selected[`${r.chatId}:${r.messageId}`]);
+    const allVisibleSelected = shown.length > 0 && shown.every((r) => selected[`${r.chatId}:${r.messageId}`]);
 
     const toggleAllVisible = () => {
         if (allVisibleSelected) {
             setSelected((prev) => {
                 const next = {...prev};
-                for (const r of rows) {
+                for (const r of shown) {
                     delete next[`${r.chatId}:${r.messageId}`];
                 }
                 return next;
@@ -600,7 +617,7 @@ export function LibraryPage({
         }
         setSelected((prev) => {
             const next = {...prev};
-            for (const r of rows) {
+            for (const r of shown) {
                 next[`${r.chatId}:${r.messageId}`] = r;
             }
             return next;
@@ -645,11 +662,11 @@ export function LibraryPage({
                     <h2>片库</h2>
                     <span className="muted">
                         {keyword.trim()
-                            ? `${hitTotal > 0 ? hitTotal : rows.length} 条命中 · ${
+                            ? `${hitTotal > 0 ? hitTotal : shown.length} 条命中 · ${
                                   current ? current.title : "全部已加入的频道"
                               }`
                             : current
-                              ? `${hitTotal > 0 ? hitTotal : rows.length} 条 · 最新媒体`
+                              ? `${hitTotal > 0 ? hitTotal : shown.length} 条 · 最新媒体`
                               : "全部频道 · 输入关键词即搜"}
                     </span>
                 </div>
@@ -756,7 +773,7 @@ export function LibraryPage({
             </div>
 
             <div className="library-list" ref={listRef} onScroll={onListScroll}>
-                {rows.length === 0 && !loading && (
+                {shown.length === 0 && !loading && (
                     <div className="empty library-empty">
                         {chatId === 0 && !keyword.trim() ? (
                             <>
@@ -871,17 +888,17 @@ export function LibraryPage({
                     );
                 })}
 
-                {rows.length > 0 && (
+                {shown.length > 0 && (
                     <div className="library-more">
                         {loading ? (
                             <span className="muted">加载中…</span>
                         ) : hasMore ? (
                             <span className="muted">
-                                向下滚动自动加载（已显示 {rows.length} / {total > 0 ? total : "更多"}）
+                                向下滚动自动加载（已显示 {shown.length} / {total > 0 ? total : "更多"}）
                             </span>
                         ) : (
                             <span className="muted">
-                                已经到底（共 {total > 0 ? total : rows.length} 条）
+                                已经到底（共 {total > 0 ? total : shown.length} 条）
                             </span>
                         )}
                     </div>
@@ -894,7 +911,7 @@ export function LibraryPage({
                         <input
                             type="checkbox"
                             checked={allVisibleSelected}
-                            disabled={rows.length === 0}
+                            disabled={shown.length === 0}
                             onChange={toggleAllVisible}
                         />
                         <span>全选已加载</span>
