@@ -538,73 +538,66 @@ function renderText(text: string, onTag?: (tag: string) => void) {
     );
 }
 
-/** renderRich 渲染一段正文：链接可点（跳频道 / 开浏览器），其余照旧认 #标签。
+/** LinkRows 把一条消息里的链接逐条列出来，一条占一行。
  *
- * 链接位置来自后端（按码点算偏移），这里用 Array.from 切，避免 emoji、
- * 中文被按 UTF-16 切错位导致点到的文字和链接对不上。
+ * 之前是把链接混在正文里（inline），正文一长、链接一多就眼花。
+ * 现在正文按原样排版，#标签 照旧可点；链接统一在正文下方一行一条：
+ * 类型图标 + 链接文字 + 真实地址 + 复制。
  */
-function renderRich(
-    text: string,
-    links: TextLink[] | null | undefined,
-    onTag?: (tag: string) => void,
-    onLink?: (link: TextLink) => void
-) {
-    if (!links || links.length === 0) {
-        return renderText(text, onTag);
+function LinkRows({
+    links,
+    onLink,
+}: {
+    links: TextLink[] | null | undefined;
+    onLink?: (link: TextLink) => void;
+}) {
+    const list = (links ?? []).filter((l) => l.url);
+    if (list.length === 0) {
+        return null;
     }
-
-    const chars = Array.from(text);
-    const sorted = [...links].sort((a, b) => a.offset - b.offset);
-    const segments: {text: string; link?: TextLink}[] = [];
-    let cursor = 0;
-    for (const link of sorted) {
-        const start = link.offset;
-        const end = link.offset + link.length;
-        if (start < cursor || link.length <= 0 || end > chars.length) {
-            continue;
-        }
-        if (start > cursor) {
-            segments.push({text: chars.slice(cursor, start).join("")});
-        }
-        segments.push({text: chars.slice(start, end).join(""), link});
-        cursor = end;
-    }
-    if (cursor < chars.length) {
-        segments.push({text: chars.slice(cursor).join("")});
-    }
-
-    return segments.map((seg, i) => {
-        if (!seg.link) {
-            return <span key={i}>{renderText(seg.text, onTag)}</span>;
-        }
-        const link = seg.link;
-        const cls =
-            link.kind === "tg"
-                ? "text-link text-link-tg"
-                : link.kind === "invite"
-                ? "text-link text-link-invite"
-                : "text-link";
-        return (
-            <span
-                key={i}
-                className={cls}
-                title={
-                    link.kind === "tg"
-                        ? `打开 ${link.url}`
-                        : link.kind === "invite"
-                        ? `频道邀请链接：需要先加入（用浏览器打开 ${link.url}）`
-                        : `用浏览器打开 ${link.url}`
-                }
-                onClick={(e) => {
-                    // 点链接不能顺带触发「定位到这条消息」。
-                    e.stopPropagation();
-                    onLink?.(link);
-                }}
-            >
-                {seg.text}
-            </span>
-        );
-    });
+    return (
+        <div className="msg-links">
+            {list.map((link, i) => (
+                <div className="msg-link-row" key={`${i}-${link.url}`}>
+                    <span className="msg-link-kind" title={link.kind}>
+                        {link.kind === "tg" ? "↗" : link.kind === "invite" ? "⛨" : "🌐"}
+                    </span>
+                    <button
+                        className="msg-link-main"
+                        title={
+                            link.kind === "tg"
+                                ? `点这里跳到 ${link.url}`
+                                : link.kind === "invite"
+                                ? `频道邀请链接，需要先在 Telegram 里加入（${link.url}）`
+                                : `用浏览器打开 ${link.url}`
+                        }
+                        onClick={(e) => {
+                            // 点链接不能顺带触发「定位到这条消息」。
+                            e.stopPropagation();
+                            onLink?.(link);
+                        }}
+                    >
+                        <span className="msg-link-text">{link.text || link.url}</span>
+                        <span className="msg-link-url">{link.url}</span>
+                    </button>
+                    <button
+                        className="msg-link-copy"
+                        title="复制这条链接"
+                        onClick={async (e) => {
+                            e.stopPropagation();
+                            try {
+                                await navigator.clipboard.writeText(link.url);
+                            } catch {
+                                /* 剪贴板不可用时静默 */
+                            }
+                        }}
+                    >
+                        复制
+                    </button>
+                </div>
+            ))}
+        </div>
+    );
 }
 
 /** chatTypeLabel 会话类型的中文名：标题右侧的小徽标，和主流客户端一致。 */
@@ -902,9 +895,10 @@ function MessageRow({
                         </div>
                         {text && (
                             <div className="message-text media-caption">
-                                {renderRich(text, textLinks, onTag, onLink)}
+                                {renderText(text, onTag)}
                             </div>
                         )}
+                        <LinkRows links={textLinks} onLink={onLink} />
                         {selectedItems.length > 0 && (
                             <div className="group-selected">
                                 {selectedItems.map((m) => (
@@ -1003,9 +997,10 @@ function MessageRow({
                             放到上面会让人以为「文字」和「文件」是两条消息。 */}
                         {text && (
                             <div className="message-text media-caption">
-                                {renderRich(text, textLinks, onTag, onLink)}
+                                {renderText(text, onTag)}
                             </div>
                         )}
+                        <LinkRows links={textLinks} onLink={onLink} />
 
                         {mediaMsgs.length === 1 &&
                             isVisual(mediaMsgs[0].media!) &&

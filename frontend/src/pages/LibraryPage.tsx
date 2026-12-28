@@ -1,10 +1,11 @@
-// 片库页：本地索引过的消息在这里查。
+// 片库页：先选一个频道 / 群组，再实时搜它历史里的媒体消息。
 //
-// 与「会话」页的区别：这一页的数据来自本地 SQLite（msg_index），
-// 关掉客户端/断网也能搜索、筛选、多选、入队；同步只是把新消息补进来。
+// 区别：数据全部来自 Telegram 服务端（messages.search / getHistory），
+// 关键词一改就重新问服务端，滚到底自动续页；不再需要「同步最新 /
+// 继续往前挖」这类手动建本地索引的步骤。
 import {useCallback, useEffect, useMemo, useRef, useState} from "react";
-import {chats, history, library, player} from "../api";
-import type {IndexChat, ItemSpec, MsgEntry, MsgQuery} from "../api";
+import {chats, history, player} from "../api";
+import type {ItemSpec, MsgEntry, SearchHit} from "../api";
 import {errorMessage, extIcon, formatSize, formatTime, isNearBottom} from "../utils";
 
 const PAGE = 100;
@@ -27,17 +28,98 @@ const KIND_FILTERS = [
     {key: "file", label: "文件"},
 ] as const;
 
-const ORDER_FILTERS = [
-    {key: "new", label: "最新在前"},
-    {key: "old", label: "最早在前"},
-    {key: "big", label: "大文件在前"},
-] as const;
 
-/** 一个会话在「同步目标」下拉里的选项。 */
+/** 一个频道在「选择频道」下拉里的选项。 */
 interface ChatOption {
     id: number;
     title: string;
-    indexed?: IndexChat;
+    kind: string;
+}
+
+/** kindOfMedia 把一条媒体消息归到界面上那四类（后端只分 photo / document）。 */
+function kindOfMedia(media: {kind: string; ext: string} | null | undefined): string {
+    if (!media) {
+        return "";
+    }
+    if (media.kind === "photo") {
+        return "photo";
+    }
+    switch (extIcon(media.ext)) {
+        case "🎬":
+            return "video";
+        case "🎵":
+            return "audio";
+        case "🖼":
+            return "photo";
+        default:
+            return "file";
+    }
+}
+
+/** kindFilter 与界面的类型 chip 对齐，服务端搜完再在本地精确筛一道。 */
+function kindMatched(kind: string, entry: MsgEntry): boolean {
+    switch (kind) {
+        case "video":
+            return entry.kind === "video";
+        case "photo":
+            return entry.kind === "photo";
+        case "audio":
+            return entry.kind === "audio";
+        case "file":
+            return entry.kind === "file";
+        default:
+            return true;
+    }
+}
+
+/** entryOf 把服务端的一条消息（或相册里的一项）变成列表行。 */
+function entryOf(hit: SearchHit, msg: SearchHit["message"]): MsgEntry | null {
+    const media = msg.media;
+    return {
+        chatId: hit.chatId,
+        messageId: msg.id,
+        date: msg.date,
+        kind: kindOfMedia(media),
+        documentId: 0,
+        size: media?.size ?? 0,
+        mime: "",
+        name: media?.name ?? msg.text?.slice(0, 60) ?? "",
+        caption: msg.text ?? "",
+        groupedId: msg.groupedId ?? 0,
+        duration: media?.duration ?? 0,
+        width: media?.width ?? 0,
+        height: media?.height ?? 0,
+        forwardChatId: 0,
+        forwardName: "",
+        forwardMsgId: 0,
+        indexedAt: "",
+        chatTitle: hit.chatName,
+        dupCount: 0,
+        downloaded: false,
+        savedPath: "",
+    };
+}
+
+/** hitsToEntries 展开命中：相册命中整组铺开，纯文本命中保留一行（方便定位）。 */
+function hitsToEntries(hits: SearchHit[]): MsgEntry[] {
+    const out: MsgEntry[] = [];
+    for (const hit of hits) {
+        const album = (hit.album ?? []).filter((m) => m.media);
+        if (album.length > 0) {
+            for (const m of album) {
+                const e = entryOf(hit, m);
+                if (e) {
+                    out.push(e);
+                }
+            }
+            continue;
+        }
+        const e = entryOf(hit, hit.message);
+        if (e) {
+            out.push(e);
+        }
+    }
+    return out;
 }
 
 // 缩略图缓存：同一会话同一条消息只取一次，翻页来回不会重复拉图。
@@ -252,27 +334,24 @@ export function LibraryPage({
     /** 入队下载：与「会话」页共用同一条入口，入队后自动切到任务页。 */
     onStartDownload: (dir: string, items: ItemSpec[]) => Promise<void>;
 }) {
-    // ---- 会话与同步 ----
+    // ---- 频道与查询条件 ----
     const [options, setOptions] = useState<ChatOption[]>([]);
-    const [chatId, setChatId] = useState(0); // 0 = 全部已索引会话
-    const [syncing, setSyncing] = useState(false);
+    // 0 = 还没选频道：这一页不加载任何数据，先让人指定一个频道。
+    const [chatId, setChatId] = useState(0);
     const [error, setError] = useState("");
     const [notice, setNotice] = useState("");
 
-    // ---- 查询条件 ----
     const [keyword, setKeyword] = useState("");
     const [debounced, setDebounced] = useState("");
     const [kind, setKind] = useState("");
     const [sizeKey, setSizeKey] = useState<string>("all");
-    const [order, setOrder] = useState<string>("new");
-    // 只看重复：同一份文件（document_id 相同）在索引里出现多次的条目。
-    const [onlyDup, setOnlyDup] = useState(false);
 
     // ---- 结果 ----
     const [rows, setRows] = useState<MsgEntry[]>([]);
     const [total, setTotal] = useState(0);
     const [kinds, setKinds] = useState<Record<string, number>>({});
-    const [offset, setOffset] = useState(0);
+    // 服务端翻页游标：上一页最后一条命中的消息 ID。
+    const [cursor, setCursor] = useState(0);
     const [hasMore, setHasMore] = useState(false);
     const [loading, setLoading] = useState(false);
 
@@ -281,6 +360,8 @@ export function LibraryPage({
     // 相册整组是否展开（默认折叠成一行）。
     const [expanded, setExpanded] = useState<Record<string, boolean>>({});
     const [verifying, setVerifying] = useState(false);
+    // 服务端报告的总命中数（拿不到可能是 0）。
+    const [hitTotal, setHitTotal] = useState(0);
 
     const reqSeq = useRef(0);
 
@@ -290,38 +371,18 @@ export function LibraryPage({
         return () => window.clearTimeout(timer);
     }, [keyword]);
 
+    // 会话列表：只有频道 / 群组能按消息搜，私聊也留着但排在后面。
     const refreshChats = useCallback(async () => {
         try {
-            const indexed = await library.chats();
-            const remote = await chats.list(0, 200, "");
-            const byId = new Map<number, ChatOption>();
-            for (const c of indexed) {
-                byId.set(c.chatId, {
-                    id: c.chatId,
-                    title: c.title || `会话 ${c.chatId}`,
-                    indexed: c,
-                });
-            }
-            for (const c of remote) {
-                const prev = byId.get(c.id);
-                byId.set(c.id, {
-                    id: c.id,
-                    title: c.title || prev?.title || `会话 ${c.id}`,
-                    indexed: prev?.indexed,
-                });
-            }
-            const list = Array.from(byId.values()).sort((a, b) => {
-                // 已索引的排前面，其次按名字。
-                const ai = a.indexed ? 1 : 0;
-                const bi = b.indexed ? 1 : 0;
-                if (ai !== bi) {
-                    return bi - ai;
-                }
-                return a.title.localeCompare(b.title, "zh-CN");
-            });
+            const remote = await chats.list(0, 300, "");
+            const list: ChatOption[] = remote.map((c) => ({
+                id: c.id,
+                title: c.title || `会话 ${c.id}`,
+                kind: c.username ? "public" : "private",
+            }));
+            list.sort((a, b) => a.title.localeCompare(b.title, "zh-CN"));
             setOptions(list);
         } catch (err) {
-            // 会话列表拉不到不影响本地查询，只提示一次。
             setError(errorMessage(err));
         }
     }, []);
@@ -331,41 +392,68 @@ export function LibraryPage({
     }, [refreshChats]);
 
     const current = useMemo(
-        () => options.find((o) => o.id === chatId)?.indexed,
+        () => options.find((o) => o.id === chatId),
         [options, chatId]
     );
 
     // 查询：条件变化或翻页时都走这里。reqSeq 保证只采用最后一次请求的结果。
     const runQuery = useCallback(
-        async (nextOffset: number, append: boolean) => {
+        async (nextCursor: number, append: boolean) => {
+            if (chatId === 0) {
+                setRows([]);
+                setTotal(0);
+                setKinds({});
+                setHasMore(false);
+                setHitTotal(0);
+                return;
+            }
             const seq = ++reqSeq.current;
             const size = SIZE_FILTERS.find((s) => s.key === sizeKey) ?? SIZE_FILTERS[0];
-            const query: MsgQuery = {
-                chatId,
-                keyword: debounced,
-                kinds: kind ? [kind] : [],
-                minSize: size.min,
-                maxSize: size.max,
-                since: 0,
-                until: 0,
-                order,
-                onlyDup,
-                limit: PAGE,
-                offset: nextOffset,
-            };
+            // 范围映射：视频 / 音频 / 文件都是服务端的 document，图片走 photo；
+            // 没有关键词时按「全部媒体」取这个频道的最新媒体（相当于打开频道就看内容）。
+            const kindParam =
+                kind === "photo"
+                    ? "photo"
+                    : kind === "video" || kind === "audio" || kind === "file"
+                      ? "document"
+                      : debounced
+                        ? "all"
+                        : "media";
             setLoading(true);
             setError("");
             try {
-                const page = await library.search(query);
+                const page = await chats.search(chatId, debounced, kindParam, PAGE, nextCursor);
                 if (seq !== reqSeq.current) {
                     return;
                 }
-                const list = page.messages ?? [];
-                setRows((prev) => (append ? [...prev, ...list] : list));
-                setTotal(page.total ?? 0);
-                setKinds((page.kinds ?? {}) as Record<string, number>);
+                const hits = page.hits ?? [];
+                let entries = hitsToEntries(hits);
+                // 服务端只区分 document，视频 / 音频 / 文件在这里再筛一道。
+                if (kind) {
+                    entries = entries.filter((e) => kindMatched(kind, e));
+                }
+                if (size.min > 0) {
+                    entries = entries.filter((e) => e.size >= size.min);
+                }
+                if (size.max > 0) {
+                    entries = entries.filter((e) => e.size <= size.max);
+                }
+                const counts: Record<string, number> = {};
+                for (const e of entries) {
+                    counts[e.kind] = (counts[e.kind] ?? 0) + 1;
+                }
+                setRows((prev) => {
+                    if (!append) {
+                        return entries;
+                    }
+                    const seen = new Set(prev.map((r) => `${r.chatId}:${r.messageId}`));
+                    return [...prev, ...entries.filter((r) => !seen.has(`${r.chatId}:${r.messageId}`))];
+                });
+                setTotal(page.total ?? entries.length);
+                setHitTotal(page.total ?? entries.length);
+                setKinds(counts);
                 setHasMore(Boolean(page.hasMore));
-                setOffset(nextOffset + list.length);
+                setCursor(page.oldestId ?? 0);
             } catch (err) {
                 if (seq === reqSeq.current) {
                     setError(errorMessage(err));
@@ -376,7 +464,7 @@ export function LibraryPage({
                 }
             }
         },
-        [chatId, debounced, kind, sizeKey, order, onlyDup]
+        [chatId, debounced, kind, sizeKey]
     );
 
     // 条件一变就回到第一页（保留已选，方便连续挑）。
@@ -388,11 +476,11 @@ export function LibraryPage({
 
     // 滚到底部自动续页：不用再点按钮。
     const onListScroll = (e: React.UIEvent<HTMLDivElement>) => {
-        if (!hasMore || loading) {
+        if (!hasMore || loading || cursor === 0) {
             return;
         }
         if (isNearBottom(e.currentTarget, 240)) {
-            void runQuery(offset, true);
+            void runQuery(cursor, true);
         }
     };
 
@@ -400,58 +488,13 @@ export function LibraryPage({
     // 这里主动续一页，直到填满或者没有更多。
     useEffect(() => {
         const el = listRef.current;
-        if (!el || loading || !hasMore) {
+        if (!el || loading || !hasMore || cursor === 0) {
             return;
         }
         if (el.scrollHeight <= el.clientHeight + 40) {
-            void runQuery(offset, true);
+            void runQuery(cursor, true);
         }
-    }, [rows.length, loading, hasMore, offset, runQuery]);
-
-    const doSync = async (mode: "head" | "deep") => {
-        if (chatId === 0) {
-            setError("先选一个会话，再同步它的消息");
-            return;
-        }
-        setSyncing(true);
-        setError("");
-        setNotice("");
-        try {
-            const res = await library.sync(chatId, mode, mode === "head" ? 5 : 10);
-            const label = mode === "head" ? "同步最新" : "继续往前挖";
-            setNotice(
-                `${label}完成：新增 ${res.added} 条（写入 ${res.written} 条），` +
-                    `本会话共 ${res.messages} 条 · ${formatSize(res.bytes)}` +
-                    (res.exhausted ? "，已到历史尽头" : "")
-            );
-            await refreshChats();
-            await runQuery(0, false);
-        } catch (err) {
-            setError(errorMessage(err));
-        } finally {
-            setSyncing(false);
-        }
-    };
-
-    const clearChatIndex = async () => {
-        if (chatId === 0) {
-            setError("先选一个会话，再清空它的索引");
-            return;
-        }
-        const title = options.find((o) => o.id === chatId)?.title ?? "";
-        if (!window.confirm(`清空「${title}」的本地索引？已下载的文件不受影响。`)) {
-            return;
-        }
-        try {
-            await library.clearChat(chatId);
-            setSelected({});
-            setNotice("已清空该会话的本地索引");
-            await refreshChats();
-            await runQuery(0, false);
-        } catch (err) {
-            setError(errorMessage(err));
-        }
-    };
+    }, [rows.length, loading, hasMore, cursor, runQuery]);
 
     /** 核对本地文件：把「历史说下完了、文件却没了」的记录标出来。 */
     const verifyFiles = async () => {
@@ -557,12 +600,7 @@ export function LibraryPage({
         }
     };
 
-    const chatsTotal = useMemo(
-        () => options.reduce((sum, o) => sum + (o.indexed?.messages ?? 0), 0),
-        [options]
-    );
-
-    // 当前范围内的索引总数：用各类型计数相加，避免「全部」的数和其它 chip 口径不一致。
+    // 当前范围内的命中数：用各类型计数相加，避免「全部」的数和其它 chip 口径不一致。
     const scopeTotal = useMemo(() => {
         const sum = Object.values(kinds).reduce((acc, n) => acc + n, 0);
         return sum > 0 ? sum : total;
@@ -575,8 +613,10 @@ export function LibraryPage({
                     <h2>片库</h2>
                     <span className="muted">
                         {current
-                            ? `${current.messages} 条 · ${formatSize(current.bytes)}`
-                            : `${options.filter((o) => o.indexed).length} 个会话 · ${chatsTotal} 条`}
+                            ? `${hitTotal > 0 ? hitTotal : rows.length} 条命中${
+                                  keyword.trim() ? ` · 关键词「${keyword.trim()}」` : ""
+                              }`
+                            : "先选一个频道"}
                     </span>
                 </div>
                 <div className="header-actions">
@@ -587,39 +627,15 @@ export function LibraryPage({
                             setChatId(Number(e.target.value));
                             setSelected({});
                         }}
-                        title="选择会话：同步它，或只看它的条目"
+                        title="必须先指定一个频道 / 群组，这一页才会加载它的消息"
                     >
-                        <option value={0}>全部已索引会话</option>
+                        <option value={0}>选择频道…</option>
                         {options.map((o) => (
                             <option key={o.id} value={o.id}>
-                                {o.indexed ? `${o.title}（${o.indexed.messages}）` : o.title}
+                                {o.title}
                             </option>
                         ))}
                     </select>
-                    <button
-                        className="btn btn-primary btn-sm"
-                        disabled={syncing || chatId === 0}
-                        onClick={() => void doSync("head")}
-                        title="只补这个会话的新消息"
-                    >
-                        {syncing ? "同步中…" : "同步最新"}
-                    </button>
-                    <button
-                        className="btn btn-ghost btn-sm"
-                        disabled={syncing || chatId === 0}
-                        onClick={() => void doSync("deep")}
-                        title="从已索引的最旧一条继续往前挖，补更早的历史"
-                    >
-                        继续往前挖
-                    </button>
-                    <button
-                        className="btn btn-ghost btn-sm"
-                        disabled={syncing || chatId === 0 || !current}
-                        onClick={() => void clearChatIndex()}
-                        title="只删本地索引，不动已下载的文件"
-                    >
-                        清空索引
-                    </button>
                     <button
                         className="btn btn-ghost btn-sm"
                         disabled={verifying}
@@ -631,17 +647,16 @@ export function LibraryPage({
                     <button
                         className="btn btn-ghost btn-sm"
                         onClick={() => {
-                            // 会话列表和「已下载」标记都会变，两样一起刷。
+                            // 会话列表会变，顺便重新问一遍当前频道的消息。
                             void refreshChats();
                             void runQuery(0, false);
                         }}
-                        title="重新读取会话列表，并刷新「已下载」标记"
+                        title="重新读取会话列表，并刷新当前频道的命中"
                     >
                         刷新
                     </button>
                 </div>
             </div>
-
             {error && <div className="alert alert-error">{error}</div>}
             {notice && !error && (
                 <div className="alert alert-info library-notice">{notice}</div>
@@ -696,7 +711,7 @@ export function LibraryPage({
                     className="input library-select library-select-sm"
                     value={sizeKey}
                     onChange={(e) => setSizeKey(e.target.value)}
-                    title="按大小筛选"
+                    title="按大小筛选（作用于已加载的结果）"
                 >
                     {SIZE_FILTERS.map((f) => (
                         <option key={f.key} value={f.key}>
@@ -704,49 +719,24 @@ export function LibraryPage({
                         </option>
                     ))}
                 </select>
-
-                <select
-                    className="input library-select library-select-sm"
-                    value={order}
-                    onChange={(e) => setOrder(e.target.value)}
-                    title="排序方式"
-                >
-                    {ORDER_FILTERS.map((f) => (
-                        <option key={f.key} value={f.key}>
-                            {f.label}
-                        </option>
-                    ))}
-                </select>
-
-                <button
-                    className={
-                        onlyDup
-                            ? "library-chip library-chip-dup active"
-                            : "library-chip library-chip-dup"
-                    }
-                    onClick={() => setOnlyDup((v) => !v)}
-                    title="同一份文件（转发 / 多会话搬运）在片库里出现多次的条目；下载时只会占一份空间"
-                >
-                    只看重复
-                </button>
             </div>
 
             <div className="library-list" ref={listRef} onScroll={onListScroll}>
                 {rows.length === 0 && !loading && (
                     <div className="empty library-empty">
-                        {scopeTotal > 0 ? (
+                        {chatId === 0 ? (
                             <>
-                                <div>没有符合条件的条目</div>
+                                <div>先选一个频道</div>
                                 <div className="hint">
-                                    把关键词或类型放宽一点，或者先清空筛选。
+                                    这一页是实时查频道的：右上角选一个频道 / 群组，
+                                    它的媒体消息马上就会列出来，不用先同步、也不用手动往前翻。
                                 </div>
                             </>
                         ) : (
                             <>
-                                <div>片库还是空的</div>
+                                <div>这个频道没有符合条件的内容</div>
                                 <div className="hint">
-                                    上面选一个会话 → 点「同步最新」，把它的媒体消息收进本地索引。
-                                    同步一次之后，搜索和筛选都不用再联网。
+                                    关键词、类型或大小放宽一点；没有关键词时显示的是最新媒体。
                                 </div>
                             </>
                         )}
@@ -853,11 +843,11 @@ export function LibraryPage({
                             <span className="muted">加载中…</span>
                         ) : hasMore ? (
                             <span className="muted">
-                                向下滚动自动加载（已显示 {rows.length} / {total}）
+                                向下滚动自动加载（已显示 {rows.length} / {total > 0 ? total : "更多"}）
                             </span>
                         ) : (
                             <span className="muted">
-                                已经到底（共 {total} 条）
+                                已经到底（共 {total > 0 ? total : rows.length} 条）
                             </span>
                         )}
                     </div>
