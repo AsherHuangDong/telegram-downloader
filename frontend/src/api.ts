@@ -204,13 +204,17 @@ export const chats = {
             ),
             "获取消息失败"
         ),
-    /** search 搜索本会话的消息；kind 为 all / media / photo / document。 */
+    /** search 搜索本会话的消息；kind 为 all / media / photo / document。
+     *
+     * noAlbum 默认 true：不补相册，单次 RPC 就返回，和官方客户端一样快。
+     */
     search: async (
         chatId: number,
         query: string,
         kind: string,
         limit: number,
-        offsetId: number
+        offsetId: number,
+        noAlbum = true
     ) =>
         unwrap(
             await ChatService.SearchMessages(
@@ -221,11 +225,16 @@ export const chats = {
                 offsetId,
                 0,
                 0,
-                ""
+                "",
+                noAlbum
             ),
             "搜索消息失败"
         ),
-    /** searchGlobal 在全部会话里搜索；首页游标全传空值。 */
+    /** searchGlobal 在全部会话里搜索；首页游标全传空值。
+     *
+     * noAlbum 默认 true：不补相册，一次 RPC 就出结果，和官方客户端一样快。
+     * 需要整组相册时才传 false。
+     */
     searchGlobal: async (
         query: string,
         kind: string,
@@ -235,7 +244,8 @@ export const chats = {
             offsetPeerId: number;
             offsetPeerKind: string;
             offsetId: number;
-        }
+        },
+        noAlbum = true
     ) =>
         unwrap(
             await ChatService.SearchMessages(
@@ -246,7 +256,8 @@ export const chats = {
                 cursor.offsetId,
                 cursor.offsetRate,
                 cursor.offsetPeerId,
-                cursor.offsetPeerKind
+                cursor.offsetPeerKind,
+                noAlbum
             ),
             "全局搜索消息失败"
         ),

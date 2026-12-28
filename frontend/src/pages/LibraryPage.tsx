@@ -8,7 +8,7 @@ import {chats, history, player} from "../api";
 import type {ItemSpec, MsgEntry, SearchHit} from "../api";
 import {errorMessage, extIcon, formatSize, formatTime, isNearBottom} from "../utils";
 
-const PAGE = 100;
+const PAGE = 60;
 const MB = 1024 * 1024;
 
 /** 大小筛选项：与后端 minSize/maxSize 一一对应。 */
@@ -350,8 +350,9 @@ export function LibraryPage({
     const [rows, setRows] = useState<MsgEntry[]>([]);
     const [total, setTotal] = useState(0);
     const [kinds, setKinds] = useState<Record<string, number>>({});
-    // 服务端翻页游标：上一页最后一条命中的消息 ID。
+    // 服务端翻页游标：单频道用 oldestId；跨频道（全部）用全局四元组。
     const [cursor, setCursor] = useState(0);
+    const gCursorRef = useRef({rate: 0, peerId: 0, peerKind: "", offsetId: 0});
     const [hasMore, setHasMore] = useState(false);
     const [loading, setLoading] = useState(false);
 
@@ -397,9 +398,18 @@ export function LibraryPage({
     );
 
     // 查询：条件变化或翻页时都走这里。reqSeq 保证只采用最后一次请求的结果。
+    //
+    // chatId = 0 → 跨全部已加入的频道搜（messages.searchGlobal，官方客户端那套）；
+    // chatId > 0 → 只搜这一个频道（messages.search）。
     const runQuery = useCallback(
-        async (nextCursor: number, append: boolean) => {
-            if (chatId === 0) {
+        async (nextOffsetId: number, append: boolean, resetGlobal = false) => {
+            const global = chatId === 0;
+            const fresh = resetGlobal || !append;
+            const seq = ++reqSeq.current;
+            const size = SIZE_FILTERS.find((s) => s.key === sizeKey) ?? SIZE_FILTERS[0];
+
+            // 跨频道搜必须有词：服务端不接受「空关键词 + 全部会话」。
+            if (global && !debounced) {
                 setRows([]);
                 setTotal(0);
                 setKinds({});
@@ -407,10 +417,9 @@ export function LibraryPage({
                 setHitTotal(0);
                 return;
             }
-            const seq = ++reqSeq.current;
-            const size = SIZE_FILTERS.find((s) => s.key === sizeKey) ?? SIZE_FILTERS[0];
-            // 范围映射：视频 / 音频 / 文件都是服务端的 document，图片走 photo；
-            // 没有关键词时按「全部媒体」取这个频道的最新媒体（相当于打开频道就看内容）。
+
+            // 范围映射：视频 / 音频 / 文件都走服务端的 document，图片走 photo；
+            // 没有关键词（只在选了单个频道时允许）就取该频道最新媒体。
             const kindParam =
                 kind === "photo"
                     ? "photo"
@@ -419,10 +428,24 @@ export function LibraryPage({
                       : debounced
                         ? "all"
                         : "media";
+
             setLoading(true);
             setError("");
             try {
-                const page = await chats.search(chatId, debounced, kindParam, PAGE, nextCursor);
+                const page = global
+                    ? await chats.searchGlobal(
+                          debounced,
+                          kindParam,
+                          PAGE,
+                          {
+                              offsetRate: fresh ? 0 : gCursorRef.current.rate,
+                              offsetPeerId: fresh ? 0 : gCursorRef.current.peerId,
+                              offsetPeerKind: fresh ? "" : gCursorRef.current.peerKind,
+                              offsetId: fresh ? 0 : gCursorRef.current.offsetId,
+                          },
+                          true
+                      )
+                    : await chats.search(chatId, debounced, kindParam, PAGE, nextOffsetId, true);
                 if (seq !== reqSeq.current) {
                     return;
                 }
@@ -453,7 +476,16 @@ export function LibraryPage({
                 setHitTotal(page.total ?? entries.length);
                 setKinds(counts);
                 setHasMore(Boolean(page.hasMore));
-                setCursor(page.oldestId ?? 0);
+                if (global) {
+                    gCursorRef.current = {
+                        rate: page.nextRate ?? 0,
+                        peerId: page.nextPeerId ?? 0,
+                        peerKind: page.nextPeerKind ?? "",
+                        offsetId: page.nextOffsetId ?? 0,
+                    };
+                } else {
+                    setCursor(page.oldestId ?? 0);
+                }
             } catch (err) {
                 if (seq === reqSeq.current) {
                     setError(errorMessage(err));
@@ -469,14 +501,14 @@ export function LibraryPage({
 
     // 条件一变就回到第一页（保留已选，方便连续挑）。
     useEffect(() => {
-        void runQuery(0, false);
+        void runQuery(0, false, true);
     }, [runQuery]);
 
     const listRef = useRef<HTMLDivElement | null>(null);
 
     // 滚到底部自动续页：不用再点按钮。
     const onListScroll = (e: React.UIEvent<HTMLDivElement>) => {
-        if (!hasMore || loading || cursor === 0) {
+        if (!hasMore || loading) {
             return;
         }
         if (isNearBottom(e.currentTarget, 240)) {
@@ -488,7 +520,7 @@ export function LibraryPage({
     // 这里主动续一页，直到填满或者没有更多。
     useEffect(() => {
         const el = listRef.current;
-        if (!el || loading || !hasMore || cursor === 0) {
+        if (!el || loading || !hasMore) {
             return;
         }
         if (el.scrollHeight <= el.clientHeight + 40) {
@@ -612,11 +644,13 @@ export function LibraryPage({
                 <div className="header-title">
                     <h2>片库</h2>
                     <span className="muted">
-                        {current
-                            ? `${hitTotal > 0 ? hitTotal : rows.length} 条命中${
-                                  keyword.trim() ? ` · 关键词「${keyword.trim()}」` : ""
+                        {keyword.trim()
+                            ? `${hitTotal > 0 ? hitTotal : rows.length} 条命中 · ${
+                                  current ? current.title : "全部已加入的频道"
                               }`
-                            : "先选一个频道"}
+                            : current
+                              ? `${hitTotal > 0 ? hitTotal : rows.length} 条 · 最新媒体`
+                              : "全部频道 · 输入关键词即搜"}
                     </span>
                 </div>
                 <div className="header-actions">
@@ -627,9 +661,9 @@ export function LibraryPage({
                             setChatId(Number(e.target.value));
                             setSelected({});
                         }}
-                        title="必须先指定一个频道 / 群组，这一页才会加载它的消息"
+                        title="默认跨全部已加入的频道搜；也可以只搜某一个频道"
                     >
-                        <option value={0}>选择频道…</option>
+                        <option value={0}>全部已加入的频道</option>
                         {options.map((o) => (
                             <option key={o.id} value={o.id}>
                                 {o.title}
@@ -724,19 +758,19 @@ export function LibraryPage({
             <div className="library-list" ref={listRef} onScroll={onListScroll}>
                 {rows.length === 0 && !loading && (
                     <div className="empty library-empty">
-                        {chatId === 0 ? (
+                        {chatId === 0 && !keyword.trim() ? (
                             <>
-                                <div>先选一个频道</div>
+                                <div>搜全部已加入的频道</div>
                                 <div className="hint">
-                                    这一页是实时查频道的：右上角选一个频道 / 群组，
-                                    它的媒体消息马上就会列出来，不用先同步、也不用手动往前翻。
+                                    直接输关键词，就会在全部已加入的频道里实时搜（和官方客户端一样，
+                                    不用先同步、不用选频道）。只想看某个频道的媒体，就在右上角选它。
                                 </div>
                             </>
                         ) : (
                             <>
-                                <div>这个频道没有符合条件的内容</div>
+                                <div>没有符合条件的内容</div>
                                 <div className="hint">
-                                    关键词、类型或大小放宽一点；没有关键词时显示的是最新媒体。
+                                    关键词、类型或大小放宽一点；选了单个频道且没有关键词时，显示的是该频道最新媒体。
                                 </div>
                             </>
                         )}

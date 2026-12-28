@@ -1,14 +1,51 @@
 // 会话列表页：一个搜索框同时匹配会话名称与消息内容，输入即搜。
 //
-// 搜索结果按「一行一条」显示（时间 + 会话名 + 文本/文件名），并保留截图那套
-// 底部选项：最近搜索、下载所选 / 复制链接 / 全选、最新 / 过滤 / 下一页。
+// 消息命中保持原来的信息块（头像 + 会话 + 时间 + 正文 + 文件信息），
+// 页面底部是截图那套选项：最近搜索、下载所选 / 复制链接 / 全选、最新 / 过滤 / 下一页。
 import {useEffect, useMemo, useRef, useState} from "react";
 import {chats, ChatType} from "../api";
 import type {Chat, ItemSpec, SearchHit} from "../api";
 import {ChatAvatar} from "../ChatAvatar";
-import {errorMessage, formatTime, isNearBottom} from "../utils";
+import {errorMessage, extIcon, formatSize, formatTime, isNearBottom} from "../utils";
 
 const PAGE_SIZE = 50;
+// 搜索一页只取这么多：够填满一屏，又不会让服务端多跑几轮。
+const SEARCH_PAGE = 25;
+
+// 命中卡的头像缓存：同一会话只取一次。
+const hitAvatarCache = new Map<number, string>();
+
+/** HitAvatar 给搜索结果里的会话显示真实头像（频道/群聊/用户），失败时退回图标。 */
+function HitAvatar({chatId}: {chatId: number}) {
+    const [src, setSrc] = useState(hitAvatarCache.get(chatId) ?? "");
+
+    useEffect(() => {
+        if (src) {
+            return;
+        }
+        let alive = true;
+        void (async () => {
+            try {
+                const data = await chats.avatar(chatId);
+                hitAvatarCache.set(chatId, data);
+                if (alive && data) {
+                    setSrc(data);
+                }
+            } catch {
+                /* 没头像就用图标 */
+            }
+        })();
+        return () => {
+            alive = false;
+        };
+    }, [chatId, src]);
+
+    if (src) {
+        return <img className="hit-avatar avatar-img" src={src} alt="" />;
+    }
+    return <div className="hit-avatar avatar avatar-channel">📢</div>;
+}
+
 
 // 最近搜索的词存本地，关掉客户端也还在。
 const RECENT_KEY = "td.recentSearch";
@@ -178,7 +215,8 @@ export function ChatListPage({
         setHitsLoading(true);
         try {
             // 全局搜索固定搜「全部消息」，范围在会话内再筛。
-            const page = await chats.searchGlobal(query, "all", PAGE_SIZE, next);
+            // 最后一参 true = 不补相册：一次 RPC 就回来，和官方客户端一样快。
+            const page = await chats.searchGlobal(query, "all", SEARCH_PAGE, next, true);
             const list = page?.hits ?? [];
             setHits((prev) => (append ? [...prev, ...list] : list));
             setCursor({
@@ -418,55 +456,68 @@ export function ChatListPage({
                     </div>
                 )}
 
-                {/* 命中一行一条：勾选框 + 时间 + 会话名 + 文本/文件名，超出省略 */}
-                <div className="hit-rows">
-                    {shownHits.map((hit) => {
-                        const album = (hit.album ?? []).filter((m) => m.media);
-                        const files = album.length > 0 ? album : hit.message.media ? [hit.message] : [];
-                        const first = files[0]?.media;
-                        const count = files.length;
-                        const text = hit.message.text?.replace(/\s+/g, " ").trim() ?? "";
-                        const title = text || (first ? first.name : "（无文本）");
-                        return (
-                            <div
-                                key={hitKey(hit)}
-                                className={
-                                    selected[hitKey(hit)]
-                                        ? "hit-row selected"
-                                        : "hit-row"
-                                }
-                                title={`${hit.chatName}\n${hitLink(hit)}`}
+                {/* 命中保持原来的信息块：头像 + 会话 + 时间 + 正文 + 文件信息 */}
+                {shownHits.map((hit) => {
+                    const album = (hit.album ?? []).filter((m) => m.media);
+                    const files = album.length > 1 ? album : [hit.message];
+                    const media = files[0]?.media;
+                    const bytes = files.reduce((sum, m) => sum + (m.media?.size ?? 0), 0);
+                    return (
+                        <div
+                            key={hitKey(hit)}
+                            className={
+                                selected[hitKey(hit)]
+                                    ? "hit-item-wrap selected"
+                                    : "hit-item-wrap"
+                            }
+                        >
+                            <input
+                                type="checkbox"
+                                className="hit-row-check"
+                                checked={!!selected[hitKey(hit)]}
+                                onChange={() => toggleOne(hit)}
+                                title="勾选后可以批量下载 / 复制链接"
+                            />
+                            <button
+                                className="hit-item"
+                                onClick={() => onSelect(stubChat(hit), hit.message.id)}
+                                title={`在会话里定位这条消息\n${hitLink(hit)}`}
                             >
-                                <input
-                                    type="checkbox"
-                                    className="hit-row-check"
-                                    checked={!!selected[hitKey(hit)]}
-                                    onChange={() => toggleOne(hit)}
-                                />
-                                <button
-                                    className="hit-row-main"
-                                    onClick={() =>
-                                        onSelect(stubChat(hit), hit.message.id)
-                                    }
-                                >
-                                    <span className="hit-row-time">
-                                        [{formatTime(hit.message.date)}]
-                                    </span>
-                                    <span className="hit-row-chat">{hit.chatName}</span>
-                                    <span className="hit-row-text">{title}</span>
-                                    {count > 1 && (
-                                        <span className="hit-row-count">
-                                            {count} 个文件
+                                <HitAvatar chatId={hit.chatId} />
+                                <div className="hit-main">
+                                    <div className="hit-head">
+                                        <span className="hit-chat">{hit.chatName}</span>
+                                        <span className="muted">
+                                            {formatTime(hit.message.date)}
                                         </span>
+                                    </div>
+                                    {hit.message.text && (
+                                        <div className="hit-text">{hit.message.text}</div>
                                     )}
-                                    {!!first && count <= 1 && (
-                                        <span className="hit-row-media">📎</span>
+                                    {media && (
+                                        <div className="hit-media">
+                                            <span className="hit-media-icon">
+                                                {extIcon(media.ext)}
+                                            </span>
+                                            <span className="hit-media-name">
+                                                {media.name}
+                                                {files.length > 1
+                                                    ? ` 等 ${files.length} 个文件`
+                                                    : ""}
+                                            </span>
+                                            <span className="muted hit-media-meta">
+                                                {formatSize(bytes)}
+                                                {media.width > 0 && media.height > 0
+                                                    ? ` · ${media.width}×${media.height}`
+                                                    : ""}
+                                            </span>
+                                        </div>
                                     )}
-                                </button>
-                            </div>
-                        );
-                    })}
-                </div>
+                                </div>
+                            </button>
+                        </div>
+                    );
+                })}
 
                 {(items.length > 0 || hits.length > 0) && (
                     <div className="list-footer muted">

@@ -49,7 +49,7 @@ func (s *ChatService) ListChats(offset int, limit int, search string) ([]telegra
 // offsetRate / offsetPeerID / offsetPeerKind / offsetID 是「全部会话」搜索的翻页游标，
 // 首页全传零值；会话内搜索只用 offsetID。
 func (s *ChatService) SearchMessages(chatID int64, query string, kind string, limit int,
-	offsetID int, offsetRate int, offsetPeerID int64, offsetPeerKind string) (telegram.SearchPage, *ErrorPayload) {
+	offsetID int, offsetRate int, offsetPeerID int64, offsetPeerKind string, noAlbum bool) (telegram.SearchPage, *ErrorPayload) {
 	page, err := s.client.SearchMessages(context.Background(), telegram.SearchQuery{
 		ChatID:         chatID,
 		Query:          query,
@@ -59,6 +59,7 @@ func (s *ChatService) SearchMessages(chatID int64, query string, kind string, li
 		OffsetRate:     offsetRate,
 		OffsetPeerID:   offsetPeerID,
 		OffsetPeerKind: offsetPeerKind,
+		NoAlbum:        noAlbum,
 	})
 	if err != nil {
 		return telegram.SearchPage{}, ptr(Failure(err))

@@ -39,6 +39,9 @@ type SearchQuery struct {
 	// OffsetPeerKind 该会话的类型：channel / chat / user。
 	// 缺省时按 user→chat→channel 顺序猜（同一数字 ID 在三种实体里可能都成立，猜错会让翻页漏结果）。
 	OffsetPeerKind string `json:"offsetPeerKind"`
+	// NoAlbum 跳过相册补全：只要「命中本身」时用它。
+	// 相册补全是每条相册命中再花一次 RPC，跨频道快搜时正是主要的慢点。
+	NoAlbum bool `json:"noAlbum"`
 }
 
 // SearchHit 是一条搜索命中。
@@ -177,7 +180,9 @@ func (c *Client) SearchMessages(ctx context.Context, q SearchQuery) (SearchPage,
 	}
 
 	// 命中落在相册里时，把同组其它图片/视频补回来（服务端只会命中带文字的那条）。
-	c.attachAlbums(ctx, manager, &page)
+	if !q.NoAlbum {
+		c.attachAlbums(ctx, manager, &page)
+	}
 
 	// 兜底：查询形如「#标签」但一条都没命中时，去掉 # 再搜一次。
 	if len(page.Hits) == 0 && strings.HasPrefix(keyword, "#") {
@@ -193,7 +198,9 @@ func (c *Client) SearchMessages(ctx context.Context, q SearchQuery) (SearchPage,
 				altPage, altErr = c.searchInChat(ctx, manager, alt, kind, altQuery, limit)
 			}
 			if altErr == nil {
-				c.attachAlbums(ctx, manager, &altPage)
+				if !q.NoAlbum {
+					c.attachAlbums(ctx, manager, &altPage)
+				}
 				return altPage, nil
 			}
 		}
@@ -214,6 +221,7 @@ func (c *Client) scanMessages(ctx context.Context, manager *peers.Manager,
 		return SearchPage{}, err
 	}
 	name := chatNameOf(ctx, manager, inputPeer, chatID)
+	username := chatUsernameOf(ctx, manager, chatID)
 
 	page := SearchPage{Hits: make([]SearchHit, 0, limit)}
 	cursor := 0
@@ -243,7 +251,7 @@ func (c *Client) scanMessages(ctx context.Context, manager *peers.Manager,
 			if !ok || !view.HasMedia {
 				continue
 			}
-			page.Hits = append(page.Hits, SearchHit{ChatID: chatID, ChatName: name, ChatUsername: chatUsernameOf(ctx, manager, chatID), ChatKind: inputPeerKind(inputPeer), Message: view})
+			page.Hits = append(page.Hits, SearchHit{ChatID: chatID, ChatName: name, ChatUsername: username, ChatKind: inputPeerKind(inputPeer), Message: view})
 			if len(page.Hits) >= limit {
 				cursor = msg.ID
 				stop = true
@@ -273,6 +281,7 @@ func (c *Client) searchInChat(ctx context.Context, manager *peers.Manager,
 		return SearchPage{}, err
 	}
 	chatName := chatNameOf(ctx, manager, inputPeer, q.ChatID)
+	username := chatUsernameOf(ctx, manager, q.ChatID)
 
 	page := SearchPage{Hits: make([]SearchHit, 0, limit)}
 	cursor := q.OffsetID
@@ -315,7 +324,7 @@ func (c *Client) searchInChat(ctx context.Context, manager *peers.Manager,
 				continue
 			}
 			seen[msg.ID] = struct{}{}
-			page.Hits = append(page.Hits, SearchHit{ChatID: q.ChatID, ChatName: chatName, ChatUsername: chatUsernameOf(ctx, manager, q.ChatID), ChatKind: inputPeerKind(inputPeer), Message: view})
+			page.Hits = append(page.Hits, SearchHit{ChatID: q.ChatID, ChatName: chatName, ChatUsername: username, ChatKind: inputPeerKind(inputPeer), Message: view})
 			if len(page.Hits) >= limit {
 				cursor = msg.ID
 				stop = true
@@ -357,6 +366,7 @@ func (c *Client) searchGlobal(ctx context.Context, manager *peers.Manager,
 	offsetID := q.OffsetID
 
 	seen := make(map[string]struct{}, limit)
+	usernames := chatUsernameCache{}
 	for round := 0; round < maxSearchRounds && len(page.Hits) < limit; round++ {
 		result, err := c.API().MessagesSearchGlobal(ctx, &tg.MessagesSearchGlobalRequest{
 			Q:          keyword,
@@ -411,7 +421,7 @@ func (c *Client) searchGlobal(ctx context.Context, manager *peers.Manager,
 				name = "会话 " + strconv.FormatInt(lastPeerID, 10)
 			}
 			page.Hits = append(page.Hits, SearchHit{ChatID: lastPeerID, ChatName: name,
-				ChatUsername: chatUsernameOf(ctx, manager, lastPeerID),
+				ChatUsername: usernames.get(ctx, manager, lastPeerID, lastPeerKind),
 				ChatKind:     lastPeerKind, Message: view})
 			if len(page.Hits) >= limit {
 				page.HasMore = true
@@ -618,6 +628,47 @@ func chatUsernameOf(ctx context.Context, manager *peers.Manager, chatID int64) s
 		}
 	}
 	return ""
+}
+
+// chatUsernameCache 是一次搜索里的用户名缓存。
+//
+// 搜索结果里同一个频道会连着命中很多条，逐条 Resolve 会把它拖到几十秒
+// （实测 25 条命中、45 秒）；按已知实体类型只解析一次就够了。
+type chatUsernameCache map[int64]string
+
+// get 取用户名：先看缓存，再按 kind 精确解析（kind 为空时退回逐个试）。
+func (c chatUsernameCache) get(ctx context.Context, manager *peers.Manager, chatID int64, kind string) string {
+	if manager == nil || chatID == 0 {
+		return ""
+	}
+	if name, ok := c[chatID]; ok {
+		return name
+	}
+	name := ""
+	switch kind {
+	case "user":
+		if u, err := manager.ResolveUserID(ctx, chatID); err == nil {
+			if n, ok := u.Username(); ok {
+				name = n
+			}
+		}
+	case "chat":
+		if g, err := manager.ResolveChatID(ctx, chatID); err == nil {
+			if n, ok := g.Username(); ok {
+				name = n
+			}
+		}
+	case "channel":
+		if ch, err := manager.ResolveChannelID(ctx, chatID); err == nil {
+			if n, ok := ch.Username(); ok {
+				name = n
+			}
+		}
+	default:
+		name = chatUsernameOf(ctx, manager, chatID)
+	}
+	c[chatID] = name
+	return name
 }
 
 // chatTitles 汇总搜索结果里带回来的会话/用户名字，key 为 ID。

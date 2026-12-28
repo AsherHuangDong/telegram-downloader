@@ -3343,3 +3343,22 @@ body {
 .msg-link-copy:hover {
     color: inherit;
 }
+
+/* ---- 搜索结果：保留原信息块，左侧加一个勾选框 ---- */
+
+.hit-item-wrap {
+    align-items: flex-start;
+    display: flex;
+    gap: 2px;
+    min-width: 0;
+}
+
+.hit-item-wrap .hit-item {
+    flex: 1;
+    min-width: 0;
+}
+
+.hit-item-wrap.selected {
+    background: rgba(106, 166, 255, 0.12);
+    border-radius: var(--radius-sm);
+}
