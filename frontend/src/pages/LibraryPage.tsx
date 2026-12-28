@@ -9,6 +9,15 @@ import type {ItemSpec, MsgEntry, SearchHit} from "../api";
 import {errorMessage, extIcon, formatSize, formatTime, isNearBottom} from "../utils";
 
 const PAGE = 60;
+// ROUNDS_FIRST / ROUNDS_PAGE：一次请求最多向服务端要几批（每批 100 条原始消息）。
+//
+// 片库默认走「全部媒体」，服务端没有等价过滤器，只能一批批扫再本地筛，所以：
+//   - 第一页只要 1 批：多半 1 秒内就出结果（20 条左右），先把列表点亮；
+//   - 之后每页 2 批：后台自动续页补满，每页一两秒，边补边看。
+// 真机实测（关键词「剧」，全部已加入频道）：1 批 0.8s / 21 条，2 批 1.2s / 12~33 条，
+// 一口气要 3 批（2.2s / 59 条）反而让人干等。
+const ROUNDS_FIRST = 1;
+const ROUNDS_PAGE = 2;
 const MB = 1024 * 1024;
 
 /** 大小筛选项：与后端 minSize/maxSize 一一对应。 */
@@ -381,6 +390,10 @@ export function LibraryPage({
     const [hitTotal, setHitTotal] = useState(0);
 
     const reqSeq = useRef(0);
+    // fillTick 每次请求结束 +1：让「后台续页」的 effect 即使这一页没添上新条目也会重新评估。
+    const [fillTick, setFillTick] = useState(0);
+    // zeroGain 连续没添上新条目的页数，到 2 就停掉后台续页，免得空转。
+    const zeroGain = useRef(0);
 
     // 关键词防抖：输入即搜，但不停顿就不发请求。
     useEffect(() => {
@@ -452,9 +465,18 @@ export function LibraryPage({
                               offsetPeerKind: fresh ? "" : gCursorRef.current.peerKind,
                               offsetId: fresh ? 0 : gCursorRef.current.offsetId,
                           },
-                          true
+                          true,
+                          append ? ROUNDS_PAGE : ROUNDS_FIRST
                       )
-                    : await chats.search(chatId, debounced, kindParam, PAGE, nextOffsetId, true);
+                    : await chats.search(
+                          chatId,
+                          debounced,
+                          kindParam,
+                          PAGE,
+                          nextOffsetId,
+                          true,
+                          append ? ROUNDS_PAGE : ROUNDS_FIRST
+                      );
                 if (seq !== reqSeq.current) {
                     return;
                 }
@@ -472,6 +494,13 @@ export function LibraryPage({
                     const seen = new Set(prev.map((r) => `${r.chatId}:${r.messageId}`));
                     return [...prev, ...loaded.filter((r) => !seen.has(`${r.chatId}:${r.messageId}`))];
                 });
+                // 连续两页都没添上新条目就停掉后台续页，免得空转（媒体很稀的频道会遇到）。
+                if (append) {
+                    zeroGain.current = loaded.length === 0 ? zeroGain.current + 1 : 0;
+                } else {
+                    zeroGain.current = 0;
+                }
+                setFillTick((n) => n + 1);
                 setTotal(page.total ?? loaded.length);
                 setHitTotal(loaded.length > 0 ? page.total ?? loaded.length : 0);
                 setKinds((prev) => (append ? mergeCounts(prev, counts) : counts));
@@ -516,17 +545,19 @@ export function LibraryPage({
         }
     };
 
-    // 首页没填满容器时（大屏 / 筛选命中很少），滚不动也就触发不了滚动事件，
-    // 这里主动续一页，直到填满或者没有更多。
+    // 两段式加载：第一页只要 1 批（快），落盘后后台自动续页补到一屏的量，
+    // 不用用户先滚动、也不用为了凑满 60 条媒体干等好几秒。
     useEffect(() => {
-        const el = listRef.current;
-        if (!el || loading || !hasMore) {
+        if (loading || !hasMore || zeroGain.current >= 2) {
             return;
         }
-        if (el.scrollHeight <= el.clientHeight + 40) {
+        const el = listRef.current;
+        const shortList = rows.length < PAGE;
+        const notFilled = el ? el.scrollHeight <= el.clientHeight + 40 : false;
+        if (shortList || notFilled) {
             void runQuery(cursor, true);
         }
-    }, [rows.length, loading, hasMore, cursor, runQuery]);
+    }, [rows.length, loading, hasMore, cursor, fillTick, runQuery]);
 
     /** 核对本地文件：把「历史说下完了、文件却没了」的记录标出来。 */
     const verifyFiles = async () => {
@@ -773,7 +804,7 @@ export function LibraryPage({
             </div>
 
             <div className="library-list" ref={listRef} onScroll={onListScroll}>
-                {shown.length === 0 && !loading && (
+                {shown.length === 0 && !loading && !hasMore && (
                     <div className="empty library-empty">
                         {chatId === 0 && !keyword.trim() ? (
                             <>

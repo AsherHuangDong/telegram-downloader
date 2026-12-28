@@ -214,7 +214,8 @@ export const chats = {
         kind: string,
         limit: number,
         offsetId: number,
-        noAlbum = true
+        noAlbum = true,
+        rounds = 0
     ) =>
         unwrap(
             await ChatService.SearchMessages(
@@ -226,7 +227,8 @@ export const chats = {
                 0,
                 0,
                 "",
-                noAlbum
+                noAlbum,
+                rounds
             ),
             "搜索消息失败"
         ),
@@ -245,7 +247,8 @@ export const chats = {
             offsetPeerKind: string;
             offsetId: number;
         },
-        noAlbum = true
+        noAlbum = true,
+        rounds = 0
     ) =>
         unwrap(
             await ChatService.SearchMessages(
@@ -257,7 +260,8 @@ export const chats = {
                 cursor.offsetRate,
                 cursor.offsetPeerId,
                 cursor.offsetPeerKind,
-                noAlbum
+                noAlbum,
+                rounds
             ),
             "全局搜索消息失败"
         ),

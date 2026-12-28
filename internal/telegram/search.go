@@ -42,6 +42,21 @@ type SearchQuery struct {
 	// NoAlbum 跳过相册补全：只要「命中本身」时用它。
 	// 相册补全是每条相册命中再花一次 RPC，跨频道快搜时正是主要的慢点。
 	NoAlbum bool `json:"noAlbum"`
+	// Rounds 本次最多向服务端要几批（每批 100 条原始消息）。
+	// 0 表示用默认上限（maxSearchRounds）。片库要「先出第一页」时给个小值：
+	// 少扫几批就先把已经攒到的命中返回（HasMore 仍为 true），剩下的翻页补。
+	Rounds int `json:"rounds"`
+}
+
+// searchRounds 把 Rounds 收敛到合法范围。
+func searchRounds(rounds int) int {
+	if rounds <= 0 {
+		return maxSearchRounds
+	}
+	if rounds > maxSearchRounds {
+		return maxSearchRounds
+	}
+	return rounds
 }
 
 // SearchHit 是一条搜索命中。
@@ -164,7 +179,7 @@ func (c *Client) SearchMessages(ctx context.Context, q SearchQuery) (SearchPage,
 		// 没有关键词、只按范围翻：服务端过滤器需要非空 filter，photo/document 可以，
 		// media 没有对应过滤器，直接用历史消息分页（顺序稳定、不会漏）。
 		if kind == "media" {
-			return c.scanMessages(ctx, manager, q.ChatID, limit)
+			return c.scanMessages(ctx, manager, q.ChatID, limit, q.Rounds)
 		}
 	}
 
@@ -210,7 +225,7 @@ func (c *Client) SearchMessages(ctx context.Context, q SearchQuery) (SearchPage,
 
 // scanMessages 没有关键词时按历史消息向前翻，凑够 limit 条媒体。
 func (c *Client) scanMessages(ctx context.Context, manager *peers.Manager,
-	chatID int64, limit int) (SearchPage, error) {
+	chatID int64, limit int, wantRounds int) (SearchPage, error) {
 	if chatID == 0 {
 		return SearchPage{}, apperr.New(apperr.CodeInvalidArgument,
 			"没有关键词时只能指定一个会话按媒体筛选")
@@ -225,7 +240,8 @@ func (c *Client) scanMessages(ctx context.Context, manager *peers.Manager,
 
 	page := SearchPage{Hits: make([]SearchHit, 0, limit)}
 	cursor := 0
-	for round := 0; round < maxSearchRounds && len(page.Hits) < limit; round++ {
+	rounds := searchRounds(wantRounds)
+	for round := 0; round < rounds && len(page.Hits) < limit; round++ {
 		result, rerr := c.API().MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
 			Peer:     inputPeer,
 			OffsetID: cursor,
@@ -286,8 +302,9 @@ func (c *Client) searchInChat(ctx context.Context, manager *peers.Manager,
 	page := SearchPage{Hits: make([]SearchHit, 0, limit)}
 	cursor := q.OffsetID
 	seen := make(map[int]struct{}, limit)
+	rounds := searchRounds(q.Rounds)
 
-	for round := 0; round < maxSearchRounds && len(page.Hits) < limit; round++ {
+	for round := 0; round < rounds && len(page.Hits) < limit; round++ {
 		result, rerr := c.API().MessagesSearch(ctx, &tg.MessagesSearchRequest{
 			Peer:     inputPeer,
 			Q:        keyword,
@@ -367,7 +384,8 @@ func (c *Client) searchGlobal(ctx context.Context, manager *peers.Manager,
 
 	seen := make(map[string]struct{}, limit)
 	usernames := chatUsernameCache{}
-	for round := 0; round < maxSearchRounds && len(page.Hits) < limit; round++ {
+	rounds := searchRounds(q.Rounds)
+	for round := 0; round < rounds && len(page.Hits) < limit; round++ {
 		result, err := c.API().MessagesSearchGlobal(ctx, &tg.MessagesSearchGlobalRequest{
 			Q:          keyword,
 			Filter:     searchFilter(kind),
@@ -386,6 +404,8 @@ func (c *Client) searchGlobal(ctx context.Context, manager *peers.Manager,
 			page.Total = total
 		}
 		titles := chatTitles(chats, users)
+		// 搜索响应自带这些频道的 Username，先白拿；没带的才回落到解析缓存。
+		looseUsernames := chatUsernames(chats, users)
 
 		sliceNextRate := 0
 		if slice, ok := result.(*tg.MessagesMessagesSlice); ok {
@@ -420,8 +440,12 @@ func (c *Client) searchGlobal(ctx context.Context, manager *peers.Manager,
 			if name == "" {
 				name = "会话 " + strconv.FormatInt(lastPeerID, 10)
 			}
+			username := looseUsernames[lastPeerID]
+			if username == "" {
+				username = usernames.get(ctx, manager, lastPeerID, lastPeerKind)
+			}
 			page.Hits = append(page.Hits, SearchHit{ChatID: lastPeerID, ChatName: name,
-				ChatUsername: usernames.get(ctx, manager, lastPeerID, lastPeerKind),
+				ChatUsername: username,
 				ChatKind:     lastPeerKind, Message: view})
 			if len(page.Hits) >= limit {
 				page.HasMore = true
@@ -698,9 +722,38 @@ func chatTitles(chats []tg.ChatClass, users []tg.UserClass) map[int64]string {
 	return titles
 }
 
+// chatUsernames 从一次搜索结果里自带的会话 / 用户实体取公开用户名。
+//
+// 搜索响应里通常已经带上命中所属的频道和用户（chats / users 两段），
+// 直接读它们的 Username 是「零 RPC」的；只有确实没带的才需要再解析一次。
+// 之前每条命中都调 chatUsernameOf（最多三次解析 RPC），是搜索慢的一个主要来源。
+func chatUsernames(chats []tg.ChatClass, users []tg.UserClass) map[int64]string {
+	names := make(map[int64]string, len(chats)+len(users))
+	for _, item := range chats {
+		switch ch := item.(type) {
+		case *tg.Channel:
+			if ch.Username != "" {
+				names[ch.ID] = ch.Username
+			}
+		case *tg.Chat:
+			// 普通群没有公开用户名，占位跳过。
+			_ = ch
+		}
+	}
+	for _, item := range users {
+		u, ok := item.(*tg.User)
+		if !ok {
+			continue
+		}
+		if u.Username != "" {
+			names[u.ID] = u.Username
+		}
+	}
+	return names
+}
+
 // splitMessages 把 messages.Messages 各变体拆成消息、会话、用户三段。
-func splitMessages(result tg.MessagesMessagesClass) ([]tg.MessageClass, []tg.ChatClass, []tg.UserClass) {
-	switch r := result.(type) {
+func splitMessages(result tg.MessagesMessagesClass) ([]tg.MessageClass, []tg.ChatClass, []tg.UserClass) {	switch r := result.(type) {
 	case *tg.MessagesMessages:
 		return r.Messages, r.Chats, r.Users
 	case *tg.MessagesMessagesSlice:

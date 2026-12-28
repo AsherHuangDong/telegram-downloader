@@ -48,8 +48,12 @@ func (s *ChatService) ListChats(offset int, limit int, search string) ([]telegra
 //
 // offsetRate / offsetPeerID / offsetPeerKind / offsetID 是「全部会话」搜索的翻页游标，
 // 首页全传零值；会话内搜索只用 offsetID。
+//
+// rounds 限制本次最多向服务端要几批（0 = 默认上限）。给个小值就能「先出第一页」：
+// 少扫几批先把已经攒到的命中返回（hasMore 仍为 true），剩下的翻页补。
 func (s *ChatService) SearchMessages(chatID int64, query string, kind string, limit int,
-	offsetID int, offsetRate int, offsetPeerID int64, offsetPeerKind string, noAlbum bool) (telegram.SearchPage, *ErrorPayload) {
+	offsetID int, offsetRate int, offsetPeerID int64, offsetPeerKind string, noAlbum bool,
+	rounds int) (telegram.SearchPage, *ErrorPayload) {
 	page, err := s.client.SearchMessages(context.Background(), telegram.SearchQuery{
 		ChatID:         chatID,
 		Query:          query,
@@ -60,6 +64,7 @@ func (s *ChatService) SearchMessages(chatID int64, query string, kind string, li
 		OffsetPeerID:   offsetPeerID,
 		OffsetPeerKind: offsetPeerKind,
 		NoAlbum:        noAlbum,
+		Rounds:         rounds,
 	})
 	if err != nil {
 		return telegram.SearchPage{}, ptr(Failure(err))
