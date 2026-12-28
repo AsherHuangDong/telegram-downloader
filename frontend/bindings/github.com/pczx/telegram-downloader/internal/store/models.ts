@@ -525,6 +525,14 @@ export interface Settings {
      * GovernanceIntervalHours 定时巡检间隔（小时），0 或越界按默认。
      */
     "governanceIntervalHours": number;
+
+    /**
+     * LocalAPI 是否开启「本机只读查询接口」：开着时 tgsearch 直接问下载器，
+     * 不必复制会话库快照。默认关闭——它要开一个本地端口，属于显式选择。
+     * 
+     * 用指针：老版本设置文件里没有这个字段，缺失按「关闭」处理。
+     */
+    "localApi"?: boolean | null;
 }
 
 /**

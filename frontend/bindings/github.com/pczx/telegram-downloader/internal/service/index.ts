@@ -9,6 +9,7 @@ import * as ExportService from "./exportservice.js";
 import * as GovernanceService from "./governanceservice.js";
 import * as HistoryService from "./historyservice.js";
 import * as IndexService from "./indexservice.js";
+import * as LocalApiService from "./localapiservice.js";
 import * as LoginService from "./loginservice.js";
 import * as PlayerService from "./playerservice.js";
 import * as RulesService from "./rulesservice.js";
@@ -25,6 +26,7 @@ export {
     GovernanceService,
     HistoryService,
     IndexService,
+    LocalApiService,
     LoginService,
     PlayerService,
     RulesService,
@@ -46,6 +48,7 @@ export type {
     IndexSyncResult,
     JSONInspect,
     LinkPreview,
+    LocalAPIHook,
     MessageExportRequest,
     RuleRun,
     ServeRequest,

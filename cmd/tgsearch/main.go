@@ -284,6 +284,37 @@ func openClient(seconds int) (*telegram.Client, context.Context, context.CancelF
 }
 
 func run(chatRef, query, kind string, limit, seconds int, outPath string) error {
+	// 优先直连下载器进程内的只读接口：不碰会话库，也没有快照窗口期。
+	if dc, derr := newDirect(directMode); derr == nil {
+		start := time.Now()
+		body, err := dc.search(context.Background(), searchReq{Chat: chatRef, Query: query, Kind: kind, Limit: limit})
+		if err == nil {
+			var brief struct {
+				ChatTitle string            `json:"chatTitle"`
+				Hits      []json.RawMessage `json:"hits"`
+			}
+			_ = json.Unmarshal(body, &brief)
+			if err := writeResult(body, outPath); err != nil {
+				return err
+			}
+			where := outPath
+			if where == "" {
+				where = "标准输出"
+			}
+			fmt.Printf("[tgsearch] 直连 %s | 命中 %d 条 | -> %s（%s）\n",
+				brief.ChatTitle, len(brief.Hits), where, time.Since(start).Round(time.Millisecond))
+			return nil
+		}
+		if strings.EqualFold(directMode, "on") {
+			return fmt.Errorf("直连失败: %w", err)
+		}
+		fmt.Fprintln(os.Stderr, "[tgsearch] 直连失败，回落本地会话库:", err)
+	} else if strings.EqualFold(directMode, "on") {
+		return derr
+	} else if strings.EqualFold(directMode, "auto") && !silentDirectMiss(derr) {
+		fmt.Fprintln(os.Stderr, "[tgsearch] 未直连，走本地会话库:", derr)
+	}
+
 	client, ctx, cancel, closeAll, err := openClient(seconds)
 	if err != nil {
 		return err
@@ -367,6 +398,42 @@ func runBatch(reqPath string, jobs, defaultLimit, seconds int, outPath string) e
 	}
 	if jobs > 5 {
 		jobs = 5
+	}
+
+	// 优先直连：一次批量就是一次 HTTP 往返，不用复制会话库。
+	if dc, derr := newDirect(directMode); derr == nil {
+		start := time.Now()
+		raw, err := dc.batch(context.Background(), reqs)
+		if err == nil {
+			if err := writeResult(raw, outPath); err != nil {
+				return err
+			}
+			var items []struct {
+				OK bool `json:"ok"`
+			}
+			_ = json.Unmarshal(raw, &items)
+			okCount := 0
+			for _, item := range items {
+				if item.OK {
+					okCount++
+				}
+			}
+			where := outPath
+			if where == "" {
+				where = "标准输出"
+			}
+			fmt.Printf("[tgsearch] 直连 批量 %d 条，成功 %d 条 -> %s（%s）\n",
+				len(reqs), okCount, where, time.Since(start).Round(time.Millisecond))
+			return nil
+		}
+		if strings.EqualFold(directMode, "on") {
+			return fmt.Errorf("直连失败: %w", err)
+		}
+		fmt.Fprintln(os.Stderr, "[tgsearch] 直连失败，回落本地会话库:", err)
+	} else if strings.EqualFold(directMode, "on") {
+		return derr
+	} else if strings.EqualFold(directMode, "auto") && !silentDirectMiss(derr) {
+		fmt.Fprintln(os.Stderr, "[tgsearch] 未直连，走本地会话库:", derr)
 	}
 
 	client, ctx, cancel, closeAll, err := openClient(seconds*len(reqs)/jobs + 30)
@@ -498,7 +565,9 @@ func main() {
 	out := flag.String("out", "", "输出 JSON 路径；留空打到标准输出")
 	batch := flag.String("batch", "", "批量请求 JSON 路径（[{\"chat\":..,\"q\":..}]），给了就走批量模式")
 	jobs := flag.Int("jobs", 2, "批量模式下同时搜几条（1-5）")
+	direct := flag.String("direct", "auto", "直连下载器的只读接口：auto（能连就连，失败回落本地）/ on（必须直连）/ off（始终本地）")
 	flag.Parse()
+	directMode = *direct
 
 	if *batch != "" {
 		if err := runBatch(*batch, *jobs, *limit, *seconds, *out); err != nil {

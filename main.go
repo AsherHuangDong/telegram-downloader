@@ -15,9 +15,11 @@ import (
 
 	"github.com/pczx/telegram-downloader/internal/appcfg"
 	"github.com/pczx/telegram-downloader/internal/download"
+	"github.com/pczx/telegram-downloader/internal/localapi"
 	"github.com/pczx/telegram-downloader/internal/service"
 	"github.com/pczx/telegram-downloader/internal/store"
 	"github.com/pczx/telegram-downloader/internal/telegram"
+	"github.com/pczx/telegram-downloader/internal/version"
 )
 
 // Wails uses Go's `embed` package to embed the frontend files into the binary.
@@ -85,6 +87,14 @@ func main() {	// 集中加载配置，启动即校验，失败快速退出。
 		SubfolderByChat: false,
 	})
 
+	// 本机只读查询接口（默认关闭）：开着时 tgsearch 直连问结果，
+	// 不必复制会话库快照。开关在设置页，改完立即生效。
+	localAPI := localapi.New(tgClient, cfg.DataDir, version.Version)
+	localAPIService := service.NewLocalApiService(localAPI)
+	settingsService.SetLocalAPI(localAPIService)
+	settingsService.Reapply()
+	defer localAPI.Stop()
+
 	// 上次没下完的文件直接还原成「已暂停」的任务卡：重开客户端点一下
 	// 「全部继续」就能接着下，不用再去断点列表里一个个点。
 	dlManager.RestoreResumable()
@@ -128,6 +138,7 @@ func main() {	// 集中加载配置，启动即校验，失败快速退出。
 			application.NewService(playerService),
 			application.NewService(rulesService),
 			application.NewService(govService),
+			application.NewService(localAPIService),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),

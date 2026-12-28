@@ -26,10 +26,27 @@ export function Get(): $CancellablePromise<store$0.Settings> {
 }
 
 /**
+ * Reapply 把当前设置重新作用一次。
+ * 
+ * 启动顺序是「先构造设置服务、后注入只读接口钩子」，注入完要补一次，
+ * 否则上次开着只读接口的用户重启后接口不会自动起来。
+ */
+export function Reapply(): $CancellablePromise<void> {
+    return $Call.ByID(3962558778);
+}
+
+/**
  * Reset 恢复默认设置并持久化。
  */
 export function Reset(): $CancellablePromise<[store$0.Settings, $models.ErrorPayload | null]> {
     return $Call.ByID(2063329538);
+}
+
+/**
+ * SetLocalAPI 注入钩子。设置保存后据此立即启停接口，不用重启客户端。
+ */
+export function SetLocalAPI(h: $models.LocalAPIHook): $CancellablePromise<void> {
+    return $Call.ByID(3083233676, h);
 }
 
 /**

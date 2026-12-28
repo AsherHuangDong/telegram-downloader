@@ -48,6 +48,16 @@ type Settings struct {
 	GovernanceAuto *bool `json:"governanceAuto,omitempty"`
 	// GovernanceIntervalHours 定时巡检间隔（小时），0 或越界按默认。
 	GovernanceIntervalHours int `json:"governanceIntervalHours"`
+	// LocalAPI 是否开启「本机只读查询接口」：开着时 tgsearch 直接问下载器，
+	// 不必复制会话库快照。默认关闭——它要开一个本地端口，属于显式选择。
+	//
+	// 用指针：老版本设置文件里没有这个字段，缺失按「关闭」处理。
+	LocalAPI *bool `json:"localApi,omitempty"`
+}
+
+// LocalAPIOn 返回本机只读查询接口开关的实际取值（未设置时默认关闭）。
+func (s Settings) LocalAPIOn() bool {
+	return s.LocalAPI != nil && *s.LocalAPI
 }
 
 // GovernanceAutoOn 返回定时巡检开关的实际取值（未设置时默认开启）。

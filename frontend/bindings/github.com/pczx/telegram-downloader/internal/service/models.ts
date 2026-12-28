@@ -293,6 +293,11 @@ export interface LinkPreview {
 }
 
 /**
+ * LocalAPIHook 是「本机只读查询接口」的启停钩子（由 LocalApiService 实现）。
+ */
+export type LocalAPIHook = any;
+
+/**
  * MessageExportRequest 是导出请求。
  */
 export interface MessageExportRequest {

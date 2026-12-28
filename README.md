@@ -1,74 +1,230 @@
-# Telegram 下载器
+# Telegram 下载器（telegram-downloader）
 
-基于 Wails v3、React/TypeScript、Go 和 [`github.com/iyear/tdl/core`](https://github.com/iyear/tdl) 的 Windows 桌面应用：在一个窗口里浏览 Telegram 会话与媒体消息、挑选文件下载，进度和速度都来自真实下载回调。目标是给 tdl 补一个微信式的单窗口界面。
+一个 Windows 桌面客户端：在一个窗口里浏览 Telegram 会话与媒体消息、挑文件下载、追更频道内容，进度和速度都来自真实下载回调。
 
-## 功能
+技术栈是 [Wails v3](https://v3.wails.io/) + React/TypeScript + Go，下载内核用 [`github.com/iyear/tdl/core`](https://github.com/iyear/tdl)，定位是「给 tdl 补一个微信式的单窗口界面，并且能被脚本调用」。
 
-- **登录**：从 Telegram Desktop 导入现有会话，或用手机号 + 验证码 + 两步验证登录。
-- **浏览**：会话列表、会话内搜索、全局搜索（命中可直接定位到那条消息）、上下翻页加载更多；相册按组展示。
+当前版本：**v0.2.0**（见 [Releases](https://github.com/AsherHuangDong/telegram-downloader/releases)）。
+
+## 能做什么
+
+- **登录**：从 Telegram Desktop 导入已有会话，或手机号 + 验证码 + 两步验证登录。
+- **浏览**：会话列表、会话内搜索、全局搜索（命中点一下直接滚到那条消息）、上拉/下拉加载更多；相册按组展示，一条消息里的链接一行一条。
 - **下载**
-  - 单条「下载」弹系统另存为，可当场改目录和文件名；批量下载直接落页面目录，不弹窗。
-  - 支持消息链接（`t.me/...`）、官方导出的 JSON、应用自己导出的 JSON 三种入口。
+  - 单条「下载」弹系统另存为，可当场改目录和文件名；批量下载落设置里的目录，一次选好不再弹窗。
+  - 入口有三种：消息链接（`t.me/...`）、官方导出的 JSON、本应用自己导出的 JSON。
   - 断点续传：每个文件开工即落库，进程被杀/崩溃后重启会还原成「已暂停」卡，点「全部继续」接着下。
-  - 暂停 / 继续 / 全部暂停 / 全部继续 / 失败原地重试；任务卡一行显示实时速度、剩余时间。
-  - 命名：有原名用原名，否则用文案首行，再否则 `video_<消息ID>`；支持自定义模板、查找替换、批量改名（含「剧名1-2 → 剧名 第1-2集」的区间整理）。
-- **其它**：消息导出（JSON）、转发/上传到收藏夹、删除消息、会话订阅、本地 HTTP 服务给外部播放器取片、内置播放器。
+  - 暂停 / 继续 / 全部暂停 / 全部继续 / 失败原地重试；任务卡一行显示实时速度与剩余时间。
+  - 命名：有原名用原名，否则用文案首行，再否则 `video_<消息ID>`；支持模板、查找替换、批量改名（含「剧名1-2 → 剧名 第1-2集」这种区间整理）。
+- **片库与治理**：本地可查的频道索引、内容寻址去重（秒传）、重复/孤儿文件体检、定时巡检提醒。
+- **其它**：消息导出 JSON、转发/上传、删除消息（带确认）、会话订阅与规则自动入队、本地 HTTP 服务给外部播放器取片、内置播放器。
+- **给脚本用的只读接口**：设置里可开启「本机只读查询接口」，命令行工具 `tgsearch` 就能直接问下载器要搜索结果，不必复制会话库（详见下文）。
 
-## 目录结构
+## 环境要求
 
-```
-main.go              Wails 入口，装配服务
-internal/service     暴露给前端的服务（下载、会话、消息、导出、发送、设置、播放）
-internal/download    下载管理器：任务、并发、断点、命名、历史落库
-internal/telegram    tdl client 封装：登录、拉会话/消息、取媒体
-internal/store       SQLite（历史 + 断点）与 bbolt（session + 设置）
-frontend/            React + TypeScript 界面
-docs/                每个 Phase 的改动说明与真机验证记录
-```
+| 依赖 | 版本 | 是否必需 | 说明 |
+| --- | --- | --- | --- |
+| Windows | 10 / 11（x64） | 必需 | 只验证过 Windows；仓库里保留了 macOS/Linux 的构建任务但没测 |
+| Go | **1.26+**（`go.mod` 写的是 `go 1.26.0`） | 从源码构建时必需 | 用 Release 的 exe 不需要 |
+| Node.js | **20+**（含 npm） | 从源码构建时必需 | 前端用 Vite 打包 |
+| Wails v3 CLI | **v3.1.0** | 从源码构建时必需 | `go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0`；`scripts\build.ps1` 会自动装 |
+| Task | v3.44+ | 可选 | `wails3 task` 自带任务运行器，一般不用单独装 |
+| ffmpeg | — | **不需要** | 本客户端只做下载与直传播放，不转码、不切片 |
 
-## 开发
+不需要 CGO 或 C 编译器：SQLite 用的是纯 Go 的 `modernc.org/sqlite`。
 
-需要 Go 1.26、Node.js 20+、Wails3 CLI。
+## 三种跑法
+
+### A. 直接用 Release 的 exe（推荐给只想用的人）
+
+1. 到 [Releases](https://github.com/AsherHuangDong/telegram-downloader/releases) 下载 `telegram-downloader.exe` 与同名 `.sha256`。
+2. 校验（可选，但建议）：
+
+   ```powershell
+   (Get-FileHash .\telegram-downloader.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+   Get-Content .\telegram-downloader.exe.sha256   # 两行应当一致
+   ```
+
+3. 双击 `telegram-downloader.exe`。exe 是单文件，前端资源已内嵌，不需要额外文件。
+4. 首次启动会引导登录（见下一节）。
+
+免安装、不写注册表；删掉 exe 与数据目录即彻底卸载。
+
+### B. clone 后一条命令构建出自己的 exe
 
 ```powershell
-# 后端
-go build ./...
-go test ./internal/download/ ./internal/store/ ./internal/telegram/
-
-# 前端类型检查
-cd frontend; npx tsc --noEmit; cd ..
-
-# 生成 Wails 绑定（改了 Go 服务签名后）
-wails3 generate bindings -clean -ts -i
-
-# 打包 exe（输出 bin/telegram-downloader.exe）
-wails3 task build
+git clone https://github.com/AsherHuangDong/telegram-downloader.git
+cd telegram-downloader
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1 -Run
 ```
 
-前端开发服务器默认 `http://localhost:9245`。
+这个脚本会：定位 Go → 检查 Node → 缺 `wails3` 就按 v3.1.0 自动安装 → `wails3 task build`（自动 `npm install`、生成绑定与图标、编 exe）→ 打印产物体积与 SHA-256，并写出 `bin\telegram-downloader.exe.sha256`。加 `-Run` 构建完直接起窗。
 
-## 本地数据
+不想用脚本，等价的手工命令：
 
-默认数据目录在用户配置目录下的 `TelegramDownloader`：bbolt 保存 tdl session 与设置，SQLite 保存下载历史与断点。登录凭据、验证码、密码不会写入版本库。
+```powershell
+go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+$env:PATH = "$env:USERPROFILE\go\bin;$env:PATH"
+wails3 task build          # 产物在 bin\telegram-downloader.exe
+.\bin\telegram-downloader.exe
+```
 
-可用环境变量：
+> `wails3 task build` 末尾那句 `Remove-item *.syso` 在 Windows 上偶尔让退出码变 1，但 exe 其实已经产出——以文件时间戳为准，不要被退出码误导。构建前请先关掉正在运行的旧 exe，否则文件被占用会失败。
+
+### C. 开发模式（前端热更新）
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dev.ps1
+```
+
+Vite 开发服务器在 `http://localhost:9245`，改前端即时生效；改 Go 代码由 wails3 热重载。`scripts\dev.ps1 -Check` 只做环境自检并打印版本。
+
+## 首次登录 Telegram
+
+启动后如果没有可用会话，界面会停在登录页，两条路：
+
+**① 从 Telegram Desktop 导入（最快，推荐）**
+
+1. 先在本机登录过 Telegram Desktop（官方客户端）。
+2. 在登录页选「从 Telegram Desktop 导入」，客户端会读取桌面版 `tdata` 目录并复用会话，不用再收验证码。
+3. 导入成功后直接进会话列表。
+
+**② 手机号 + 验证码登录**
+
+1. 在登录页填手机号（带国家码，如 `+8613800000000`）。
+2. 点「发送验证码」，Telegram 会给官方客户端/短信发一条带验证码的消息。
+3. 输入验证码；如果账号开了两步验证，再输入密码。
+4. 成功后 session 落在本地数据目录，下次启动自动恢复。
+
+注意事项：
+
+- 用的是 Telegram Desktop 的公开应用凭证（2040），和 tdl 一致，不需要你申请 API ID。
+- 验证码、密码只在内存里用于当次登录，不写日志、不进版本库。
+- 如果你的网络需要代理，先看下面的 `TD_GUI_PROXY`。
+
+## 本机只读查询接口（给 tgsearch / 追更脚本用）
+
+`tgsearch.exe` 是在指定频道里按关键词搜消息、把命中和整组相册以 JSON 输出的小工具，给「视频追更管家」这类脚本用。
+
+会话库 `session\kv.db` 是 bbolt，**独占文件锁**：下载器开着时，命令行工具打不开它。为此有两条路：
+
+- **默认（快照兜底）**：`tgsearch` 发现库被占用，会连拷两次比 SHA-256、再全遍历校验，复制一份只读快照来用。下载器开着也能查，只是每次多花约 1 秒复制。
+- **直连（推荐常开下载器的人）**：设置页打开「本机只读查询接口」，下载器会在 `127.0.0.1` 上起一个只读接口（端口随机），`tgsearch` 自动发现并直连。不复制库、不读别人的副本，日志写在数据目录的 `localapi.log`。
+
+接口的边界是有意做小的：
+
+- 只监听回环地址 `127.0.0.1`，不对局域网开放；
+- 三个只读端点：`GET /v1/ping`、`POST /v1/search`、`POST /v1/batch`，没有任何发送、删除、下载、改设置的能力；
+- 每个请求要带 token（本次启动随机生成，只写进 0600 的描述文件 `localapi.json`）；
+- 并发上限 3，请求体上限 1 MB，每次调用都记一行日志。
+
+`tgsearch` 的用法：
+
+```powershell
+# 单条：在频道里搜关键词
+.\bin\tgsearch.exe -chat 't.me/xxx' -q "剧名" -limit 100 -out result.json
+
+# 只要媒体（不限文本）
+.\bin\tgsearch.exe -chat 't.me/xxx' -kind media -limit 200 -out result.json
+
+# 批量：一次问好几部（进程内并发，只开一次会话库）
+.\bin\tgsearch.exe -batch reqs.json -jobs 2 -out result.json
+
+# 直连策略：auto（默认，能连就连）/ on（必须直连，连不上就报错）/ off（始终本地）
+.\bin\tgsearch.exe -chat 't.me/xxx' -q "剧名" -direct=on
+```
+
+`-chat` 接受 `t.me/xxx`、`https://t.me/xxx`、`@name` 或数字 ID（PowerShell 里 `@name` 容易被吃成参数，建议用 `t.me/xxx`）。`-kind` 取 `all / media / photo / document`。结果 JSON 的字段固定为 `chatId / chatTitle / query / kind / total / scanned / hasMore / hits[]`，`hits[].album[]` 带相册里每个文件的 `id / kind / file / ext / size / duration / width / height / text`。
+
+## 数据目录与备份
+
+默认在 `%APPDATA%\TelegramDownloader`：
+
+```
+session\kv.db     bbolt：Telegram session、peers 缓存、设置
+history.db        SQLite（WAL）：下载历史、断点、片库索引
+localapi.json     只读接口描述（开启时才有；含端口与 token，0600）
+localapi.log      只读接口调用日志（超过 2 MB 滚成 .1）
+```
+
+备份：
+
+- **想保留登录**：退出客户端后整体复制 `session\` 目录即可（`kv.db` 关掉后是一个普通文件）。
+- **想把下载记录/断点也带走**：连 `history.db`（以及可能存在的 `history.db-wal`、`history.db-shm`）一起复制；最好在退出客户端后再拷，避免拷到一半的 WAL。
+- 只备份 `history.db` 不备份 `session\` 的话，重装后要重新登录。
+
+可以用环境变量改位置（列表见下）。清空重来就是删掉整个数据目录，代价是重新登录、丢历史和断点；**下载好的文件不会被删**。
+
+## 常见问题
+
+**Q：下载速度比浏览器/官方客户端慢？**
+受线路影响，Telegram 的实际带宽常远低于本机带宽；客户端默认不限速、分片大小与 tdl 一致。想确认是不是自己设了限速，去设置页看「全局限速」是否为 0。
+
+**Q：提示「会话库被占用」/ 打不开会话库？**
+同一个数据目录同时只能被一个进程持有 bbolt 锁。命令行工具（`tgsearch`）跑着时，客户端启动会重试等待；反过来客户端开着时，`tgsearch` 会走只读快照或直连（见上文）。真觉得别扭，就把「本机只读查询接口」打开。
+
+**Q：重启后任务变多了 / 合并成一条？**
+不会。断点以「任务 + 消息」为键，重启按任务还原，同一频道里分别下的文件不会并成一张卡。若看到「已暂停」卡，那是上次没下完的文件，点「全部继续」接着下即可。
+
+**Q：下载的文件名是一串日期/数字？**
+命名规则是「有上传原名用原名 → 否则用文案首行 → 再否则 `video_<消息ID>`」，不会用下载日期。历史遗留的数字名文件不会自动改名，可在「链接与导出」页用批量改名整理。
+
+**Q：「清理已结束」会把暂停的任务删掉吗？**
+不会，只清已经结束（完成/取消）的记录。暂停中的任务是未完成状态，不在清理范围。
+
+**Q：想换下载目录 / 每次下载都弹文件管理器？**
+设置页可以改默认下载目录；批量下载按设置里的目录落盘，不再逐个弹窗。单条「另存为」才会弹一次。
+
+**Q：需要代理怎么办？**
+设环境变量后启动，例如 `set TD_GUI_PROXY=socks5://127.0.0.1:7890`，或用 `TD_GUI_PROXY=http://127.0.0.1:7891`。
+
+**Q：删掉消息会连带对方副本吗？**
+会。删除走 Telegram 的「为双方删除」，弹窗里写明了不可恢复，所以每次都会先确认。
+
+### 环境变量
 
 | 变量 | 用途 |
 | --- | --- |
 | `TD_GUI_DATA_DIR` | 覆盖应用数据目录 |
 | `TD_GUI_DOWNLOAD_DIR` | 覆盖默认下载目录 |
-| `TD_GUI_PROXY` | Telegram 代理，例如 `socks5://127.0.0.1:7890` |
+| `TD_GUI_PROXY` | Telegram 代理，如 `socks5://127.0.0.1:7890` |
 | `TD_GUI_THREADS` | 单文件分片并发数，1–32 |
 | `TD_GUI_POOL_SIZE` | DC 连接池大小，1–64 |
 | `TD_GUI_LIMIT` | 同时下载文件数，1–32 |
 | `TD_GUI_APP_ID` / `TD_GUI_APP_HASH` | 可选的 Telegram API 凭据覆盖 |
 
-## 说明
+## 目录结构
+
+```
+main.go              Wails 入口，装配服务
+internal/service     暴露给前端的服务（会话、消息、下载、导出、设置、播放、治理…）
+internal/download    下载管理器：任务、并发、断点、命名、历史落库
+internal/telegram    tdl client 封装：登录、拉会话/消息、搜索、取媒体
+internal/localapi    进程内只读查询接口（给 tgsearch 直连）
+internal/store       SQLite（历史/断点/索引）与 bbolt（session + 设置）
+cmd/tgsearch         命令行搜索工具（给追更脚本）
+frontend/            React + TypeScript 界面
+docs/                每个 Phase 的改动说明与真机验证记录
+scripts/             build.ps1 / dev.ps1
+```
+
+## 开发
+
+```powershell
+go build ./...                                             # 编译后端
+go test ./internal/download/ ./internal/store/ ./internal/telegram/ ./internal/localapi/
+cd frontend; npx tsc --noEmit; cd ..                       # 前端类型检查
+wails3 generate bindings -clean -ts -i                     # 改了 Go 服务签名后重生成绑定
+wails3 task build                                          # 打包 exe
+```
+
+## 说明与边界
 
 - 下载先写 `.tmp`，长度校验通过才改成最终文件名。
-- 断点记录以「任务 ID + 消息」为键，重启按任务还原，不会把同一个频道里分别下的文件合并成一张卡。
-- 受线路影响，Telegram 的实际带宽通常远低于本机带宽；客户端默认不限速，分片大小与 tdl 一致。
+- 本客户端只做「下载 + 播放 + 整理」，不做云盘、转码、多账号同时在线；也不要拿它去抓没有权限的内容。
+- 已知局限：只验证 Windows；界面没有托盘常驻；跨平台构建任务存在但未测。
 
-## 许可
+## 版本与许可
 
-AGPL-3.0，第三方组件与许可见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+- 版本：`v0.2.0`（`internal/version/version.go` 与 git tag 同步维护）。
+- 许可：[AGPL-3.0](LICENSE)。第三方组件与许可见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

@@ -19,6 +19,7 @@ import * as PlayerService from "../bindings/github.com/pczx/telegram-downloader/
 import * as IndexService from "../bindings/github.com/pczx/telegram-downloader/internal/service/indexservice";
 import * as RulesService from "../bindings/github.com/pczx/telegram-downloader/internal/service/rulesservice";
 import * as GovernanceService from "../bindings/github.com/pczx/telegram-downloader/internal/service/governanceservice";
+import * as LocalApiService from "../bindings/github.com/pczx/telegram-downloader/internal/service/localapiservice";
 import * as telegramModels from "../bindings/github.com/pczx/telegram-downloader/internal/telegram/models";
 import * as downloadModels from "../bindings/github.com/pczx/telegram-downloader/internal/download/models";
 import * as storeModels from "../bindings/github.com/pczx/telegram-downloader/internal/store/models";
@@ -442,6 +443,11 @@ export const governance = {
         unwrap(await GovernanceService.DeleteOrphans(paths), "清理孤儿文件失败"),
 };
 // ---- 设置 ----
+
+// ---- 本机只读查询接口（默认关闭，设置里开启后 tgsearch 可直连） ----
+export const localapi = {
+    status: async () => LocalApiService.Status(),
+};
 
 export const settings = {
     // Get 不返回错误（读失败会回退默认值），所以直接返回设置对象。

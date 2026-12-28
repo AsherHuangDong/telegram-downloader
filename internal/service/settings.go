@@ -30,6 +30,19 @@ type SettingsService struct {
 	defaults store.Settings
 	kv       *store.KV
 	manager  *download.Manager
+	localAPI LocalAPIHook
+}
+
+// LocalAPIHook 是「本机只读查询接口」的启停钩子（由 LocalApiService 实现）。
+type LocalAPIHook interface {
+	Apply(enabled bool) error
+}
+
+// SetLocalAPI 注入钩子。设置保存后据此立即启停接口，不用重启客户端。
+func (s *SettingsService) SetLocalAPI(h LocalAPIHook) {
+	s.mu.Lock()
+	s.localAPI = h
+	s.mu.Unlock()
 }
 
 // NewSettingsService 创建设置服务，并在构造时读取已保存的设置。
@@ -79,6 +92,14 @@ func (s *SettingsService) Update(next store.Settings) (store.Settings, *ErrorPay
 	return next, nil
 }
 
+// Reapply 把当前设置重新作用一次。
+//
+// 启动顺序是「先构造设置服务、后注入只读接口钩子」，注入完要补一次，
+// 否则上次开着只读接口的用户重启后接口不会自动起来。
+func (s *SettingsService) Reapply() {
+	s.apply(s.Get())
+}
+
 // Reset 恢复默认设置并持久化。
 func (s *SettingsService) Reset() (store.Settings, *ErrorPayload) {
 	return s.Update(s.defaults)
@@ -86,6 +107,7 @@ func (s *SettingsService) Reset() (store.Settings, *ErrorPayload) {
 
 // apply 把设置作用到下载管理器。
 func (s *SettingsService) apply(v store.Settings) {
+	s.applyLocalAPI(v)
 	if s.manager == nil {
 		return
 	}
@@ -100,6 +122,18 @@ func (s *SettingsService) apply(v store.Settings) {
 		RewriteExt: v.RewriteExt,
 		Dedupe:     v.DedupeOn(),
 	})
+}
+
+// applyLocalAPI 同步「开关」与「监听」的状态。
+func (s *SettingsService) applyLocalAPI(v store.Settings) {
+	s.mu.RLock()
+	hook := s.localAPI
+	s.mu.RUnlock()
+	if hook == nil {
+		return
+	}
+	// 失败只记录：设置在 Update 里已经落盘，界面状态行会显示 lastError。
+	_ = hook.Apply(v.LocalAPIOn())
 }
 
 // splitExts 把「mp4, mp3」这类输入拆成扩展名列表。
