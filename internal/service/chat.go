@@ -41,6 +41,15 @@ func (s *ChatService) ListChats(offset int, limit int, search string) ([]telegra
 	return chats, nil
 }
 
+// MarkAllRead 把所有有未读的会话标记为已读；返回扫过 / 标成功 / 失败三个数。
+func (s *ChatService) MarkAllRead() (telegram.ReadResult, *ErrorPayload) {
+	res, err := s.client.MarkAllRead(context.Background(), 1000)
+	if err != nil {
+		return res, ptr(Failure(err))
+	}
+	return res, nil
+}
+
 // SearchMessages 搜索消息：chatID 为 0 时在全部会话里搜，否则只搜该会话。
 //
 // kind 取值 all / media / photo / document；photo 与 document 交给服务端过滤器，

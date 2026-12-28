@@ -161,6 +161,10 @@ export function ChatListPage({
     const [selected, setSelected] = useState<Record<string, boolean>>({});
     const [recent, setRecent] = useState<string[]>([]);
     const [note, setNote] = useState("");
+    // 全部已读：先弹确认（一次性改动可能涉及上千条未读），再去服务端逐个会话标记。
+    const [confirmRead, setConfirmRead] = useState(false);
+    const [marking, setMarking] = useState(false);
+    const [readNote, setReadNote] = useState("");
 
     useEffect(() => {
         setRecent(readRecent());
@@ -362,6 +366,24 @@ export function ChatListPage({
         }
     };
 
+    /** markAllRead 真的执行「全部已读」，完后刷新会话列表让未读数归零。 */
+    const markAllRead = async () => {
+        setConfirmRead(false);
+        setMarking(true);
+        setError("");
+        try {
+            const res = await chats.markAllRead();
+            const tail = res.failed > 0 ? `，${res.failed} 个没成功（${res.errors?.[0] ?? "稍后重试"}）` : "";
+            setReadNote(`已把 ${res.marked} 个会话标为已读${tail}`);
+            // 未读徽标来自会话列表，重新拉一遍才看得到归零。
+            await loadChats(0, activeKeyword, false);
+        } catch (err) {
+            setError(errorMessage(err));
+        } finally {
+            setMarking(false);
+        }
+    };
+
     const copySelected = async () => {
         if (selectedHits.length === 0) {
             return;
@@ -400,7 +422,17 @@ export function ChatListPage({
                         </button>
                     )}
                 </div>
+                <button
+                    className="btn btn-ghost btn-sm"
+                    disabled={marking}
+                    title="把所有有未读的会话标记为已读（会先弹确认）"
+                    onClick={() => setConfirmRead(true)}
+                >
+                    {marking ? "标记中…" : "全部已读"}
+                </button>
             </div>
+
+            {readNote && <div className="alert alert-info">{readNote}</div>}
 
             {error && <div className="alert alert-error">{error}</div>}
 
@@ -616,6 +648,42 @@ export function ChatListPage({
                     </div>
 
                     {note && <div className="toast-inline">{note}</div>}
+                </div>
+            )}
+
+            {confirmRead && (
+                <div
+                    className="modal-backdrop"
+                    onClick={() => setConfirmRead(false)}
+                >
+                    <div
+                        className="modal-card"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <h3>全部标为已读</h3>
+                        <div className="muted modal-sub">
+                            会把所有有未读的会话逐个标记为已读（当前已载入的{" "}
+                            {items.length} 个会话里共{" "}
+                            <strong>
+                                {items.reduce((sum, c) => sum + (c.unreadCount || 0), 0)}
+                            </strong>{" "}
+                            条未读）。只影响未读计数，不会动任何消息内容。
+                        </div>
+                        <div className="modal-actions">
+                            <button
+                                className="btn btn-ghost"
+                                onClick={() => setConfirmRead(false)}
+                            >
+                                取消
+                            </button>
+                            <button
+                                className="btn btn-primary"
+                                onClick={() => void markAllRead()}
+                            >
+                                全部标为已读
+                            </button>
+                        </div>
+                    </div>
                 </div>
             )}
         </div>

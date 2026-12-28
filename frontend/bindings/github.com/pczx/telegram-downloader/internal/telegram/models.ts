@@ -542,6 +542,31 @@ export interface MsgRef {
 }
 
 /**
+ * ReadResult 是「全部已读」的结果。
+ */
+export interface ReadResult {
+    /**
+     * Scanned 扫过的会话数。
+     */
+    "scanned": number;
+
+    /**
+     * Marked 成功标为已读的会话数。
+     */
+    "marked": number;
+
+    /**
+     * Failed 标记失败的会话数。
+     */
+    "failed": number;
+
+    /**
+     * Errors 前几条失败原因（人话，最多 3 条）。
+     */
+    "errors": string[] | null;
+}
+
+/**
  * SearchHit 是一条搜索命中。
  */
 export interface SearchHit {

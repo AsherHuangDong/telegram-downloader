@@ -23,6 +23,7 @@ export type {
     MessageMedia,
     MessagePage,
     MsgRef,
+    ReadResult,
     SearchHit,
     SearchPage,
     SendTextRequest,

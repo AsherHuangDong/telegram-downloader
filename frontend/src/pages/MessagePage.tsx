@@ -1072,8 +1072,8 @@ function MessageRow({
                         回复
                     </button>
                     <button
-                        className="btn btn-ghost btn-xs btn-danger-text"
-                        title="删除这条消息"
+                        className="btn btn-ghost btn-xs btn-danger-text msg-action-danger"
+                        title="删除这条消息（会先弹确认）"
                         onClick={() => onDelete?.(grp)}
                     >
                         删除
@@ -1647,13 +1647,12 @@ export function MessagePage({
     const allPageSelected =
         pageMediaIds.length > 0 && pageMediaIds.every((id) => selection[id]);
 
-    const toggleAllPage = () => {
+    // 本页全选：选中是「可逆动作」，但这里一次能选中一整个频道的本页文件，
+    // 误点一下等于批量入队，所以先弹确认、写清影响多少个文件。
+    const [confirmSelectAll, setConfirmSelectAll] = useState(false);
+
+    const selectAllPage = () => {
         setSelection((prev) => {
-            if (allPageSelected) {
-                const next = {...prev};
-                pageMediaIds.forEach((id) => delete next[id]);
-                return next;
-            }
             const next = {...prev};
             const source = searching ? hitMsgs : messages;
             source.forEach((msg) => {
@@ -1670,6 +1669,27 @@ export function MessagePage({
             return next;
         });
     };
+
+    const toggleAllPage = () => {
+        if (allPageSelected) {
+            setSelection((prev) => {
+                const next = {...prev};
+                pageMediaIds.forEach((id) => delete next[id]);
+                return next;
+            });
+            return;
+        }
+        setConfirmSelectAll(true);
+    };
+
+    // 本页待选文件的总体积，确认框里一起报出来。
+    const pageMediaBytes = useMemo(() => {
+        const source = searching ? hitMsgs : messages;
+        return source.reduce(
+            (sum, m) => (m.hasMedia && m.media ? sum + (m.media.size || 0) : sum),
+            0
+        );
+    }, [messages, hitMsgs, searching]);
 
     const toggle = (msg: Message) => {
         if (!msg.hasMedia || !msg.media) {
@@ -2298,6 +2318,43 @@ export function MessagePage({
                 </div>
             </div>
 
+            {confirmSelectAll && (
+                <div
+                    className="modal-backdrop"
+                    onClick={() => setConfirmSelectAll(false)}
+                >
+                    <div
+                        className="modal-card"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <h3>本页全选</h3>
+                        <div className="muted modal-sub">
+                            将从 {chat.title} 的这一页选中{" "}
+                            <strong>{pageMediaIds.length}</strong> 个文件（共{" "}
+                            {formatSize(pageMediaBytes)}）。选中只是打勾，还要点
+                            「开始下载」才会入队；入队后可随时在任务页暂停或取消。
+                        </div>
+                        <div className="modal-actions">
+                            <button
+                                className="btn btn-ghost"
+                                onClick={() => setConfirmSelectAll(false)}
+                            >
+                                取消
+                            </button>
+                            <button
+                                className="btn btn-primary"
+                                onClick={() => {
+                                    selectAllPage();
+                                    setConfirmSelectAll(false);
+                                }}
+                            >
+                                选中这 {pageMediaIds.length} 个
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
             {confirmDelete && (
                 <div
                     className="modal-backdrop"
@@ -2396,8 +2453,8 @@ export function MessagePage({
             {preview && (
                 <div className="batch-confirm">
                     <span className="batch-summary">
-                        发现 <strong>{preview.count}</strong> 个文件，共{" "}
-                        {formatSize(preview.bytes)}
+                        将影响 <strong>{preview.count}</strong> 个文件，共{" "}
+                        {formatSize(preview.bytes)}（确认后立即入队，可在任务页暂停或取消）
                     </span>
                     <select
                         className="input input-sm"

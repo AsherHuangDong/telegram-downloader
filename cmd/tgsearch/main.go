@@ -20,10 +20,15 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -85,7 +90,167 @@ func mediaOf(m telegram.Message) outMedia {
 	return item
 }
 
-// openClient 拉开会话库并连上 Telegram。会话库只能被一个进程打开。
+// isLockTimeout 判断是不是"会话库被别的进程独占"。
+// bbolt 打开失败时只会给出 "open bolt: timeout"，这里按文案识别，
+// 避免把真正的「文件损坏/无权限」也当成占用去做快照。
+func isLockTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	return strings.Contains(s, "open bolt") && strings.Contains(s, "timeout")
+}
+
+// copyFile 复制一份文件（会话库被占用时用它的快照）。
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// fileHash 算文件 SHA-256，用来判断「两次复制拿到的是不是同一个字节快照」。
+func fileHash(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// verifySnapshot 打开副本并真的遍历一遍全部 key。
+//
+// bbolt 抓半截文件有时仍能打开，但读某个 key 会报错甚至 panic，
+// 所以必须真读一遍才算可用。panic 也在这里接住，当成「这份快照不能用」。
+func verifySnapshot(dst string) (*store.KV, int, error) {
+	kv, err := store.OpenKV(dst)
+	if err != nil {
+		return nil, 0, err
+	}
+	count := 0
+	verifyPanic := ""
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				verifyPanic = fmt.Sprint(r)
+			}
+		}()
+		count, err = kv.Verify()
+	}()
+	if verifyPanic != "" {
+		_ = kv.Close()
+		return nil, 0, fmt.Errorf("快照读取 panic: %s", verifyPanic)
+	}
+	if err != nil {
+		_ = kv.Close()
+		return nil, count, err
+	}
+	return kv, count, nil
+}
+
+// snapshotKV 复制一份会话库再打开。
+//
+// 背景：session/kv.db 是 bbolt，独占文件锁。下载器（GUI）开着的时候，
+// tgsearch 这个进程无论只读还是读写都会卡在 bolt.Open 上直到超时，
+// 于是追更整批报「打开会话存储失败: open bolt: timeout」。
+// 文件本身是可以读的，所以这里复制一份到临时目录单独打开：
+// 原库一个字节都不动，下载器不受影响，追更也能继续跑。
+//
+// 一致性：直接拷 bbolt 文件不是事务级快照，理论上有两种残缺：
+//   1. 拷到一半原库正在提交，meta 页指向还没落盘的页 → 打开就报错；
+//   2. 文件结构完整但读某些 key 时才炸 → 打开能过，用的时候才崩。
+// 所以这里做两道校验，任何一道不过就重拷：
+//   · 间隔 120ms 连拷两次，两次 SHA-256 必须完全一致（说明这一瞬间库没在写）；
+//   · 打开副本后遍历全部 key（`KV.Verify`），真要读不出来就判不合格。
+// 最多试 4 轮，仍拿不到就照实报错，绝不把坏副本当成功。
+func snapshotKV(path string) (*store.KV, func(), error) {
+	var lastErr error
+	for attempt := 1; attempt <= 4; attempt++ {
+		dir, err := os.MkdirTemp("", "tgsearch-kv-")
+		if err != nil {
+			return nil, nil, fmt.Errorf("建临时目录失败: %w", err)
+		}
+		dst := filepath.Join(dir, "kv.db")
+
+		// 第一道：连拷两次，字节一致才算抓稳
+		stable := false
+		for hop := 0; hop < 3 && !stable; hop++ {
+			if err = copyFile(path, dst); err != nil {
+				break
+			}
+			first, herr := fileHash(dst)
+			if herr != nil {
+				err = herr
+				break
+			}
+			time.Sleep(120 * time.Millisecond)
+			if err = copyFile(path, dst); err != nil {
+				break
+			}
+			second, herr := fileHash(dst)
+			if herr != nil {
+				err = herr
+				break
+			}
+			stable = first == second
+		}
+		if err != nil {
+			os.RemoveAll(dir)
+			return nil, nil, fmt.Errorf("复制会话库失败: %w", err)
+		}
+		if !stable {
+			os.RemoveAll(dir)
+			lastErr = fmt.Errorf("会话库一直在写，两次复制对不上")
+			time.Sleep(time.Duration(attempt) * 150 * time.Millisecond)
+			continue
+		}
+
+		// 第二道：真的打开并遍历一遍
+		kv, keys, verr := verifySnapshot(dst)
+		if verr != nil {
+			os.RemoveAll(dir)
+			lastErr = verr
+			time.Sleep(time.Duration(attempt) * 150 * time.Millisecond)
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "[tgsearch] 会话库被其它进程占用，改用只读快照继续（%d 个键，无需关闭下载器）\n", keys)
+		return kv, func() { os.RemoveAll(dir) }, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("原因未知")
+	}
+	return nil, nil, fmt.Errorf("拿不到可用的会话库快照（最后一次: %v）", lastErr)
+}
+
+// openKV 打开会话库；被别的进程占着就退化成快照。
+func openKV(path string) (*store.KV, func(), error) {
+	// 先用短超时试锁：被占用时立刻知道，不用先干等 5 秒
+	kv, err := store.OpenKVWithTimeout(path, 250*time.Millisecond)
+	if err == nil {
+		return kv, nil, nil
+	}
+	if !isLockTimeout(err) {
+		return nil, nil, err
+	}
+	return snapshotKV(path)
+}
+
+// openClient 拉开会话库并连上 Telegram。
 func openClient(seconds int) (*telegram.Client, context.Context, context.CancelFunc, func(), error) {
 	cfg, err := appcfg.Load()
 	if err != nil {
@@ -94,7 +259,7 @@ func openClient(seconds int) (*telegram.Client, context.Context, context.CancelF
 	if err := os.MkdirAll(cfg.SessionDir(), 0o755); err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("建 session 目录失败: %w", err)
 	}
-	kv, err := store.OpenKV(cfg.SessionDir() + "/kv.db")
+	kv, cleanSnapshot, err := openKV(cfg.SessionDir() + "/kv.db")
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("打开会话存储失败: %w", err)
 	}
@@ -103,11 +268,17 @@ func openClient(seconds int) (*telegram.Client, context.Context, context.CancelF
 	if err := client.Connect(ctx); err != nil {
 		cancel()
 		_ = kv.Close()
+		if cleanSnapshot != nil {
+			cleanSnapshot()
+		}
 		return nil, nil, nil, nil, fmt.Errorf("连接 Telegram 失败: %w", err)
 	}
 	closeAll := func() {
 		cancel()
 		_ = kv.Close()
+		if cleanSnapshot != nil {
+			cleanSnapshot()
+		}
 	}
 	return client, ctx, cancel, closeAll, nil
 }

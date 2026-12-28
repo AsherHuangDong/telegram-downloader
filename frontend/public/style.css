@@ -3362,3 +3362,10 @@ body {
     background: rgba(106, 166, 255, 0.12);
     border-radius: var(--radius-sm);
 }
+
+/* 消息操作条：删除和「回复」用一条竖线隔开，避免两个按钮挨着误点 */
+.msg-action-danger {
+    margin-left: 8px;
+    padding-left: 10px;
+    border-left: 1px solid rgba(255, 120, 120, 0.28);
+}

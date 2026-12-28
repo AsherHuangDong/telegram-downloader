@@ -40,11 +40,20 @@ type KV struct {
 
 // OpenKV 打开（或创建）指定路径的 bbolt 数据库。
 func OpenKV(path string) (*KV, error) {
+	return OpenKVWithTimeout(path, 5*time.Second)
+}
+
+// OpenKVWithTimeout 同 OpenKV，但可以指定等下文件锁的时间。
+//
+// bbolt 是单写者独占锁：下载器开着的时候其它进程拿不到锁，只会在 Timeout 后报
+// "open bolt: timeout"。命令行工具（tgsearch）要判断「是不是被占用」时，
+// 用很短的 timeout 试一下即可，不必先干等 5 秒。
+func OpenKVWithTimeout(path string, timeout time.Duration) (*KV, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, errors.Wrap(err, "create dir")
 	}
 
-	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: 5 * time.Second})
+	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: timeout})
 	if err != nil {
 		return nil, errors.Wrap(err, "open bolt")
 	}
@@ -58,6 +67,34 @@ func OpenKV(path string) (*KV, error) {
 	}
 
 	return &KV{db: db, path: path}, nil
+}
+
+// Verify 只读遍历一遍整个 bucket，确认这个库真的能读出来。
+//
+// 用途：会话库被占用时我们会「复制一份再打开」，复制可能撞上原库正在写，
+// 抓到一个半截文件。这种文件有时还能打开，但读某些 key 会报错甚至 panic，
+// 所以打开之后必须真的遍历一遍才算拿到可用快照。
+func (k *KV) Verify() (int, error) {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+
+	count := 0
+	err := k.db.View(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte(BucketName))
+		if bucket == nil {
+			return errors.New("快照里没有 bucket")
+		}
+		return bucket.ForEach(func(_, v []byte) error {
+			// 复制一次，确保这一页真的读得出来
+			if len(v) > 0 {
+				buf := make([]byte, len(v))
+				copy(buf, v)
+			}
+			count++
+			return nil
+		})
+	})
+	return count, err
 }
 
 // Get 读取键值。键不存在时返回 storage.ErrNotFound。

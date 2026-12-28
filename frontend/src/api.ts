@@ -187,6 +187,9 @@ export const chats = {
             await ChatService.ListChats(offset, limit, search),
             "获取会话列表失败"
         ),
+    /** markAllRead 把所有有未读的会话标为已读（逐个会话读，服务端没有一键 API）。 */
+    markAllRead: async () =>
+        unwrap(await ChatService.MarkAllRead(), "全部标为已读失败"),
     messages: async (
         chatId: number,
         offsetId: number,

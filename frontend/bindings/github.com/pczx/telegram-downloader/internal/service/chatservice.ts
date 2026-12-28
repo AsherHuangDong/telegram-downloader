@@ -41,6 +41,13 @@ export function ListMessages(chatID: number, offsetID: number, limit: number, ki
 }
 
 /**
+ * MarkAllRead 把所有有未读的会话标记为已读；返回扫过 / 标成功 / 失败三个数。
+ */
+export function MarkAllRead(): $CancellablePromise<[telegram$0.ReadResult, $models.ErrorPayload | null]> {
+    return $Call.ByID(3380548544);
+}
+
+/**
  * OpenLink 打开正文里的一条会话链接：解析出会话与目标消息，交给界面跳过去。
  * 
  * 链接可以是 t.me/name、t.me/name/123、t.me/c/<id>/123、@name 或 tg://。
