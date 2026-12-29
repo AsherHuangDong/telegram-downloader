@@ -13,12 +13,11 @@ import {errorMessage, extIcon, formatSize, formatTime, isNearBottom} from "../ut
 const PAGE = 60;
 // ROUNDS_FIRST / ROUNDS_PAGE：一次请求最多向服务端要几批（每批 100 条原始消息）。
 //
-// 片库默认走「全部媒体」，服务端没有等价过滤器，只能一批批扫再本地筛，所以：
-//   - 第一页只要 1 批：多半 1 秒内就出结果（20 条左右），先把列表点亮；
-//   - 之后每页 2 批：后台自动续页补满，每页一两秒，边补边看。
-// 真机实测（关键词「剧」，全部已加入频道）：1 批 0.8s / 21 条，2 批 1.2s / 12~33 条，
-// 一口气要 3 批（2.2s / 59 条）反而让人干等。
-const ROUNDS_FIRST = 1;
+// 片库默认走「全部媒体」，服务端没有等价过滤器，只能一批批扫再本地筛。实测
+// （关键词「纯」，全部已加入频道）：1 批约 0.8s 只出 25 条左右，2 批约 1.1s 就能凑满
+// 一页 60 条。之前第一页只要 1 批，结果第一屏只有 25 行、还得靠后台续页补，补页
+// 又容易被「停在底部没有新的滚动事件」卡住——现在第一页也扫 2 批，一次就把屏铺满。
+const ROUNDS_FIRST = 2;
 const ROUNDS_PAGE = 2;
 const MB = 1024 * 1024;
 
@@ -430,8 +429,21 @@ export function LibraryPage({
     const reqSeq = useRef(0);
     // fillTick 每次请求结束 +1：让「后台续页」的 effect 即使这一页没添上新条目也会重新评估。
     const [fillTick, setFillTick] = useState(0);
-    // zeroGain 连续没添上新条目的页数，到 2 就停掉后台续页，免得空转。
+    // zeroGain 连续没添上新条目的页数，到 3 就停掉自动续页，免得空转。
+    // （服务端一批里可能全是已经见过的重复消息，所以按「新条目」算，不按「拿到几条」算。）
     const zeroGain = useRef(0);
+    // 已经加载过的 chatId:messageId，用来判断这一页到底添了几条新的。
+    const seenKeys = useRef<Set<string>>(new Set());
+    // 翻页游标与「有没有下一页」的镜像：滚动 / 预取回调里要读到最新值，不能等重渲染。
+    const cursorRef = useRef(0);
+    const hasMoreRef = useRef(false);
+    // inflight 挡住并发续页：滚动到底和后台预取可能同一时刻都想加一页。
+    const inflight = useRef(false);
+    // loadingRef 是 loading 的镜像：请求进行中时任何续页都不要插进来，
+    // 否则会拿着旧游标发请求、把刚搜出来的第一页顶掉。
+    const loadingRef = useRef(false);
+    // markerRef 指向列表末尾的哨兵：它在可视区附近就继续加载，见下面的 effect。
+    const markerRef = useRef<HTMLDivElement | null>(null);
 
     // 关键词防抖：输入即搜，但不停顿就不发请求。
     useEffect(() => {
@@ -481,6 +493,9 @@ export function LibraryPage({
                 setKinds({});
                 setHasMore(false);
                 setHitTotal(0);
+                hasMoreRef.current = false;
+                zeroGain.current = 0;
+                seenKeys.current = new Set();
                 return;
             }
 
@@ -489,6 +504,13 @@ export function LibraryPage({
             // 会让「图片」永远是 0，按 all 请求又会混进纯文本。
             const kindParam = "media";
 
+            // 重新搜第一页时先把「有下一页」关掉：这段时间里滚到底也不该用旧游标续页。
+            if (!append) {
+                hasMoreRef.current = false;
+                cursorRef.current = 0;
+                zeroGain.current = 0;
+            }
+            loadingRef.current = true;
             setLoading(true);
             setError("");
             try {
@@ -525,6 +547,19 @@ export function LibraryPage({
                 for (const e of loaded) {
                     counts[e.kind] = (counts[e.kind] ?? 0) + 1;
                 }
+                // 这一页真正添了几条新的：服务端翻页会返回大量已见过的重复消息，
+                // 用它决定「自动续页还要不要继续」，否则会拿重复页当有进展、空转不停。
+                let added = 0;
+                if (!append) {
+                    seenKeys.current = new Set();
+                }
+                for (const e of loaded) {
+                    const key = `${e.chatId}:${e.messageId}`;
+                    if (!seenKeys.current.has(key)) {
+                        seenKeys.current.add(key);
+                        added++;
+                    }
+                }
                 setRows((prev) => {
                     if (!append) {
                         return loaded;
@@ -532,16 +567,13 @@ export function LibraryPage({
                     const seen = new Set(prev.map((r) => `${r.chatId}:${r.messageId}`));
                     return [...prev, ...loaded.filter((r) => !seen.has(`${r.chatId}:${r.messageId}`))];
                 });
-                // 连续两页都没添上新条目就停掉后台续页，免得空转（媒体很稀的频道会遇到）。
-                if (append) {
-                    zeroGain.current = loaded.length === 0 ? zeroGain.current + 1 : 0;
-                } else {
-                    zeroGain.current = 0;
-                }
+                // 连续几页都没添上新条目就停掉自动续页（媒体很稀的频道会遇到）。
+                zeroGain.current = append && added === 0 ? zeroGain.current + 1 : 0;
                 setFillTick((n) => n + 1);
                 setTotal(page.total ?? loaded.length);
                 setHitTotal(loaded.length > 0 ? page.total ?? loaded.length : 0);
                 setKinds((prev) => (append ? mergeCounts(prev, counts) : counts));
+                hasMoreRef.current = Boolean(page.hasMore);
                 setHasMore(Boolean(page.hasMore));
                 if (global) {
                     gCursorRef.current = {
@@ -551,6 +583,7 @@ export function LibraryPage({
                         offsetId: page.nextOffsetId ?? 0,
                     };
                 } else {
+                    cursorRef.current = page.oldestId ?? 0;
                     setCursor(page.oldestId ?? 0);
                 }
             } catch (err) {
@@ -559,6 +592,7 @@ export function LibraryPage({
                 }
             } finally {
                 if (seq === reqSeq.current) {
+                    loadingRef.current = false;
                     setLoading(false);
                 }
             }
@@ -573,29 +607,57 @@ export function LibraryPage({
 
     const listRef = useRef<HTMLDivElement | null>(null);
 
-    // 滚到底部自动续页：不用再点按钮。
-    const onListScroll = (e: React.UIEvent<HTMLDivElement>) => {
-        if (!hasMore || loading) {
+    // loadMore 加一页。滚动到底、哨兵进入可视区、后台预取都走这一个入口：
+    // - inflight 挡住并发，避免同一时刻发两次请求、游标被覆盖；
+    // - 用 ref 读最新的 hasMore / cursor，不受闭包旧值影响。
+    const loadMore = useCallback(async () => {
+        if (inflight.current || loadingRef.current || !hasMoreRef.current) {
             return;
         }
-        if (isNearBottom(e.currentTarget, 240)) {
-            void runQuery(cursor, true);
+        inflight.current = true;
+        try {
+            await runQuery(cursorRef.current, true);
+        } finally {
+            inflight.current = false;
+        }
+    }, [runQuery]);
+
+    // 滚到底部自动续页（滚轮 / 拖滚动条 / 触摸都算）。
+    // 用户亲手滚到底 = 明确想再看一些：把「连续空页」计数清零，让链条重新启动
+    // （自动续页因连续 3 页没有新条目停下后，用户再滚一次仍然有效）。
+    const onListScroll = (e: React.UIEvent<HTMLDivElement>) => {
+        if (isNearBottom(e.currentTarget, 320)) {
+            zeroGain.current = 0;
+            void loadMore();
         }
     };
 
-    // 两段式加载：第一页只要 1 批（快），落盘后后台自动续页补到一屏的量，
-    // 不用用户先滚动、也不用为了凑满 60 条媒体干等好几秒。
+    // 哨兵在可视区附近就继续加载，并且「加载完还没离开可视区就接着加载下一页」。
+    //
+    // 之前只靠 scroll 事件：请求回来若没把列表撑高（服务端返回的很多是已经见过的
+    // 重复消息，或被类型 / 大小筛选挡掉），用户还停在原地、不会再产生 scroll 事件，
+    // 只能再上拉几次才碰巧触发——这就是「反复上拉才继续加载」的根因。
+    // 现在改成「只要底部的哨兵还看得见，就自动补下一页」，直到：
+    //   - 没有下一页（hasMore=false），或
+    //   - 连续 3 页都没添上新条目（zeroGain，媒体很稀 / 一直在重复时停下来）。
     useEffect(() => {
-        if (loading || !hasMore || zeroGain.current >= 2) {
+        if (loading || !hasMore || zeroGain.current >= 3) {
             return;
         }
         const el = listRef.current;
-        const shortList = rows.length < PAGE;
-        const notFilled = el ? el.scrollHeight <= el.clientHeight + 40 : false;
-        if (shortList || notFilled) {
-            void runQuery(cursor, true);
+        const marker = markerRef.current;
+        if (!el || !marker) {
+            return;
         }
-    }, [rows.length, loading, hasMore, cursor, fillTick, runQuery]);
+        const listBottom = el.getBoundingClientRect().bottom;
+        const markerTop = marker.getBoundingClientRect().top;
+        const shortList = rows.length < PAGE;
+        const notFilled = el.scrollHeight <= el.clientHeight + 40;
+        const markerNear = markerTop <= listBottom + 320;
+        if (shortList || notFilled || markerNear) {
+            void loadMore();
+        }
+    }, [rows.length, loading, hasMore, cursor, fillTick, loadMore]);
 
     /** 核对本地文件：把「历史说下完了、文件却没了」的记录标出来。 */
     const verifyFiles = async () => {
@@ -1026,13 +1088,13 @@ export function LibraryPage({
                     );
                 })}
 
-                {shown.length > 0 && (
-                    <div className="library-more">
+                {(shown.length > 0 || hasMore || loading) && (
+                    <div className="library-more" ref={markerRef}>
                         {loading ? (
                             <span className="muted">加载中…</span>
                         ) : hasMore ? (
                             <span className="muted">
-                                向下滚动自动加载（已显示 {shown.length} / {total > 0 ? total : "更多"}）
+                                继续向下滚动自动加载（已显示 {shown.length} / {total > 0 ? total : "更多"}）
                             </span>
                         ) : (
                             <span className="muted">

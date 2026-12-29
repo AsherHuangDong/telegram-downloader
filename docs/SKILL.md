@@ -21,7 +21,7 @@ Windows 桌面客户端，给 `tdl` 补一个微信式的单窗口界面：登�
 | Node | `C:\Program Files\nodejs` | 任意 **Node 20+**，PATH 里能 `npx` 即可 |
 | 数据目录 | `%APPDATA%\TelegramDownloader` | 环境变量 `TD_GUI_DATA_DIR`（`session\kv.db` bbolt、`history.db` SQLite、`localapi.json`、`localapi.log`） |
 | 下载目录 | `%USERPROFILE%\Downloads\Telegram Desktop` | 设置页「下载目录」，或 `TD_GUI_DOWNLOAD_DIR` |
-| 成品 | `$REPO\bin\telegram-downloader.exe` | `wails3 task build` / `scripts\build.ps1` 产出；版本号只在 `internal/version/version.go` 维护，与 git tag / Release 对齐（当前 `v0.2.1`） |
+| 成品 | `$REPO\bin\telegram-downloader.exe` | `wails3 task build` / `scripts\build.ps1` 产出；版本号只在 `internal/version/version.go` 维护，与 git tag / Release 对齐（当前 `v0.2.2`） |
 | 对照工具（可选） | `C:\tdl\tdl.exe`（tdl v0.20.4） | 任意 tdl 二进制；没有就不做速度对照，不影响主流程 |
 
 对外文档是 `README.md`（三种跑法）。`.ps1` 必须存成 **UTF-8 with BOM**，否则 PowerShell 5.1 按 GBK 读会把中文写坏。
@@ -84,6 +84,8 @@ go test ./internal/download/ ./internal/store/ ./internal/telegram/ ./internal/l
 - **速度与进度单一来源**：一个任务一行、一条进度条，速度用真实回调算，不要两套数字打架。
 - **命名**：有真实文件名用原名 → 否则文案首行 → 再否则 `video_<msgID>`；**禁止日期命名**。重下同名文件先清无主 0 字节 `.tmp`，避免被逼成 `xxx (1).mp4`。
 - **失败重试原地进行**：不新建任务卡；「全部继续」= 继续所有未完成的（含失败）。
+- **列表续页不能只靠 `scroll` 事件**：用户贴着底部、这页又没把列表撑高时，`scrollTop` 不变、浏览器不再发 scroll 事件，会卡成「人在底部却没人触发加载」。做法是盯列表末尾的哨兵（`markerRef`，在可视区 320px 内就续页），滚动只是补充触发；续页统一走 `loadMore()`，用 `inflight`/`loadingRef` 挡并发、`hasMoreRef`/`cursorRef` 给最新游标。刹车口径按「本页新增条目数」（`seenKeys` 去重），连续 3 页 0 新增才停，用户再滚一次清零重来。
+- **片库第一页扫 2 批服务端结果**（`ROUNDS_FIRST=2`）：`media` 过滤器服务端没有等价物，只能扫 100 条原始消息再本地筛，1 批只出 25 条左右、2 批约 1.1s 能凑满一页 60 条。
 - `session\kv.db`、`history.db` 绝不进版本库（`.gitignore` 已挡 `*.db`、`session/`）。
 
 ## 会话库互斥与两条查询路径（Phase51 起）
