@@ -6,6 +6,8 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from "react";
 import {chats, history, player} from "../api";
 import type {ItemSpec, MsgEntry, SearchHit} from "../api";
+import {MediaViewer} from "../components/MediaViewer";
+import type {ViewerItem} from "../components/MediaViewer";
 import {errorMessage, extIcon, formatSize, formatTime, isNearBottom} from "../utils";
 
 const PAGE = 60;
@@ -284,14 +286,20 @@ function LibRow({
     isSel,
     inAlbum,
     onToggle,
+    onView,
 }: {
     entry: MsgEntry;
     isSel: boolean;
     /** 是否是相册展开出来的成员行（缩进、不再重复「相册」徽标）。 */
     inAlbum: boolean;
     onToggle: (entry: MsgEntry) => void;
+    /** 点「播放 / 预览」：不下载，直接在浮层里看。 */
+    onView: (entry: MsgEntry) => void;
 }) {
     const dur = durationText(entry.duration);
+    // 能不能看：视频 / 音频能播，图片能放大；纯文件只能下载。
+    const viewable =
+        entry.kind === "video" || entry.kind === "audio" || entry.kind === "photo";
     return (
         <div
             className={
@@ -305,7 +313,19 @@ function LibRow({
             <label className="library-check" onClick={(e) => e.stopPropagation()}>
                 <input type="checkbox" checked={isSel} onChange={() => onToggle(entry)} />
             </label>
-            <LibThumb entry={entry} />
+            <div
+                className={viewable ? "library-thumb-hit" : undefined}
+                onClick={(e) => {
+                    if (!viewable) {
+                        return;
+                    }
+                    e.stopPropagation();
+                    onView(entry);
+                }}
+                title={viewable ? "点这里直接看，不用先下载" : undefined}
+            >
+                <LibThumb entry={entry} />
+            </div>
             <div className="library-main">
                 <div className="library-name">{entry.name}</div>
                 <div className="library-meta muted">
@@ -345,6 +365,22 @@ function LibRow({
                 </div>
                 {entry.caption && <div className="library-caption">{entry.caption}</div>}
             </div>
+            {viewable && (
+                <button
+                    className="btn btn-ghost btn-xs library-view-btn"
+                    onClick={(e) => {
+                        e.stopPropagation();
+                        onView(entry);
+                    }}
+                    title={
+                        entry.kind === "photo"
+                            ? "看原图，可放大拖动"
+                            : "边下边播，不用先下载到磁盘"
+                    }
+                >
+                    {entry.kind === "photo" ? "预览" : "播放"}
+                </button>
+            )}
             <span className="library-kind">{kindLabel(entry.kind)}</span>
         </div>
     );
@@ -388,6 +424,8 @@ export function LibraryPage({
     const [verifying, setVerifying] = useState(false);
     // 服务端报告的总命中数（拿不到可能是 0）。
     const [hitTotal, setHitTotal] = useState(0);
+    // 预览 / 播放浮层：指向 shown 里的下标，-1 表示没开。
+    const [viewerIndex, setViewerIndex] = useState(-1);
 
     const reqSeq = useRef(0);
     // fillTick 每次请求结束 +1：让「后台续页」的 effect 即使这一页没添上新条目也会重新评估。
@@ -635,6 +673,64 @@ export function LibraryPage({
     );
     const allVisibleSelected = shown.length > 0 && shown.every((r) => selected[`${r.chatId}:${r.messageId}`]);
 
+    // 预览浮层的数据：当前列表顺序，翻「上一个 / 下一个」跟列表一致。
+    const viewerItems = useMemo<ViewerItem[]>(
+        () =>
+            shown.map((e) => ({
+                chatId: e.chatId,
+                messageId: e.messageId,
+                name: e.name,
+                size: e.size,
+                kind: e.kind,
+            })),
+        [shown]
+    );
+
+    // openView 点「播放 / 预览」：不下载、不离开片库，直接开浮层。
+    const openView = useCallback(
+        (entry: MsgEntry) => {
+            const idx = shown.findIndex(
+                (e) => e.chatId === entry.chatId && e.messageId === entry.messageId
+            );
+            if (idx >= 0) {
+                setViewerIndex(idx);
+            }
+        },
+        [shown]
+    );
+
+    // downloadFromViewer 浮层里的「下载」：单条入队，落到默认目录。
+    const downloadFromViewer = useCallback(
+        async (item: ViewerItem) => {
+            const entry = shown.find(
+                (e) => e.chatId === item.chatId && e.messageId === item.messageId
+            );
+            if (!entry) {
+                return;
+            }
+            if (!defaultDir) {
+                setError("还没有设置下载目录，先去「设置」里选一个");
+                return;
+            }
+            try {
+                await onStartDownload(defaultDir, [
+                    {
+                        chatId: entry.chatId,
+                        chatName: entry.chatTitle,
+                        messageId: entry.messageId,
+                        docId: entry.documentId,
+                        originalName: entry.name,
+                        customName: "",
+                        caption: entry.caption,
+                    },
+                ]);
+            } catch (err) {
+                setError(errorMessage(err));
+            }
+        },
+        [shown, defaultDir, onStartDownload]
+    );
+
     const toggleAllVisible = () => {
         if (allVisibleSelected) {
             setSelected((prev) => {
@@ -836,6 +932,7 @@ export function LibraryPage({
                                 isSel={Boolean(selected[key])}
                                 inAlbum={false}
                                 onToggle={toggle}
+                                onView={openView}
                             />
                         );
                     }
@@ -866,7 +963,16 @@ export function LibraryPage({
                                         onChange={() => toggleMany(group.members, !allOn)}
                                     />
                                 </label>
-                                <LibThumb entry={first} />
+                                <div
+                                    className="library-thumb-hit"
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        openView(first);
+                                    }}
+                                    title="点这里看这一组的第一项"
+                                >
+                                    <LibThumb entry={first} />
+                                </div>
                                 <div className="library-main">
                                     <div className="library-name">
                                         相册 {group.members.length} 项
@@ -913,6 +1019,7 @@ export function LibraryPage({
                                         )}
                                         inAlbum
                                         onToggle={toggle}
+                                        onView={openView}
                                     />
                                 ))}
                         </div>
@@ -973,6 +1080,16 @@ export function LibraryPage({
                     </button>
                 </div>
             </div>
+
+            {viewerIndex >= 0 && viewerItems.length > 0 && (
+                <MediaViewer
+                    items={viewerItems}
+                    index={Math.min(viewerIndex, viewerItems.length - 1)}
+                    onIndex={setViewerIndex}
+                    onClose={() => setViewerIndex(-1)}
+                    onDownload={(item) => void downloadFromViewer(item)}
+                />
+            )}
         </div>
     );
 }

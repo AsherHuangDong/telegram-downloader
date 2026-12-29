@@ -21,7 +21,7 @@ Windows 桌面客户端，给 `tdl` 补一个微信式的单窗口界面：登�
 | Node | `C:\Program Files\nodejs` | 任意 **Node 20+**，PATH 里能 `npx` 即可 |
 | 数据目录 | `%APPDATA%\TelegramDownloader` | 环境变量 `TD_GUI_DATA_DIR`（`session\kv.db` bbolt、`history.db` SQLite、`localapi.json`、`localapi.log`） |
 | 下载目录 | `%USERPROFILE%\Downloads\Telegram Desktop` | 设置页「下载目录」，或 `TD_GUI_DOWNLOAD_DIR` |
-| 成品 | `$REPO\bin\telegram-downloader.exe` | `wails3 task build` / `scripts\build.ps1` 产出；版本号只在 `internal/version/version.go` 维护，与 git tag / Release 对齐（当前 `v0.2.0`） |
+| 成品 | `$REPO\bin\telegram-downloader.exe` | `wails3 task build` / `scripts\build.ps1` 产出；版本号只在 `internal/version/version.go` 维护，与 git tag / Release 对齐（当前 `v0.2.1`） |
 | 对照工具（可选） | `C:\tdl\tdl.exe`（tdl v0.20.4） | 任意 tdl 二进制；没有就不做速度对照，不影响主流程 |
 
 对外文档是 `README.md`（三种跑法）。`.ps1` 必须存成 **UTF-8 with BOM**，否则 PowerShell 5.1 按 GBK 读会把中文写坏。
@@ -36,7 +36,8 @@ Windows 桌面客户端，给 `tdl` 补一个微信式的单窗口界面：登�
 4. **按链接下载**：链接与导出页 → 粘贴 `t.me/name/123`、`t.me/c/<id>/123`（支持 `?thread=` / `?comment=`，整段聊天记录粘进去会自动挑出链接）→ 预览 → 勾选 → 下载；可开「整组下载相册」。
 5. **从 JSON 下载**：同页 JSON 分页，导入官方客户端导出或本应用导出的 JSON。
 6. **暂停/继续**：任务页「全部暂停」「全部继续」；单任务有暂停/继续/取消。重启后未完成任务自动还原成「已暂停」卡，点继续接着下。
-7. **确认真的下好了**：看下载目录里有没有最终文件（`.tmp` 表示未完成），再看历史页或 `history.db`（读法与排障配方见 [skill/build-and-verify.md](skill/build-and-verify.md)）。
+7. **片库直接看**：片库页搜到的媒体不用先下载——视频/音频点行内「播放」或缩略图，浮层里边下边播（有 alt 清晰度可切）；图片点「预览」看原图，可滚轮缩放、双击放大、拖动、Esc 关闭；浮层头「‹ 上一个 / 下一个 ›」沿当前列表顺序翻。纯文件（zip/pdf/mkv 等）只给「下载」。这条链路走 `PlayerService.Open(chatID, messageID)`（`internal/service/player.go`），前端浮层在 `frontend/src/components/MediaViewer.tsx`。
+8. **确认真的下好了**：看下载目录里有没有最终文件（`.tmp` 表示未完成），再看历史页或 `history.db`（读法与排障配方见 [skill/build-and-verify.md](skill/build-and-verify.md)）。
 
 > 桌面 GUI 自动化在本机历史上不可用（`listApps`/`listWindows` 超时、主桌面授权超时）。需要点击的步骤交给用户；Agent 负责构建、数据层验证、日志与库分析。
 

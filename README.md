@@ -4,7 +4,7 @@
 
 技术栈是 [Wails v3](https://v3.wails.io/) + React/TypeScript + Go，下载内核用 [`github.com/iyear/tdl/core`](https://github.com/iyear/tdl)，定位是「给 tdl 补一个微信式的单窗口界面，并且能被脚本调用」。
 
-当前版本：**v0.2.0**（见 [Releases](https://github.com/AsherHuangDong/telegram-downloader/releases)）。
+当前版本：**v0.2.1**（见 [Releases](https://github.com/AsherHuangDong/telegram-downloader/releases)）。
 
 ## 能做什么
 
@@ -16,7 +16,7 @@
   - 断点续传：每个文件开工即落库，进程被杀/崩溃后重启会还原成「已暂停」卡，点「全部继续」接着下。
   - 暂停 / 继续 / 全部暂停 / 全部继续 / 失败原地重试；任务卡一行显示实时速度与剩余时间。
   - 命名：有原名用原名，否则用文案首行，再否则 `video_<消息ID>`；支持模板、查找替换、批量改名（含「剧名1-2 → 剧名 第1-2集」这种区间整理）。
-- **片库与治理**：本地可查的频道索引、内容寻址去重（秒传）、重复/孤儿文件体检、定时巡检提醒。
+- **片库与治理**：本地可查的频道索引、内容寻址去重（秒传）、重复/孤儿文件体检、定时巡检提醒。片库的搜索结果**不用先下载就能看**：视频 / 音频点「播放」直接起播（边下边看，可切清晰度），图片点「预览」看原图（可缩放拖动），点缩略图同样能打开；浮层里可以 ‹ 上一个 / 下一个 › 顺着列表翻。
 - **其它**：消息导出 JSON、转发/上传、删除消息（带确认）、会话订阅与规则自动入队、本地 HTTP 服务给外部播放器取片、内置播放器。
 - **给脚本用的只读接口**：设置里可开启「本机只读查询接口」，命令行工具 `tgsearch` 就能直接问下载器要搜索结果，不必复制会话库（详见下文）。
 
@@ -238,5 +238,5 @@ wails3 task build                                          # 打包 exe
 
 ## 版本与许可
 
-- 版本：`v0.2.0`（`internal/version/version.go` 与 git tag 同步维护）。
+- 版本：`v0.2.1`（`internal/version/version.go` 与 git tag 同步维护）。
 - 许可：[AGPL-3.0](LICENSE)。第三方组件与许可见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
