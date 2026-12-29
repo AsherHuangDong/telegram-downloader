@@ -191,6 +191,71 @@ func TestBatchAndDescFile(t *testing.T) {
 	}
 }
 
+// countingSearcher 记一下有没有去解析频道：全局搜索不该解析任何具体会话。
+type countingSearcher struct {
+	stubSearcher
+	resolveCalls int
+}
+
+func (c *countingSearcher) ResolveChatRef(ctx context.Context, ref string) (telegram.Chat, error) {
+	c.resolveCalls++
+	return c.stubSearcher.ResolveChatRef(ctx, ref)
+}
+
+// TestSearchGlobalWhenChatEmpty 覆盖「不指定频道」：chat 留空或给 "0" 时
+// 走全局搜索，payload 顶层 chatId=0、chatTitle=全部会话，且每条命中自带会话。
+func TestSearchGlobalWhenChatEmpty(t *testing.T) {
+	dir := t.TempDir()
+	searcher := &countingSearcher{}
+	s := New(searcher, dir, "test")
+	if _, err := s.Start(); err != nil {
+		t.Fatalf("启动失败: %v", err)
+	}
+	t.Cleanup(s.Stop)
+	url := "http://127.0.0.1:" + itoa(s.Status().Port) + "/v1/search"
+
+	for _, chat := range []string{"", "  ", "0"} {
+		code, body := do(t, http.MethodPost, url, s.token, map[string]any{
+			"chat": chat, "q": "剧名", "kind": "media", "limit": 10,
+		})
+		if code != http.StatusOK {
+			t.Fatalf("chat=%q 应该 200，实际 %d: %s", chat, code, body)
+		}
+		var payload struct {
+			ChatID    int64  `json:"chatId"`
+			ChatTitle string `json:"chatTitle"`
+			Hits      []struct {
+				ChatID       int64  `json:"chatId"`
+				ChatTitle    string `json:"chatTitle"`
+				ChatUsername string `json:"chatUsername"`
+			} `json:"hits"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatalf("返回解析失败: %v", err)
+		}
+		if payload.ChatID != 0 || payload.ChatTitle != "全部会话" {
+			t.Fatalf("chat=%q 顶层应是全局：%s", chat, body)
+		}
+		if len(payload.Hits) != 1 || payload.Hits[0].ChatID != 42 ||
+			payload.Hits[0].ChatTitle != "stub 频道" {
+			t.Fatalf("chat=%q 每条命中应自带会话：%s", chat, body)
+		}
+	}
+	if searcher.resolveCalls != 0 {
+		t.Fatalf("全局搜索不该解析具体频道，实际解析 %d 次", searcher.resolveCalls)
+	}
+
+	// 填了频道仍要解析、仍要回该频道的 ID：老行为不能坏
+	if code, body := do(t, http.MethodPost, url, s.token, map[string]any{
+		"chat": "t.me/stub", "q": "剧名", "kind": "media", "limit": 10,
+	}); code != http.StatusOK {
+		t.Fatalf("单频道搜索应该 200，实际 %d: %s", code, body)
+	}
+	if searcher.resolveCalls != 1 {
+		t.Fatalf("单频道搜索应解析一次频道，实际 %d 次", searcher.resolveCalls)
+	}
+}
+
 // itoa 避开 strconv 只为让测试文件少一个 import。
 func itoa(v int) string {
 	if v == 0 {

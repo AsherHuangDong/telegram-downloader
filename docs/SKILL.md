@@ -131,8 +131,9 @@ go test ./internal/download/ ./internal/store/ ./internal/telegram/ ./internal/l
 | `-batch` | 批量请求 JSON（`[{"chat","q","kind","limit"}]`），走批量模式 |
 | `-jobs` | 批量并发 1–5（进程内并发；**不要**并起多个进程抢 bbolt） |
 | `-direct` | `auto`（默认）/ `on` / `off` |
+| `-global` | 不指定会话：在账号能访问的全部会话里搜（`messages.searchGlobal`）。`-chat` 留空或给 `0` 也等价于此 |
 
-限制：批量模式服务端单次最多 50 条（tgsearch 会自动分片拼接）；结果里 `kind` 原样回填，`media` 是本地筛（服务端只有 photo/document 过滤器）；下载器没开接口时自动回落快照，每次多约 1 秒。
+限制：批量模式服务端单次最多 50 条（tgsearch 会自动分片拼接）；结果里 `kind` 原样回填，`media` 是本地筛（服务端只有 photo/document 过滤器）；下载器没开接口时自动回落快照，每次多约 1 秒。**全局搜索**（`-global` / 空 `-chat`）时顶层 `chatId=0`、`chatTitle=全部会话`，`hits[]` 每条都带 `chatId/chatTitle/chatUsername/chatKind`，调用方按会话分桶自己挑；实测全局配 `-kind document` 服务器不给结果（`scanned=0`），跨会话搜一律用默认 `all` 或 `media`。
 
 ## 参考文档
 

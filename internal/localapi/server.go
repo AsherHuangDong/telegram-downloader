@@ -338,6 +338,12 @@ type outHit struct {
 	Date    int        `json:"date"`
 	Grouped int        `json:"groupedId"`
 	Album   []outMedia `json:"album"`
+	// 跨会话（全局）搜索时，每条命中自带它所在的会话：调用方要按会话分派下载。
+	// 单会话搜索也照填，形状保持一致。
+	ChatID       int64  `json:"chatId,omitempty"`
+	ChatTitle    string `json:"chatTitle,omitempty"`
+	ChatUsername string `json:"chatUsername,omitempty"`
+	ChatKind     string `json:"chatKind,omitempty"`
 }
 
 func mediaOf(m telegram.Message) outMedia {
@@ -356,13 +362,24 @@ func mediaOf(m telegram.Message) outMedia {
 
 // searchPayload 与 tgsearch 的输出保持**字段完全一致**：
 // 追更脚本只认这一份 JSON，两边形状一旦漂移就会解析失败。
+//
+// chat 留空（或给 "0"）表示**不指定频道**：走 messages.searchGlobal，
+// 在账号能访问的全部会话里搜，每条命中自带 chatId/chatTitle/chatUsername，
+// 由调用方决定用哪个会话。
 func (s *Server) searchPayload(ctx context.Context, req searchReq) (map[string]any, error) {
-	ref, err := s.searcher.ResolveChatRef(ctx, req.Chat)
-	if err != nil {
-		return nil, fmt.Errorf("解析频道失败: %w", err)
+	chatRef := strings.TrimSpace(req.Chat)
+	global := chatRef == "" || chatRef == "0"
+	chatID := int64(0)
+	chatTitle := "全部会话"
+	if !global {
+		ref, err := s.searcher.ResolveChatRef(ctx, req.Chat)
+		if err != nil {
+			return nil, fmt.Errorf("解析频道失败: %w", err)
+		}
+		chatID, chatTitle = ref.ID, ref.Title
 	}
 	page, err := s.searcher.SearchMessages(ctx, telegram.SearchQuery{
-		ChatID: ref.ID,
+		ChatID: chatID,
 		Query:  req.Query,
 		Kind:   req.Kind,
 		Limit:  req.Limit,
@@ -380,16 +397,20 @@ func (s *Server) searchPayload(ctx context.Context, req searchReq) (map[string]a
 			album = append(album, mediaOf(h.Message))
 		}
 		hits = append(hits, outHit{
-			ID:      h.Message.ID,
-			Text:    h.Message.Text,
-			Date:    h.Message.Date,
-			Grouped: h.Message.GroupedID,
-			Album:   album,
+			ID:           h.Message.ID,
+			Text:         h.Message.Text,
+			Date:         h.Message.Date,
+			Grouped:      h.Message.GroupedID,
+			Album:        album,
+			ChatID:       h.ChatID,
+			ChatTitle:    h.ChatName,
+			ChatUsername: h.ChatUsername,
+			ChatKind:     h.ChatKind,
 		})
 	}
 	return map[string]any{
-		"chatId":    ref.ID,
-		"chatTitle": ref.Title,
+		"chatId":    chatID,
+		"chatTitle": chatTitle,
 		"query":     req.Query,
 		"kind":      req.Kind,
 		"total":     page.Total,

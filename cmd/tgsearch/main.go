@@ -57,6 +57,19 @@ type outHit struct {
 	Date    int        `json:"date"`
 	Grouped int        `json:"groupedId"`
 	Album   []outMedia `json:"album"`
+	// 命中所属会话。`-global`（跨会话）搜索时调用方要靠它决定从哪个会话下载；
+	// 单会话搜索也照填，形状保持一致。
+	ChatID       int64  `json:"chatId,omitempty"`
+	ChatTitle    string `json:"chatTitle,omitempty"`
+	ChatUsername string `json:"chatUsername,omitempty"`
+	ChatKind     string `json:"chatKind,omitempty"`
+}
+
+// isGlobalChat 判断这次是不是「不指定会话，跨全部会话搜」。
+// 空串与 "0" 都算；追更清单里没填频道的条目就是这么问的。
+func isGlobalChat(ref string) bool {
+	s := strings.TrimSpace(ref)
+	return s == "" || s == "0"
 }
 
 // batchReq 是批量模式下的一条请求。
@@ -172,11 +185,14 @@ func verifySnapshot(dst string) (*store.KV, int, error) {
 // 原库一个字节都不动，下载器不受影响，追更也能继续跑。
 //
 // 一致性：直接拷 bbolt 文件不是事务级快照，理论上有两种残缺：
-//   1. 拷到一半原库正在提交，meta 页指向还没落盘的页 → 打开就报错；
-//   2. 文件结构完整但读某些 key 时才炸 → 打开能过，用的时候才崩。
+//  1. 拷到一半原库正在提交，meta 页指向还没落盘的页 → 打开就报错；
+//  2. 文件结构完整但读某些 key 时才炸 → 打开能过，用的时候才崩。
+//
 // 所以这里做两道校验，任何一道不过就重拷：
-//   · 间隔 120ms 连拷两次，两次 SHA-256 必须完全一致（说明这一瞬间库没在写）；
-//   · 打开副本后遍历全部 key（`KV.Verify`），真要读不出来就判不合格。
+//
+//	· 间隔 120ms 连拷两次，两次 SHA-256 必须完全一致（说明这一瞬间库没在写）；
+//	· 打开副本后遍历全部 key（`KV.Verify`），真要读不出来就判不合格。
+//
 // 最多试 4 轮，仍拿不到就照实报错，绝不把坏副本当成功。
 func snapshotKV(path string) (*store.KV, func(), error) {
 	var lastErr error
@@ -322,13 +338,18 @@ func run(chatRef, query, kind string, limit, seconds int, outPath string) error 
 	defer closeAll()
 	defer cancel()
 
-	ref, err := client.ResolveChatRef(ctx, chatRef)
-	if err != nil {
-		return fmt.Errorf("解析频道失败: %w", err)
+	global := isGlobalChat(chatRef)
+	chatID, chatTitle := int64(0), "全部会话"
+	if !global {
+		ref, err := client.ResolveChatRef(ctx, chatRef)
+		if err != nil {
+			return fmt.Errorf("解析频道失败: %w", err)
+		}
+		chatID, chatTitle = ref.ID, ref.Title
 	}
 
 	page, err := client.SearchMessages(ctx, telegram.SearchQuery{
-		ChatID: ref.ID,
+		ChatID: chatID,
 		Query:  query,
 		Kind:   kind,
 		Limit:  limit,
@@ -347,17 +368,21 @@ func run(chatRef, query, kind string, limit, seconds int, outPath string) error 
 			album = append(album, mediaOf(h.Message))
 		}
 		hits = append(hits, outHit{
-			ID:      h.Message.ID,
-			Text:    h.Message.Text,
-			Date:    h.Message.Date,
-			Grouped: h.Message.GroupedID,
-			Album:   album,
+			ID:           h.Message.ID,
+			Text:         h.Message.Text,
+			Date:         h.Message.Date,
+			Grouped:      h.Message.GroupedID,
+			Album:        album,
+			ChatID:       h.ChatID,
+			ChatTitle:    h.ChatName,
+			ChatUsername: h.ChatUsername,
+			ChatKind:     h.ChatKind,
 		})
 	}
 
 	payload := map[string]any{
-		"chatId":    ref.ID,
-		"chatTitle": ref.Title,
+		"chatId":    chatID,
+		"chatTitle": chatTitle,
 		"query":     query,
 		"kind":      kind,
 		"total":     page.Total,
@@ -376,7 +401,7 @@ func run(chatRef, query, kind string, limit, seconds int, outPath string) error 
 	if err := os.WriteFile(outPath, body, 0o644); err != nil {
 		return fmt.Errorf("写结果失败: %w", err)
 	}
-	fmt.Printf("[tgsearch] %s | 命中 %d 条 | -> %s\n", ref.Title, len(hits), outPath)
+	fmt.Printf("[tgsearch] %s | 命中 %d 条 | -> %s\n", chatTitle, len(hits), outPath)
 	return nil
 }
 
@@ -469,21 +494,29 @@ func runBatch(reqPath string, jobs, defaultLimit, seconds int, outPath string) e
 				limit = defaultLimit
 			}
 
-			// 同一个频道只解析一次（解析要发请求，重复解析纯属浪费）
+			// 同一个频道只解析一次（解析要发请求，重复解析纯属浪费）；
+			// chat 留空 = 跨全部会话搜，不需要解析。
 			mu.Lock()
 			ref, ok := refs[req.Chat]
 			mu.Unlock()
 			if !ok {
-				got, err := client.ResolveChatRef(ctx, req.Chat)
-				if err != nil {
-					res.Error = fmt.Sprintf("解析频道失败: %v", err)
-					out[idx] = res
-					return
+				if isGlobalChat(req.Chat) {
+					ref = struct {
+						id    int64
+						title string
+					}{id: 0, title: "全部会话"}
+				} else {
+					got, err := client.ResolveChatRef(ctx, req.Chat)
+					if err != nil {
+						res.Error = fmt.Sprintf("解析频道失败: %v", err)
+						out[idx] = res
+						return
+					}
+					ref = struct {
+						id    int64
+						title string
+					}{id: got.ID, title: got.Title}
 				}
-				ref = struct {
-					id    int64
-					title string
-				}{id: got.ID, title: got.Title}
 				mu.Lock()
 				refs[req.Chat] = ref
 				mu.Unlock()
@@ -511,11 +544,15 @@ func runBatch(reqPath string, jobs, defaultLimit, seconds int, outPath string) e
 					album = append(album, mediaOf(h.Message))
 				}
 				hits = append(hits, outHit{
-					ID:      h.Message.ID,
-					Text:    h.Message.Text,
-					Date:    h.Message.Date,
-					Grouped: h.Message.GroupedID,
-					Album:   album,
+					ID:           h.Message.ID,
+					Text:         h.Message.Text,
+					Date:         h.Message.Date,
+					Grouped:      h.Message.GroupedID,
+					Album:        album,
+					ChatID:       h.ChatID,
+					ChatTitle:    h.ChatName,
+					ChatUsername: h.ChatUsername,
+					ChatKind:     h.ChatKind,
 				})
 			}
 
@@ -566,6 +603,7 @@ func main() {
 	batch := flag.String("batch", "", "批量请求 JSON 路径（[{\"chat\":..,\"q\":..}]），给了就走批量模式")
 	jobs := flag.Int("jobs", 2, "批量模式下同时搜几条（1-5）")
 	direct := flag.String("direct", "auto", "直连下载器的只读接口：auto（能连就连，失败回落本地）/ on（必须直连）/ off（始终本地）")
+	global := flag.Bool("global", false, "不指定会话：在账号能访问的全部会话里搜（messages.searchGlobal），每条命中自带 chatId/chatTitle")
 	flag.Parse()
 	directMode = *direct
 
@@ -576,9 +614,10 @@ func main() {
 		}
 		return
 	}
-	if *chat == "" {
-		fmt.Fprintln(os.Stderr, "[tgsearch] 必须给 -chat（或用 -batch）")
-		os.Exit(2)
+	if *chat == "" && !*global {
+		// 没给 -chat 也没给 -global：以前直接报错退出。现在改成跨会话搜，
+		// 因为追更清单允许「不填频道」，但必须提示一句，免得用户以为是单频道结果。
+		fmt.Fprintln(os.Stderr, "[tgsearch] 没给 -chat，按 -global 处理：在全部会话里搜")
 	}
 	if err := run(*chat, *query, *kind, *limit, *seconds, *out); err != nil {
 		fmt.Fprintln(os.Stderr, "[tgsearch] 失败:", err)
