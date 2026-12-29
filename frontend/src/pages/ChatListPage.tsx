@@ -143,17 +143,21 @@ export function ChatListPage({
     // ---- 消息命中（全局搜索） ----
     const [activeKeyword, setActiveKeyword] = useState("");
     const [hits, setHits] = useState<SearchHit[]>([]);
-    const [cursor, setCursor] = useState({
-        offsetRate: 0,
-        offsetPeerId: 0,
-        offsetPeerKind: "",
-        offsetId: 0,
-    });
+    // 翻页游标放 ref（下面 cursorRef）：滚动续页要靠它拿到「最新」值，
+    // 用 state 在连续 scroll 事件里会读到上一轮渲染的旧游标。
     const [hitsHasMore, setHitsHasMore] = useState(false);
     const [hitsLoading, setHitsLoading] = useState(false);
     const [scanned, setScanned] = useState(0);
     const [searchTotal, setSearchTotal] = useState(0);
     const hitsBusy = useRef(false);
+    // 续页守卫：游标、还有没有下一页、已经见过的命中、连续空转页数、列表容器。
+    // 服务端翻页游标是「包含式」的（下一页会再返回上一页最后一条），加上滚动
+    // 事件会连着触发，不按 key 去重就会「一直刷同一批」。
+    const hasMoreRef = useRef(false);
+    const cursorRef = useRef({offsetRate: 0, offsetPeerId: 0, offsetPeerKind: "", offsetId: 0});
+    const hitsSeen = useRef<Set<string>>(new Set());
+    const zeroGain = useRef(0);
+    const listRef = useRef<HTMLDivElement | null>(null);
 
     // 底部选项：排序、过滤、勾选、最近搜索。
     const [sortNewest, setSortNewest] = useState(true);
@@ -212,7 +216,15 @@ export function ChatListPage({
         setLoading(true);
         try {
             const list = (await chats.list(nextOffset, PAGE_SIZE, query)) ?? [];
-            setItems((prev) => (append ? [...prev, ...list] : list));
+            // 会话这边同样按 type-id 去重：滚动会连着触发，offset 又在 state 里，
+            // 同一页被追加两次时列表里就会出现重复的会话行。
+            setItems((prev) => {
+                if (!append) {
+                    return list;
+                }
+                const seen = new Set(prev.map((c) => `${c.type}-${c.id}`));
+                return [...prev, ...list.filter((c) => !seen.has(`${c.type}-${c.id}`))];
+            });
             setOffset(nextOffset + list.length);
             setHasMore(list.length === PAGE_SIZE);
         } catch (err) {
@@ -248,14 +260,34 @@ export function ChatListPage({
             // 最后一参 true = 不补相册：一次 RPC 就回来，和官方客户端一样快。
             const page = await chats.searchGlobal(query, "all", SEARCH_PAGE, next, true);
             const list = page?.hits ?? [];
-            setHits((prev) => (append ? [...prev, ...list] : list));
-            setCursor({
+            // 按 chatId-messageId 去重：翻页边界重复、滚动重复触发都会给出同一批，
+            // 不去重就是「一直刷重复的数据」。
+            if (!append) {
+                hitsSeen.current = new Set();
+            }
+            const fresh: SearchHit[] = [];
+            for (const hit of list) {
+                const key = `${hit.chatId}-${hit.message.id}`;
+                if (hitsSeen.current.has(key)) {
+                    continue;
+                }
+                hitsSeen.current.add(key);
+                fresh.push(hit);
+            }
+            setHits((prev) => (append ? [...prev, ...fresh] : fresh));
+            const nextCursor = {
                 offsetRate: page?.nextRate ?? 0,
                 offsetPeerId: page?.nextPeerId ?? 0,
                 offsetPeerKind: page?.nextPeerKind ?? "",
                 offsetId: page?.nextOffsetId ?? 0,
-            });
-            setHitsHasMore(page?.hasMore ?? false);
+            };
+            cursorRef.current = nextCursor;
+            // 这一页一条新的都没添 → 记一次空转；连续 3 页空转就停掉「自动」续页，
+            // 但服务器的 hasMore 照实保存：手动点「下一页」还能继续（点一次清零）。
+            zeroGain.current = append && fresh.length === 0 ? zeroGain.current + 1 : 0;
+            const more = Boolean(page?.hasMore);
+            hasMoreRef.current = more;
+            setHitsHasMore(more);
             setScanned((prev) => (append ? prev + (page?.scanned ?? 0) : (page?.scanned ?? 0)));
             setSearchTotal(page?.total ?? 0);
             if (!append) {
@@ -283,6 +315,9 @@ export function ChatListPage({
                 setActiveKeyword("");
                 setHits([]);
                 setHitsHasMore(false);
+                hasMoreRef.current = false;
+                hitsSeen.current = new Set();
+                zeroGain.current = 0;
                 setScanned(0);
                 setSearchTotal(0);
                 setSelected({});
@@ -294,14 +329,14 @@ export function ChatListPage({
             setActiveKeyword(q);
             setHits([]);
             setHitsHasMore(false);
+            hasMoreRef.current = false;
+            hitsSeen.current = new Set();
+            zeroGain.current = 0;
             setScanned(0);
             setSelected({});
-            setCursor({offsetRate: 0, offsetPeerId: 0, offsetPeerKind: "", offsetId: 0});
-            runSearch(
-                q,
-                {offsetRate: 0, offsetPeerId: 0, offsetPeerKind: "", offsetId: 0},
-                false
-            );
+            const zero = {offsetRate: 0, offsetPeerId: 0, offsetPeerKind: "", offsetId: 0};
+            cursorRef.current = zero;
+            runSearch(q, zero, false);
         }, 350);
         return () => clearTimeout(timer);
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -312,14 +347,36 @@ export function ChatListPage({
         if (!isNearBottom(e.currentTarget)) {
             return;
         }
-        if (activeKeyword && hitsHasMore && !hitsLoading) {
-            runSearch(activeKeyword, cursor, true);
+        if (activeKeyword && hasMoreRef.current && zeroGain.current < 3 && !hitsBusy.current) {
+            void runSearch(activeKeyword, cursorRef.current, true);
             return;
         }
         if (hasMore && !loading) {
             loadChats(offset, keyword.trim(), true);
         }
     };
+
+    // 哨兵：命中列表贴在底部、这一页又没把内容撑高时，浏览器不会再发 scroll 事件，
+    // 于是「人在底部却没人续页」。每次命中变多都补一次判断：还在底部就接着要下一页。
+    useEffect(() => {
+        if (!activeKeyword || !hitsHasMore || hitsLoading || zeroGain.current >= 3) {
+            return;
+        }
+        const el = listRef.current;
+        if (!el) {
+            return;
+        }
+        if (el.scrollHeight - el.scrollTop - el.clientHeight > 320) {
+            return;
+        }
+        const timer = setTimeout(() => {
+            if (!hitsBusy.current && hasMoreRef.current) {
+                void runSearch(activeKeyword, cursorRef.current, true);
+            }
+        }, 80);
+        return () => clearTimeout(timer);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [hits, activeKeyword, hitsLoading, hitsHasMore]);
 
     const query = keyword.trim();
 
@@ -491,7 +548,7 @@ export function ChatListPage({
 
             {error && <div className="alert alert-error">{error}</div>}
 
-            <div className="chat-list" onScroll={onScroll}>
+            <div className="chat-list" ref={listRef} onScroll={onScroll}>
                 {empty && (
                     <div className="empty">
                         {query ? "没有匹配的会话或消息" : "没有会话"}
@@ -696,7 +753,11 @@ export function ChatListPage({
                             className="hit-page-btn"
                             disabled={!hitsHasMore || hitsLoading}
                             title="手动载入下一页命中"
-                            onClick={() => runSearch(activeKeyword, cursor, true)}
+                            onClick={() => {
+                                // 手动点一次就解除「自动续页空转」的刹车。
+                                zeroGain.current = 0;
+                                void runSearch(activeKeyword, cursorRef.current, true);
+                            }}
                         >
                             {hitsLoading ? "加载中…" : "下一页"}
                         </button>

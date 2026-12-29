@@ -419,6 +419,7 @@ func (c *Client) searchGlobal(ctx context.Context, manager *peers.Manager,
 		lastPeerID := int64(0)
 		lastPeerKind := ""
 		lastID := 0
+		lastDate := 0
 		stop := false
 		for _, item := range raw {
 			msg, ok := item.(*tg.Message)
@@ -437,6 +438,10 @@ func (c *Client) searchGlobal(ctx context.Context, manager *peers.Manager,
 				continue
 			}
 			seen[key] = struct{}{}
+			// 游标的 rate 用最后一条命中自己的日期，不用整批的 next_rate：
+			// 一批结果可能跨好几个会话，next_rate 和「本条 peer + id」拼起来会互相
+			// 矛盾，服务端直接返回空页（实测：+50 条后就断在这里）。
+			lastDate = msg.Date
 			name := titles[lastPeerID]
 			if name == "" {
 				name = "会话 " + strconv.FormatInt(lastPeerID, 10)
@@ -450,7 +455,7 @@ func (c *Client) searchGlobal(ctx context.Context, manager *peers.Manager,
 				ChatKind:     lastPeerKind, Message: view})
 			if len(page.Hits) >= limit {
 				page.HasMore = true
-				page.NextRate = sliceNextRate
+				page.NextRate = nextRateFor(lastDate, sliceNextRate)
 				page.NextPeerID = lastPeerID
 				page.NextPeerKind = lastPeerKind
 				page.NextOffsetID = msg.ID
@@ -463,7 +468,7 @@ func (c *Client) searchGlobal(ctx context.Context, manager *peers.Manager,
 			hasMore = false
 		}
 		page.HasMore = hasMore
-		page.NextRate = sliceNextRate
+		page.NextRate = nextRateFor(lastDate, sliceNextRate)
 		page.NextPeerID = lastPeerID
 		page.NextPeerKind = lastPeerKind
 		page.NextOffsetID = lastID
@@ -479,13 +484,26 @@ func (c *Client) searchGlobal(ctx context.Context, manager *peers.Manager,
 			offsetPeer = peer
 		}
 		offsetID = lastID
-		offsetRate = sliceNextRate
+		// 批内继续翻页也按最后一条命中的日期走，理由同上。
+		offsetRate = page.NextRate
 	}
 
 	if page.HasMore && page.Total > 0 && len(page.Hits) >= page.Total {
 		page.HasMore = false
 	}
 	return page, nil
+}
+
+// nextRateFor 决定翻页游标里的 rate：优先用最后一条命中自己的日期。
+//
+// 一次请求内部可能已经连翻了十几批，`slice.next_rate` 只是「这批之后从那一天继续」，
+// 和「最后一条命中的 peer + id」拼在一起会互相矛盾——实测关键词「金鳞」翻到第 3 页时
+// 服务端直接返回空页（rate 是 2023 年的，id 却是 2026 年的消息），搜索就停在那儿了。
+func nextRateFor(lastDate int, sliceNextRate int) int {
+	if lastDate > 0 {
+		return lastDate
+	}
+	return sliceNextRate
 }
 
 // messagesTotal 取服务端报告的命中总数。
