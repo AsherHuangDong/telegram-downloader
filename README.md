@@ -52,6 +52,14 @@
 
 ### B. clone 后一条命令构建出自己的 exe
 
+> **先看这条**：仓库**不含**前端产物 `frontend/dist`（`.gitignore` 挡掉了），而 `main.go` 用 `//go:embed all:frontend/dist`。所以 clone 下来**直接 `go build` 会失败**：
+>
+> ```
+> main.go:29:12: pattern all:frontend/dist: no matching files found
+> ```
+>
+> 正确顺序是：**先跑 `scripts\build.ps1`（它会 `npm install` + `vite build` 生成 `frontend/dist`），再 `go build` / `wails3 task build`。** 跑过一次 build.ps1 之后，`go build ./...` 就能通过；直接起客户端仍要用 `wails3 task build`（它带 `-tags production` 与图标资源）。
+
 ```powershell
 git clone https://github.com/AsherHuangDong/telegram-downloader.git
 cd telegram-downloader

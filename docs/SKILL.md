@@ -44,6 +44,8 @@ Windows 桌面客户端，给 `tdl` 补一个微信式的单窗口界面：登�
 
 1. **构建链**（PowerShell；`&&`/`||` 在 5.1 下不可用）：
 
+> **`frontend/dist` 不在仓库里**（`.gitignore` 挡掉），而 `main.go` 有 `//go:embed all:frontend/dist`。**新 clone 直接 `go build` 一定失败**（`pattern all:frontend/dist: no matching files found`）。先跑 `scripts\build.ps1`（或 `npm --prefix frontend ci; npm --prefix frontend run build`）生成前端产物，之后再 `go build` / `wails3 task build` 都能过。
+
 ```powershell
 $REPO = 'D:\tools\telegram-downloader'      # 换成你的 clone 路径
 $GO   = 'D:\tools\_toolchain\go-1.26.12'    # 换成你的 Go 根目录；PATH 里有 go 也可省略

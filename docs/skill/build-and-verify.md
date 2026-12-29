@@ -4,6 +4,8 @@
 
 ## 构建与测试
 
+**第 0 步（新 clone 必做）**：`frontend/dist` 不在仓库里（`.gitignore` 挡掉），`main.go` 用 `//go:embed all:frontend/dist`。所以先 `npm --prefix frontend ci; npm --prefix frontend run build`（或直接 `scripts\build.ps1`）生成前端，再走下面的 `go build`。没做这步会报 `pattern all:frontend/dist: no matching files found`。
+
 ```powershell
 $REPO = 'D:\tools\telegram-downloader'      # 换成你的 clone 路径
 $GO   = 'D:\tools\_toolchain\go-1.26.12'    # 换成你的 Go 根目录；PATH 里有 go 也可省略
