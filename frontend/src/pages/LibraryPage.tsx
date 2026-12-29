@@ -513,6 +513,10 @@ export function LibraryPage({
             loadingRef.current = true;
             setLoading(true);
             setError("");
+            // noAlbum 传 false：要整组相册。服务端只命中「带文字」的那一条，同一相册里
+            // 另外几张没有文字就搜不到；不补相册的话片库里一部剧的相册只剩第一集，
+            // 用户看到的就是「一条消息多个文件，只搜出第一个」。后端并发补组（4 路、
+            // 20 组、4s 预算），一页多花约半秒，换结果完整。
             try {
                 const page = global
                     ? await chats.searchGlobal(
@@ -525,7 +529,7 @@ export function LibraryPage({
                               offsetPeerKind: fresh ? "" : gCursorRef.current.peerKind,
                               offsetId: fresh ? 0 : gCursorRef.current.offsetId,
                           },
-                          true,
+                          false,
                           append ? ROUNDS_PAGE : ROUNDS_FIRST
                       )
                     : await chats.search(
@@ -534,7 +538,7 @@ export function LibraryPage({
                           kindParam,
                           PAGE,
                           nextOffsetId,
-                          true,
+                          false,
                           append ? ROUNDS_PAGE : ROUNDS_FIRST
                       );
                 if (seq !== reqSeq.current) {

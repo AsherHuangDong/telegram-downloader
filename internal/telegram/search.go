@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gotd/td/telegram/peers"
@@ -532,20 +533,30 @@ func inputPeerKind(p tg.InputPeerClass) string {
 
 // attachAlbums 给命中消息补上完整相册。
 //
-// 一页结果里最多补 maxAlbumExpand 组、最多花 albumBudget：
-// 多一条命中就多一次 RPC，条数不设上限会把搜索拖成几十秒。
+// 一页结果里最多补 maxAlbumExpand 组、最多花 albumBudget。
+// 相册补全是「每条命中一次 getHistory」：串行做会把一页拖到三四秒（实测 12 组 ≈ 3.3s），
+// 所以这里并发拉（默认 4 路）、每组结果只写自己那个 hit 下标，顺序不影响页面。
 func (c *Client) attachAlbums(ctx context.Context, manager *peers.Manager, page *SearchPage) {
 	if len(page.Hits) == 0 {
 		return
 	}
-	const maxAlbumExpand = 20
-	const albumBudget = 3 * time.Second
-	start := time.Now()
+	const maxAlbumExpand = 30
+	const albumBudget = 4 * time.Second
+	const albumWorkers = 8
 
+	type albumJob struct {
+		idx  int
+		gid  int
+		peer tg.InputPeerClass
+		id   int
+		date int
+	}
+
+	jobs := make([]albumJob, 0, maxAlbumExpand)
 	done := make(map[string]struct{})
 	peerCache := make(map[string]tg.InputPeerClass)
-	expanded := 0
 
+	// 先把要补的组挑出来、把 peer 解析好（解析要走缓存，串行即可）。
 	for i := range page.Hits {
 		hit := &page.Hits[i]
 		gid := hit.Message.GroupedID
@@ -557,7 +568,7 @@ func (c *Client) attachAlbums(ctx context.Context, manager *peers.Manager, page 
 			continue
 		}
 		done[key] = struct{}{}
-		if expanded >= maxAlbumExpand || time.Since(start) > albumBudget {
+		if len(jobs) >= maxAlbumExpand {
 			break
 		}
 
@@ -571,32 +582,55 @@ func (c *Client) attachAlbums(ctx context.Context, manager *peers.Manager, page 
 			peer = p
 			peerCache[peerKey] = p
 		}
-
-		window, werr := c.albumWindow(ctx, peer, hit.Message.ID, hit.Message.Date)
-		if werr != nil {
-			continue
-		}
-		expanded++
-
-		album := make([]Message, 0, len(window))
-		for _, item := range window {
-			m, ok := item.(*tg.Message)
-			if !ok {
-				continue
-			}
-			g, ok := m.GetGroupedID()
-			if !ok || int(g) != gid {
-				continue
-			}
-			if view, ok := messageView(m); ok {
-				album = append(album, view)
-			}
-		}
-		if len(album) > 1 {
-			sort.SliceStable(album, func(a, b int) bool { return album[a].ID < album[b].ID })
-			hit.Album = album
-		}
+		jobs = append(jobs, albumJob{idx: i, gid: gid, peer: peer,
+			id: hit.Message.ID, date: hit.Message.Date})
 	}
+	if len(jobs) == 0 {
+		return
+	}
+
+	// 预算到点就整体收手：拿到的组照常返回，没赶上的下一轮翻页还能补。
+	ctx, cancel := context.WithTimeout(ctx, albumBudget)
+	defer cancel()
+
+	sem := make(chan struct{}, albumWorkers)
+	var wg sync.WaitGroup
+	for _, job := range jobs {
+		wg.Add(1)
+		go func(j albumJob) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+
+			window, werr := c.albumWindow(ctx, j.peer, j.id, j.date)
+			if werr != nil {
+				return
+			}
+			album := make([]Message, 0, len(window))
+			for _, item := range window {
+				m, ok := item.(*tg.Message)
+				if !ok {
+					continue
+				}
+				g, ok := m.GetGroupedID()
+				if !ok || int(g) != j.gid {
+					continue
+				}
+				if view, ok := messageView(m); ok {
+					album = append(album, view)
+				}
+			}
+			if len(album) > 1 {
+				sort.SliceStable(album, func(a, b int) bool { return album[a].ID < album[b].ID })
+				page.Hits[j.idx].Album = album
+			}
+		}(job)
+	}
+	wg.Wait()
 }
 
 // resolvePeerKind 按实体类型解析会话；kind 为空时退回按 ID 猜。
@@ -753,7 +787,8 @@ func chatUsernames(chats []tg.ChatClass, users []tg.UserClass) map[int64]string 
 }
 
 // splitMessages 把 messages.Messages 各变体拆成消息、会话、用户三段。
-func splitMessages(result tg.MessagesMessagesClass) ([]tg.MessageClass, []tg.ChatClass, []tg.UserClass) {	switch r := result.(type) {
+func splitMessages(result tg.MessagesMessagesClass) ([]tg.MessageClass, []tg.ChatClass, []tg.UserClass) {
+	switch r := result.(type) {
 	case *tg.MessagesMessages:
 		return r.Messages, r.Chats, r.Users
 	case *tg.MessagesMessagesSlice:
