@@ -48,6 +48,13 @@ export function MarkAllRead(): $CancellablePromise<[telegram$0.ReadResult, $mode
 }
 
 /**
+ * MarkRead 进入会话时把未读清零（服务端 readHistory，官方客户端同样口径）。
+ */
+export function MarkRead(chatID: number): $CancellablePromise<$models.ErrorPayload | null> {
+    return $Call.ByID(86372285, chatID);
+}
+
+/**
  * OpenLink 打开正文里的一条会话链接：解析出会话与目标消息，交给界面跳过去。
  * 
  * 链接可以是 t.me/name、t.me/name/123、t.me/c/<id>/123、@name 或 tg://。

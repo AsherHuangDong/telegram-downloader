@@ -191,6 +191,9 @@ export const chats = {
     /** markAllRead 把所有有未读的会话标为已读（逐个会话读，服务端没有一键 API）。 */
     markAllRead: async () =>
         unwrap(await ChatService.MarkAllRead(), "全部标为已读失败"),
+    /** markRead 进入某个会话时把它的未读清零（服务端 readHistory，和官方客户端一致）。 */
+    markRead: async (chatId: number) =>
+        unwrapVoid(await ChatService.MarkRead(chatId)),
     messages: async (
         chatId: number,
         offsetId: number,

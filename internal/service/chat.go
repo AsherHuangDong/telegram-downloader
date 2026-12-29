@@ -50,6 +50,14 @@ func (s *ChatService) MarkAllRead() (telegram.ReadResult, *ErrorPayload) {
 	return res, nil
 }
 
+// MarkRead 进入会话时把未读清零（服务端 readHistory，官方客户端同样口径）。
+func (s *ChatService) MarkRead(chatID int64) *ErrorPayload {
+	if err := s.client.MarkRead(context.Background(), chatID); err != nil {
+		return ptr(Failure(err))
+	}
+	return nil
+}
+
 // SearchMessages 搜索消息：chatID 为 0 时在全部会话里搜，否则只搜该会话。
 //
 // kind 取值 all / media / photo / document；photo 与 document 交给服务端过滤器，

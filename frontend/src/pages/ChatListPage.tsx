@@ -165,10 +165,27 @@ export function ChatListPage({
     const [confirmRead, setConfirmRead] = useState(false);
     const [marking, setMarking] = useState(false);
     const [readNote, setReadNote] = useState("");
+    // 已经对哪个会话发过 readHistory：同一个会话只发一次，来回切换不重复打 RPC。
+    const readPeer = useRef(0);
 
     useEffect(() => {
         setRecent(readRecent());
     }, []);
+
+    // 进入会话就算已读：先把本地徽标清掉（立刻可见），再让服务端 readHistory 归零，
+    // 这样下次拉列表 / 手机上看到的也是已读，和官方客户端口径一致。
+    useEffect(() => {
+        if (!activeId || readPeer.current === activeId) {
+            return;
+        }
+        readPeer.current = activeId;
+        setItems((prev) =>
+            prev.map((c) => (c.id === activeId ? {...c, unreadCount: 0} : c))
+        );
+        void chats.markRead(activeId).catch(() => {
+            // 失败不回滚：下次拉会话列表时拿服务端的真实未读数
+        });
+    }, [activeId]);
 
     useEffect(() => {
         if (!note) {
@@ -177,6 +194,15 @@ export function ChatListPage({
         const timer = setTimeout(() => setNote(""), 3000);
         return () => clearTimeout(timer);
     }, [note]);
+
+    // 顶部浮层提示（已读结果等）几秒后自己消失，不占列表位置。
+    useEffect(() => {
+        if (!readNote) {
+            return;
+        }
+        const timer = setTimeout(() => setReadNote(""), 4000);
+        return () => clearTimeout(timer);
+    }, [readNote]);
 
     const loadChats = async (nextOffset: number, query: string, append: boolean) => {
         if (listBusy.current) {
@@ -401,6 +427,24 @@ export function ChatListPage({
         <div className="page chat-page">
             <div className="page-header">
                 <div className="search-wrap search-input">
+                    <span className="search-ico" aria-hidden="true">
+                        <svg viewBox="0 0 20 20" width="14" height="14">
+                            <circle
+                                cx="8.6"
+                                cy="8.6"
+                                r="5.8"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="1.8"
+                            />
+                            <path
+                                d="M12.9 12.9L17 17"
+                                stroke="currentColor"
+                                strokeWidth="1.8"
+                                strokeLinecap="round"
+                            />
+                        </svg>
+                    </span>
                     <input
                         className="input"
                         placeholder="搜索会话或消息内容…"
@@ -423,16 +467,27 @@ export function ChatListPage({
                     )}
                 </div>
                 <button
-                    className="btn btn-ghost btn-sm"
+                    className="btn btn-ghost btn-icon"
                     disabled={marking}
                     title="把所有有未读的会话标记为已读（会先弹确认）"
                     onClick={() => setConfirmRead(true)}
                 >
-                    {marking ? "标记中…" : "全部已读"}
+                    {marking ? (
+                        <span className="marking-dot" />
+                    ) : (
+                        <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+                            <path
+                                d="M2.6 10.6l3.1 3.1 5.2-6.4M9.2 10.6l3.1 3.1 5.1-6.4"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="1.8"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                            />
+                        </svg>
+                    )}
                 </button>
             </div>
-
-            {readNote && <div className="alert alert-info">{readNote}</div>}
 
             {error && <div className="alert alert-error">{error}</div>}
 
@@ -650,6 +705,9 @@ export function ChatListPage({
                     {note && <div className="toast-inline">{note}</div>}
                 </div>
             )}
+
+            {/* 顶部浮层提示：不占列表位置，几秒后自己消失 */}
+            {readNote && <div className="chat-toast">{readNote}</div>}
 
             {confirmRead && (
                 <div

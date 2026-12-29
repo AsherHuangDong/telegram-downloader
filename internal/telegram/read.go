@@ -52,7 +52,7 @@ func (c *Client) MarkAllRead(ctx context.Context, maxDialogs int) (ReadResult, e
 		offsetID   int
 		offsetDate int
 		offsetPeer tg.InputPeerClass = &tg.InputPeerEmpty{}
-		done       int // 已处理（尝试标记）的会话数
+		done       int               // 已处理（尝试标记）的会话数
 	)
 
 	for res.Scanned < maxDialogs {
@@ -186,6 +186,25 @@ func (c *Client) MarkAllRead(ctx context.Context, maxDialogs int) (ReadResult, e
 		}
 	}
 	return res, nil
+}
+
+// MarkRead 把单个会话读到最新（进入会话就算已读，未读徽标随即清掉）。
+//
+// 官方客户端也是「点开会话 → readHistory」，服务端会把 unread 归零；
+// 这里失败不抛给界面，返回值只用于日志/提示。
+func (c *Client) MarkRead(ctx context.Context, chatID int64) error {
+	if c.API() == nil {
+		return apperr.New(apperr.CodeNotLoggedIn, "尚未连接到 Telegram，请先登录")
+	}
+	manager := c.Peers(ctx)
+	if manager == nil {
+		return apperr.New(apperr.CodeNotLoggedIn, "尚未连接到 Telegram，请先登录")
+	}
+	peer, err := resolvePeer(ctx, manager, chatID)
+	if err != nil {
+		return err
+	}
+	return c.readPeerHistory(ctx, peer)
 }
 
 // readPeerHistory 把一个会话读到最新：频道走 channels.readHistory，其它走 messages.readHistory。

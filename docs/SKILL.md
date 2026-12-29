@@ -86,6 +86,8 @@ go test ./internal/download/ ./internal/store/ ./internal/telegram/ ./internal/l
 - **失败重试原地进行**：不新建任务卡；「全部继续」= 继续所有未完成的（含失败）。
 - **列表续页不能只靠 `scroll` 事件**：用户贴着底部、这页又没把列表撑高时，`scrollTop` 不变、浏览器不再发 scroll 事件，会卡成「人在底部却没人触发加载」。做法是盯列表末尾的哨兵（`markerRef`，在可视区 320px 内就续页），滚动只是补充触发；续页统一走 `loadMore()`，用 `inflight`/`loadingRef` 挡并发、`hasMoreRef`/`cursorRef` 给最新游标。刹车口径按「本页新增条目数」（`seenKeys` 去重），连续 3 页 0 新增才停，用户再滚一次清零重来。
 - **片库第一页扫 2 批服务端结果**（`ROUNDS_FIRST=2`）：`media` 过滤器服务端没有等价物，只能扫 100 条原始消息再本地筛，1 批只出 25 条左右、2 批约 1.1s 能凑满一页 60 条。
+- **进入会话即已读**：`ChatListPage` 盯 `activeId` 变化，先本地把徽标清 0，再 `chats.markRead(chatId)`（后端 `Client.MarkRead` → `readPeerHistory`，频道走 `channels.readHistory`）。同一会话只发一次，失败不回滚。新增「点开就算已读」的入口时要走 `activeId` 这条路，不要各页面自己发。
+- **左栏头部别再写死宽度**：搜索框是 `flex: 1 1 auto; min-width: 0` 的胶囊 + 34×34 图标按钮（「全部已读」）。旧规则 `flex: 0 0 300px` 会把按钮挤成竖排文字；一次性提示走浮层 `.chat-toast`，别用 `alert` 块插进列表。
 - **片库搜索必须带相册**：`ChatService.SearchMessages` 的 `noAlbum` 在片库页要传 `false`。服务端搜索只命中相册里带文字的那条，不补 `getHistory` 的话「一条消息多个文件」只剩第一个（`hit.album` 为空，前端 `hitsToEntries` 无处展开）。`attachAlbums` 是 8 路并发、最多 30 组、4s 预算；不要改回串行（实测 12 组串行 4.18s，8 路 2.07s）。
 - `session\kv.db`、`history.db` 绝不进版本库（`.gitignore` 已挡 `*.db`、`session/`）。
 

@@ -233,7 +233,7 @@ body {
     background: transparent;
     border: none;
     border-radius: 50%;
-    color: var(--muted);
+    color: var(--text-muted);
     cursor: pointer;
     display: flex;
     font-size: 16px;
@@ -261,7 +261,7 @@ body {
 /* 会话页：名称匹配与消息命中之间的分隔条 */
 .list-divider {
     align-items: center;
-    color: var(--muted);
+    color: var(--text-muted);
     display: flex;
     font-size: 12px;
     gap: 8px;
@@ -2045,11 +2045,95 @@ body {
     max-width: 46vw;
     row-gap: 4px;
 }
-/* Phase13：左栏搜索框固定 300px 宽，保证清空按钮落在左栏可点击区域内 */
+/* Phase56：左栏头部只有一行——搜索胶囊（放大镜内嵌 + 清空按钮）+ 方形的「全部已读」按钮。
+   旧版把搜索框写死 300px，窄窗口里按钮被挤成竖排文字，这里改成自适应。 */
+.chat-page {
+    position: relative;
+}
+
+.chat-page .page-header {
+    gap: 8px;
+}
+
 .chat-page .page-header .search-wrap {
-    flex: 0 0 300px;
-    max-width: 300px;
-    width: 300px;
+    flex: 1 1 auto;
+    max-width: none;
+    min-width: 0;
+    width: auto;
+}
+
+.chat-page .page-header .search-wrap .input {
+    background: var(--bg-elevated);
+    border-radius: 999px;
+    height: 34px;
+    padding: 0 34px 0 32px;
+}
+
+.chat-page .page-header .search-wrap .input:focus {
+    border-color: var(--accent);
+}
+
+.chat-page .search-ico {
+    color: var(--text-muted);
+    display: flex;
+    left: 11px;
+    pointer-events: none;
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%);
+}
+
+.chat-page .page-header .search-wrap .input-clear {
+    right: 6px;
+}
+
+.chat-page .page-header .btn-icon {
+    align-items: center;
+    border-radius: 999px;
+    display: flex;
+    flex: 0 0 auto;
+    height: 34px;
+    justify-content: center;
+    padding: 0;
+    width: 34px;
+}
+
+.chat-page .page-header .btn-icon:hover {
+    color: var(--accent);
+}
+
+@keyframes td-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+.marking-dot {
+    animation: td-spin 0.9s linear infinite;
+    border: 2px solid var(--border);
+    border-radius: 50%;
+    border-top-color: var(--accent);
+    display: block;
+    height: 14px;
+    width: 14px;
+}
+
+/* 已读结果这类一次性提示：浮在列表底部，不挤动列表布局 */
+.chat-toast {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    bottom: 14px;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.35);
+    color: var(--text);
+    font-size: 12px;
+    left: 14px;
+    padding: 8px 12px;
+    pointer-events: none;
+    position: absolute;
+    right: 14px;
+    text-align: center;
+    z-index: 6;
 }
 
 /* ---------- Phase15：发送框 / 订阅标记 / 删除按钮 / 链接勾选 ---------- */
@@ -2096,7 +2180,7 @@ body {
 }
 
 .composer-reply-text {
-    color: var(--muted);
+    color: var(--text-muted);
     flex: 1;
     font-size: 12px;
     overflow: hidden;
