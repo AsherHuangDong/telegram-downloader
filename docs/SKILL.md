@@ -26,6 +26,8 @@ Windows 桌面客户端，给 `tdl` 补一个微信式的单窗口界面：登�
 
 对外文档是 `README.md`（三种跑法）。`.ps1` 必须存成 **UTF-8 with BOM**，否则 PowerShell 5.1 按 GBK 读会把中文写坏。
 
+**新克隆不能直接 `go build`**：`.gitignore` 挡掉了 `frontend/dist`，而 `main.go` 用 `//go:embed all:frontend/dist`，裸跑 `go build ./...` 会报 `main.go:29:12: pattern all:frontend/dist: no matching files found`。顺序必须是先 `pwsh -File scripts\build.ps1`（npm install + vite build + wails3 build，产出 `bin\telegram-downloader.exe` 与 `.sha256`），之后 `go build` 才通（2026-12-29 实测：裸 build 失败 → build.ps1 出 51,261,440 B → `go build ./...` 退出 0）。
+
 发版：`scripts\build.ps1` 会打印 SHA-256 并写 `bin\telegram-downloader.exe.sha256`；Release 挂 exe + `.sha256`，**不要把 exe 提交进 git**。上传 51 MB 的 exe 到 `uploads.github.com` 时不限速会 `curl: (55) Send failure: Connection was reset`、`Invoke-RestMethod` 报 `Error while copying content to a stream`——加 `--limit-rate 1500k` 用 curl 上传即可成功（小文件不限速没问题）。
 
 ## 用法：让它干活
