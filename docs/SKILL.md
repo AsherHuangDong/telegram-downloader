@@ -88,6 +88,7 @@ go test ./internal/download/ ./internal/store/ ./internal/telegram/ ./internal/l
 - **片库第一页扫 2 批服务端结果**（`ROUNDS_FIRST=2`）：`media` 过滤器服务端没有等价物，只能扫 100 条原始消息再本地筛，1 批只出 25 条左右、2 批约 1.1s 能凑满一页 60 条。
 - **进入会话即已读**：`ChatListPage` 盯 `activeId` 变化，先本地把徽标清 0，再 `chats.markRead(chatId)`（后端 `Client.MarkRead` → `readPeerHistory`，频道走 `channels.readHistory`）。同一会话只发一次，失败不回滚。新增「点开就算已读」的入口时要走 `activeId` 这条路，不要各页面自己发。
 - **左栏头部别再写死宽度**：搜索框是 `flex: 1 1 auto; min-width: 0` 的胶囊 + 34×34 图标按钮（「全部已读」）。旧规则 `flex: 0 0 300px` 会把按钮挤成竖排文字；一次性提示走浮层 `.chat-toast`，别用 `alert` 块插进列表。
+- **左栏搜索不许重拉会话列表**：`ChatListPage` 里 base（无搜索的会话列表）与 found（名称匹配）是两份数组，base 进页面只拉一次；搜索只写 found，清空搜索直接把内存里的 base 显示回去（并把 `scrollTop` 放回原位）。别再共用一个数组——共用就必然在搜索/清空时整列重建，列表会闪、位置会丢。
 - **搜索续页要去重 + 有刹车**：全局搜索的 `append` 必须按 `chatId-messageId` 去重（`hitsSeen`）、连续 3 页 0 新增就停掉自动续页（`zeroGain`，手动「下一页」清零继续）；游标放 `cursorRef` 而不是 state，连续 scroll 事件读 state 会用到旧游标、把同一页追加两遍。会话列表追加同理（`type-id`）。
 - **全局搜索游标的 rate 用「最后一条命中的日期」**：`nextRateFor(lastDate, sliceNextRate)`。用整批的 `slice.next_rate` 去配「最后一条命中的 peer+id」会互相矛盾，实测关键词「金鳞」翻到第 3 页就返回空页、搜索停在 50 条。**rate 不能传 0**——那样服务端会从第一条重新开始（等于刷第一页）。
 - **片库搜索必须带相册**：`ChatService.SearchMessages` 的 `noAlbum` 在片库页要传 `false`。服务端搜索只命中相册里带文字的那条，不补 `getHistory` 的话「一条消息多个文件」只剩第一个（`hit.album` 为空，前端 `hitsToEntries` 无处展开）。`attachAlbums` 是 8 路并发、最多 30 组、4s 预算；不要改回串行（实测 12 组串行 4.18s，8 路 2.07s）。

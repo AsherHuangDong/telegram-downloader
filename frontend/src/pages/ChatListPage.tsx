@@ -132,13 +132,25 @@ export function ChatListPage({
 }) {
     const [keyword, setKeyword] = useState("");
 
-    // ---- 会话（名称匹配 / 普通列表） ----
+    // ---- 会话：两份列表互不干扰 ----
+    // base 是「没有搜索时」的会话列表，只在进页面时拉一次、之后按滚动续页；
+    // found 是「输入关键词时」按名称匹配出来的会话。
+    // 以前两件事共用一个数组：一搜索就把 base 覆盖掉，清空关键词只能重新拉一遍，
+    // 于是整列会话闪一下、滚动位置也丢了。
     const [items, setItems] = useState<Chat[]>([]);
     const [offset, setOffset] = useState(0);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState("");
     const [hasMore, setHasMore] = useState(true);
     const listBusy = useRef(false);
+    const baseLoaded = useRef(false);
+
+    const [found, setFound] = useState<Chat[]>([]);
+    const [foundOffset, setFoundOffset] = useState(0);
+    const [foundHasMore, setFoundHasMore] = useState(false);
+    // 进搜索前记一下会话列表的滚动位置，清空搜索时原地回位（不跳回顶部）。
+    const baseScroll = useRef(0);
+    const prevQuery = useRef("");
 
     // ---- 消息命中（全局搜索） ----
     const [activeKeyword, setActiveKeyword] = useState("");
@@ -208,25 +220,47 @@ export function ChatListPage({
         return () => clearTimeout(timer);
     }, [readNote]);
 
-    const loadChats = async (nextOffset: number, query: string, append: boolean) => {
+    // loadChats 拉会话列表。which = base（无搜索）/ found（名称匹配），两边各自记 offset，
+    // 搜索不会动 base，清空搜索也不重新请求，直接把内存里的列表显示回去。
+    const loadChats = async (
+        which: "base" | "found",
+        nextOffset: number,
+        q: string,
+        append: boolean,
+        attempt = 0
+    ) => {
         if (listBusy.current) {
+            // 上一份列表还没回来：第一页稍后重试，别把这次搜索丢掉（否则会显示「没有匹配」）。
+            if (!append && attempt < 4) {
+                setTimeout(
+                    () => void loadChats(which, nextOffset, q, append, attempt + 1),
+                    200
+                );
+            }
             return;
         }
         listBusy.current = true;
         setLoading(true);
         try {
-            const list = (await chats.list(nextOffset, PAGE_SIZE, query)) ?? [];
+            const list = (await chats.list(nextOffset, PAGE_SIZE, q)) ?? [];
             // 会话这边同样按 type-id 去重：滚动会连着触发，offset 又在 state 里，
             // 同一页被追加两次时列表里就会出现重复的会话行。
-            setItems((prev) => {
+            const merge = (prev: Chat[]) => {
                 if (!append) {
                     return list;
                 }
                 const seen = new Set(prev.map((c) => `${c.type}-${c.id}`));
                 return [...prev, ...list.filter((c) => !seen.has(`${c.type}-${c.id}`))];
-            });
-            setOffset(nextOffset + list.length);
-            setHasMore(list.length === PAGE_SIZE);
+            };
+            if (which === "base") {
+                setItems(merge);
+                setOffset(nextOffset + list.length);
+                setHasMore(list.length === PAGE_SIZE);
+            } else {
+                setFound(merge);
+                setFoundOffset(nextOffset + list.length);
+                setFoundHasMore(list.length === PAGE_SIZE);
+            }
         } catch (err) {
             setError(errorMessage(err));
         } finally {
@@ -234,6 +268,16 @@ export function ChatListPage({
             setLoading(false);
         }
     };
+
+    // 进页面先把会话列表拉一次；之后的滚动续页、搜索都不会再重拉这一份。
+    useEffect(() => {
+        if (baseLoaded.current) {
+            return;
+        }
+        baseLoaded.current = true;
+        void loadChats("base", 0, "", false);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
 
     const runSearch = async (
         query: string,
@@ -304,14 +348,14 @@ export function ChatListPage({
         }
     };
 
-    // 输入即搜：同一个关键词同时刷新会话匹配与消息命中。
+    // 输入即搜：关键词变了只刷新「名称匹配」和「消息命中」，**不重拉 base 列表**。
+    // 这样搜索结束/清空关键词时，原来的会话列表直接从内存显示回去，不会闪。
     useEffect(() => {
         const q = keyword.trim();
         const timer = setTimeout(() => {
             setError("");
-            setOffset(0);
-            loadChats(0, q, false);
             if (!q) {
+                // 清空：命中清掉，会话列表原样留着（不请求、不重建 DOM）。
                 setActiveKeyword("");
                 setHits([]);
                 setHitsHasMore(false);
@@ -321,11 +365,19 @@ export function ChatListPage({
                 setScanned(0);
                 setSearchTotal(0);
                 setSelected({});
+                setFound([]);
+                setFoundOffset(0);
+                setFoundHasMore(false);
                 return;
             }
             if (q === activeKeyword) {
                 return;
             }
+            // 名称匹配单独一份，先清空再拉第一页。
+            setFound([]);
+            setFoundOffset(0);
+            setFoundHasMore(false);
+            void loadChats("found", 0, q, false);
             setActiveKeyword(q);
             setHits([]);
             setHitsHasMore(false);
@@ -342,7 +394,27 @@ export function ChatListPage({
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [keyword]);
 
-    // 滚到底：优先续消息命中，其次续会话。
+    // 当前该续哪一份会话列表：有搜索时是 found，否则 base。
+    const query = keyword.trim();
+    const chatList = query ? found : items;
+
+    // 清空搜索时把会话列表的滚动位置放回原处（内容是同一次渲染里换回来的，不会闪）。
+    useEffect(() => {
+        const el = listRef.current;
+        const was = prevQuery.current;
+        prevQuery.current = query;
+        if (!el || !was || query) {
+            return;
+        }
+        const timer = setTimeout(() => {
+            el.scrollTop = baseScroll.current;
+        }, 0);
+        return () => clearTimeout(timer);
+    }, [query]);
+    const chatHasMore = query ? foundHasMore : hasMore;
+    const chatOffset = query ? foundOffset : offset;
+
+    // 滚到底：优先续消息命中，其次续会话（只续当前显示的那份）。
     const onScroll = (e: React.UIEvent<HTMLDivElement>) => {
         if (!isNearBottom(e.currentTarget)) {
             return;
@@ -351,8 +423,8 @@ export function ChatListPage({
             void runSearch(activeKeyword, cursorRef.current, true);
             return;
         }
-        if (hasMore && !loading) {
-            loadChats(offset, keyword.trim(), true);
+        if (chatHasMore && !loading) {
+            void loadChats(query ? "found" : "base", chatOffset, query, true);
         }
     };
 
@@ -378,8 +450,6 @@ export function ChatListPage({
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [hits, activeKeyword, hitsLoading, hitsHasMore]);
 
-    const query = keyword.trim();
-
     // 过滤 + 排序只作用在已载入的命中上，不动服务端语义。
     const shownHits = useMemo(() => {
         let list = hits;
@@ -399,7 +469,8 @@ export function ChatListPage({
         [shownHits, selected]
     );
 
-    const empty = items.length === 0 && hits.length === 0 && !loading && !hitsLoading;
+    // 已载入的会话数按「当前显示的那份」算，不然搜索时确认框会报 base 的条数。
+    const empty = chatList.length === 0 && hits.length === 0 && !loading && !hitsLoading;
 
     const toggleOne = (hit: SearchHit) => {
         const key = hitKey(hit);
@@ -449,7 +520,7 @@ export function ChatListPage({
         }
     };
 
-    /** markAllRead 真的执行「全部已读」，完后刷新会话列表让未读数归零。 */
+    /** markAllRead 真的执行「全部已读」；成功后本地把徽标清 0，不再重拉列表（重拉会整列闪一下）。 */
     const markAllRead = async () => {
         setConfirmRead(false);
         setMarking(true);
@@ -458,8 +529,10 @@ export function ChatListPage({
             const res = await chats.markAllRead();
             const tail = res.failed > 0 ? `，${res.failed} 个没成功（${res.errors?.[0] ?? "稍后重试"}）` : "";
             setReadNote(`已把 ${res.marked} 个会话标为已读${tail}`);
-            // 未读徽标来自会话列表，重新拉一遍才看得到归零。
-            await loadChats(0, activeKeyword, false);
+            const clear = (prev: Chat[]) =>
+                prev.map((c) => (c.unreadCount > 0 ? {...c, unreadCount: 0} : c));
+            setItems(clear);
+            setFound(clear);
         } catch (err) {
             setError(errorMessage(err));
         } finally {
@@ -506,7 +579,14 @@ export function ChatListPage({
                         className="input"
                         placeholder="搜索会话或消息内容…"
                         value={keyword}
-                        onChange={(e) => setKeyword(e.target.value)}
+                        onChange={(e) => {
+                            const next = e.target.value;
+                            // 从「没在搜」进入搜索：先记住原列表滚到哪了。
+                            if (!query && next.trim() && listRef.current) {
+                                baseScroll.current = listRef.current.scrollTop;
+                            }
+                            setKeyword(next);
+                        }}
                         onKeyDown={(e) => {
                             if (e.key === "Escape") {
                                 setKeyword("");
@@ -555,7 +635,7 @@ export function ChatListPage({
                     </div>
                 )}
 
-                {items.map((chat) => (
+                {chatList.map((chat) => (
                     <button
                         key={`${chat.type}-${chat.id}`}
                         className={
@@ -663,13 +743,13 @@ export function ChatListPage({
                     );
                 })}
 
-                {(items.length > 0 || hits.length > 0) && (
+                {(chatList.length > 0 || hits.length > 0) && (
                     <div className="list-footer muted">
                         {loading || hitsLoading
                             ? "加载中…"
                             : activeKeyword && hitsHasMore
                               ? "滚动到底部自动加载更多消息命中…"
-                              : hasMore
+                              : chatHasMore
                                 ? "滚动到底部自动加载更多会话…"
                                 : activeKeyword
                                   ? "没有更多结果"
@@ -782,9 +862,12 @@ export function ChatListPage({
                         <h3>全部标为已读</h3>
                         <div className="muted modal-sub">
                             会把所有有未读的会话逐个标记为已读（当前已载入的{" "}
-                            {items.length} 个会话里共{" "}
+                            {Math.max(items.length, found.length)} 个会话里共{" "}
                             <strong>
-                                {items.reduce((sum, c) => sum + (c.unreadCount || 0), 0)}
+                                {(query ? found : items).reduce(
+                                    (sum, c) => sum + (c.unreadCount || 0),
+                                    0
+                                )}
                             </strong>{" "}
                             条未读）。只影响未读计数，不会动任何消息内容。
                         </div>
