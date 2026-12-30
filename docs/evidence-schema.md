@@ -8,38 +8,42 @@
 
 ## 1. 产物形态
 
-一次搜索用 `-out <path>` 落盘时，目录下会出现两个文件：
+一次搜索用 `-out <path>` 落盘时，目录下只出现**一个**快照文件 `<path>`，头区元信息与正文合并在同一文件内：
 
-| 文件 | 内容 | 说明 |
-| --- | --- | --- |
-| `<path>` | 结果正文 JSON（搜索命中与元信息） | 业务数据；可被外部脚本按本文档第 4 节解析 |
-| `<path>.meta` | 伴随元信息 JSON（含完整性指纹） | 只供校验与审计；正文被改写、截断后，回读会先校验再解析 |
+```
+# tgsearch-evidence v1          // 首行 Magic 标识
+{"tool":"tgsearch",...}         // 头区 Meta JSON（单行，含完整性指纹）
+                                 // 空行分隔
+<结果正文 JSON>                  // 业务数据（搜索命中与正文 meta）
+```
 
-不落盘到 stdout 时（`-out` 留空）两个文件都不产生，只把正文打到标准输出。
+不落盘到 stdout 时（`-out` 留空）不产生文件，只把正文打到标准输出。
 
-### 原子落盘保证
+### 原子落盘保证（单次提交，无半新半旧中间态）
 
-正文与伴随 `.meta` 都按下面顺序写：
+正文与头区合并成单文件后，按下面顺序写：
 
-1. 在**同一目录**写临时文件（`<path>.tmp`、`<path>.meta.tmp`）；
+1. 在**同一目录**写临时文件 `<path>.tmp`；
 2. 写完 `fsync` 落盘；
-3. 原子替换为正式文件（同目录 rename，不跨盘，避免跨盘 rename 失败残留半截文件）；
+3. 一次原子替换为正式文件（同目录 rename，不跨盘，避免跨盘 rename 失败残留半截文件）；
 4. 任一步失败都清理临时文件，不产生半截正式文件。
 
-SHA-256 与字节数在落盘前由正文计算，随 `.meta` 一起写入。
+头区和正文在同一次 rename 里提交：要么两者都是新的，要么两者都还是旧的，
+不存在「正文已落新文件、头区仍旧」的可被读成 `SUCCESS` 的中间态。
+SHA-256 与字节数在落盘前由正文计算，写进头区。
 
 ### 回读校验顺序（先校验后解析）
 
 `evidence.ReadSnapshot` 按以下顺序校验，**任何一环不过都判非成功态，绝不回落到 SUCCESS**：
 
-1. 正文存在 → 缺失判 `RESOURCE_MISSING`；
-2. 伴随 `.meta` 存在且 JSON 可解析 → 缺失/损坏判 `VALIDATION_FAILED`；
+1. 文件存在 → 缺失判 `RESOURCE_MISSING`；
+2. 头区可解析（Magic、头区 JSON、空行分隔齐全）→ 缺失/损坏判 `VALIDATION_FAILED`；
 3. 正文可读 → 权限/占用判 `RESOURCE_LOCKED`，其余未归类判 `UNKNOWN_ERROR`；
 4. 正文非空 → 空文件判 `VALIDATION_FAILED`；
-5. 字节数与 `.meta.size` 一致 → 不符判 `VALIDATION_FAILED`；
-6. 重算 SHA-256 与 `.meta.sha256` 一致 → 不符判 `VALIDATION_FAILED`。
+5. 字节数与头区 `size` 一致 → 不符判 `VALIDATION_FAILED`；
+6. 重算 SHA-256 与头区 `sha256` 一致 → 不符判 `VALIDATION_FAILED`。
 
-完整性校验通过后，状态码沿用 `.meta.status` 记录的取值；已记录的 `PARTIAL_SUCCESS`、
+完整性校验通过后，状态码沿用头区 `status` 记录的取值；已记录的 `PARTIAL_SUCCESS`、
 `DATA_STALE` 等非成功态不会被升级成 `SUCCESS`。
 
 ## 2. (a) 统一状态码映射（七态）
@@ -51,7 +55,7 @@ SHA-256 与字节数在落盘前由正文计算，随 `.meta` 一起写入。
 | `DATA_STALE` | 快照完整，但数据年龄超过 `-stale-after` 阈值 | `sourceDbMtime` 距今秒数超过给定阈值 | 一般不重试；按业务决定是否继续采信 |
 | `RESOURCE_LOCKED` | 资源被其它进程独占，连读都读不到 | 文件被对方以独占共享模式打开；或读取命中权限异常 | 可退避后重试 |
 | `RESOURCE_MISSING` | 快照正文文件不存在 | 结果文件被删除、路径错误 | 不重试；检查输出路径 |
-| `VALIDATION_FAILED` | 完整性校验未过 | 正文截断、字节被改写、指纹不符、`.meta` 缺失/损坏、字节数不符、空文件、会话库本身损坏 | 不重试；产物不可信，需重新生成 |
+| `VALIDATION_FAILED` | 完整性校验未过 | 正文截断、字节被改写、指纹不符、头区缺失/损坏、字节数不符、空文件、会话库本身损坏 | 不重试；产物不可信，需重新生成 |
 | `UNKNOWN_ERROR` | 未归类的读取/序列化错误 | 未列入上述分类的异常 | 可重试；仍失败转人工排查 |
 
 补充口径：
@@ -85,18 +89,18 @@ SHA-256 与字节数在落盘前由正文计算，随 `.meta` 一起写入。
 
 把「快照新」当成「数据新」会误判新鲜度，过期判断只依据 `dataAgeSeconds` 与 `-stale-after`。
 
-伴随文件 `<path>.meta` 在上述字段之外还携带完整性指纹字段（见第 4 节）。
+快照文件头区在上述字段之外还携带完整性指纹字段（见第 4 节）。
 
 ## 4. (c) Evidence JSON Schema（本工具字段）
 
-### 4.1 伴随元信息文件 `<path>.meta`
+### 4.1 快照文件头区 Meta
 
-JSON Schema（draft-07）：
+头区是快照文件第二行的单行 JSON（首行为 Magic，第三行为空行）。JSON Schema（draft-07）：
 
 ```json
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "tgsearch snapshot sidecar meta",
+  "title": "tgsearch snapshot header meta",
   "type": "object",
   "additionalProperties": false,
   "required": ["tool", "writtenAt", "status", "sha256", "size"],
@@ -254,19 +258,21 @@ JSON Schema（draft-07）：
 
 | 故障 | 注入方式 | 判定状态码 |
 | --- | --- | --- |
-| 正文截断 | 保留正文前半段覆写 | `VALIDATION_FAILED` |
-| 字节翻转 | 正文中段某字节 XOR 0xFF | `VALIDATION_FAILED` |
-| SHA 不符 | `.meta` 里写成错误哈希 | `VALIDATION_FAILED` |
-| 伴随 meta 缺失 | 删除 `.meta` | `VALIDATION_FAILED` |
-| 空文件 | 正文覆写为 0 字节 | `VALIDATION_FAILED` |
-| 字节数不符 | `.meta.size` 加 1 | `VALIDATION_FAILED` |
-| meta JSON 损坏 | `.meta` 写成未闭合 JSON | `VALIDATION_FAILED` |
-| 正文缺失 | 删除正文文件 | `RESOURCE_MISSING` |
-| 记录快照兜底 | `.meta.status = PARTIAL_SUCCESS`，正文完整 | `PARTIAL_SUCCESS` |
-| 记录数据过期 | `.meta.status = DATA_STALE`，正文完整 | `DATA_STALE` |
-| 记录占用 | `.meta.status = RESOURCE_LOCKED`，正文完整 | `RESOURCE_LOCKED` |
-| 记录缺资源 | `.meta.status = RESOURCE_MISSING`，正文完整 | `RESOURCE_MISSING` |
-| 记录校验失败 | `.meta.status = VALIDATION_FAILED`，正文完整 | `VALIDATION_FAILED` |
-| 记录未知错误 | `.meta.status = UNKNOWN_ERROR`，正文完整 | `UNKNOWN_ERROR` |
+| 正文截断 | 保留文件前半段覆写 | `VALIDATION_FAILED` |
+| 字节翻转 | 正文区域某字节 XOR 0xFF | `VALIDATION_FAILED` |
+| SHA 不符 | 头区写成错误哈希 | `VALIDATION_FAILED` |
+| 头区缺失 | 文件只保留正文，无 Magic/头区/空行 | `VALIDATION_FAILED` |
+| 空文件 | 文件覆写为 0 字节 | `VALIDATION_FAILED` |
+| 字节数不符 | 头区 `size` 加 1 | `VALIDATION_FAILED` |
+| 头区 JSON 损坏 | 头区写成未闭合 JSON | `VALIDATION_FAILED` |
+| 正文缺失 | 删除快照文件 | `RESOURCE_MISSING` |
+| rename 前崩溃 | 临时文件已写、未提交正式文件 | `RESOURCE_MISSING` |
+| rename 后头区不可用 | 正式文件只有正文、头区缺失 | `VALIDATION_FAILED` |
+| 记录快照兜底 | 头区 `status = PARTIAL_SUCCESS`，正文完整 | `PARTIAL_SUCCESS` |
+| 记录数据过期 | 头区 `status = DATA_STALE`，正文完整 | `DATA_STALE` |
+| 记录占用 | 头区 `status = RESOURCE_LOCKED`，正文完整 | `RESOURCE_LOCKED` |
+| 记录缺资源 | 头区 `status = RESOURCE_MISSING`，正文完整 | `RESOURCE_MISSING` |
+| 记录校验失败 | 头区 `status = VALIDATION_FAILED`，正文完整 | `VALIDATION_FAILED` |
+| 记录未知错误 | 头区 `status = UNKNOWN_ERROR`，正文完整 | `UNKNOWN_ERROR` |
 
 核心断言：以上任何一条都不得被判 `SUCCESS`。

@@ -161,8 +161,8 @@ func silentDirectMiss(err error) bool {
 
 // writeResult 把结果写到文件或标准输出。
 //
-// 落盘走 evidence 快照：同目录临时文件 + 原子替换，SHA-256 与字节数随
-// 伴随 `.meta` 一起落盘；标准输出路径不落盘、不产生伴随文件。
+// 落盘走 evidence 快照：单文件头区 + 正文，同目录临时文件后一次原子替换，
+// SHA-256 与字节数写进文件头区；标准输出路径不落盘。
 // 这里统一重排一次 JSON，保证直连紧凑版与本地缩进版可读性一致。
 func writeResult(body []byte, outPath string, m readMeta) error {
 	var pretty any

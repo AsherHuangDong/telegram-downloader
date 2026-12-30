@@ -5,15 +5,17 @@
 // 不能把它当成一份可信的成功结果继续用。
 //
 // 本包只做三件事：
-//  1. 原子落盘：先写同目录临时文件，fsync 后再原子替换，不跨目录 rename；
-//  2. 完整性指纹：随正文一起落盘 SHA-256、字节数与运行元信息到同名 .meta 伴随文件；
-//  3. 先校验后解析：回读时先确认文件存在、伴随元信息完整、正文非空、字节数与
+//  1. 原子落盘：正文与头区元信息合并在同一个文件里，写同目录临时文件、fsync
+//     后做一次原子替换，不存在「正文已新、头区仍旧」的中间态；
+//  2. 完整性指纹：SHA-256、字节数与运行元信息写在文件头部头区，随正文一起提交；
+//  3. 先校验后解析：回读时先确认文件存在、头区可解析、正文非空、字节数与
 //     指纹一致，任何一项不过都判非成功态，绝不允许回落到 SUCCESS。
 //
 // 本包不接触下载链路，也不写 session/kv.db，可被 CLI 与单测独立使用。
 package evidence
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +24,9 @@ import (
 	"path/filepath"
 	"time"
 )
+
+// Magic 是快照文件首行的固定标识，用来把证据快照和普通 JSON 文件区分开。
+const Magic = "# tgsearch-evidence v1"
 
 // 七个统一状态码（与 tgsearch 的 readMeta 状态一一对齐）。
 //
@@ -38,16 +43,20 @@ const (
 	StatusResourceLocked = "RESOURCE_LOCKED"
 	// StatusResourceMissing 快照正文文件不存在。
 	StatusResourceMissing = "RESOURCE_MISSING"
-	// StatusValidationFailed 完整性校验未过：元信息缺失/损坏、正文截断、字节被改写、指纹不符等。
+	// StatusValidationFailed 完整性校验未过：头区缺失/损坏、正文截断、字节被改写、指纹不符等。
 	StatusValidationFailed = "VALIDATION_FAILED"
 	// StatusUnknownError 未归类的读取错误。
 	StatusUnknownError = "UNKNOWN_ERROR"
 )
 
-// Meta 是随快照正文一起落盘的运行元信息与完整性指纹。
+// Meta 是写在快照文件头区的运行元信息与完整性指纹。
 //
-// 字段名与 tgsearch 结果 JSON 里的 meta 块保持一致；伴随文件为
-// `<快照路径>.meta`，内容是下面这个结构体的 JSON。
+// 文件布局（单文件，一次原子提交）：
+//
+//	# tgsearch-evidence v1          // 首行 Magic
+//	{"tool":"tgsearch",...}         // 头区 Meta JSON（单行）
+//	                                 // 空行分隔
+//	<结果正文 JSON>                  // 正文
 type Meta struct {
 	// Tool 产出这份快照的工具名，固定 "tgsearch"。
 	Tool string `json:"tool"`
@@ -100,16 +109,18 @@ func fail(code string, err error) error {
 	return &SnapError{Code: code, Err: err}
 }
 
-// MetaPath 返回伴随元信息文件路径。
-func MetaPath(snapshotPath string) string {
-	return snapshotPath + ".meta"
-}
+// errInvalid 是头区/正文结构不合规的内部错误。
+var errInvalid = errors.New("快照结构不合规")
+
+// afterTmpHook 仅供测试注入：临时文件写完、尚未 rename 时调用。
+// 返回非 nil 就模拟「这一步之后进程崩溃」，不做原子替换。
+var afterTmpHook func(path string) error
 
 // WriteSnapshot 原子落盘一份结果快照。
 //
-// 流程：在正文同目录写 `<path>.tmp`、`<path>.meta.tmp` → fsync →
-// 原子替换为 `<path>` 与 `<path>.meta`。临时文件与目标在同一目录，
-// 保证 rename/os.replace 不跨盘；任何一步失败都清理残留临时文件。
+// 流程：正文与头区合并成单文件 → 在同目录写临时文件并 fsync → 一次原子替换
+// 为正式文件。头区和正文在同一次 rename 里提交，要么都新、要么都旧，
+// 不存在「正文已落新文件、头区还是旧的」可被读成 SUCCESS 的中间态。
 //
 // meta 里的 sha256 / size 由正文计算后覆盖写入；status 留空记 SUCCESS。
 func WriteSnapshot(path string, body []byte, meta Meta) error {
@@ -128,29 +139,35 @@ func WriteSnapshot(path string, body []byte, meta Meta) error {
 		meta.Status = StatusSuccess
 	}
 
-	metaRaw, err := json.MarshalIndent(meta, "", "  ")
+	headerRaw, err := json.Marshal(meta)
 	if err != nil {
 		return fail(StatusUnknownError, err)
 	}
 
-	tmpBody := path + ".tmp"
-	tmpMeta := MetaPath(path) + ".tmp"
+	var buf bytes.Buffer
+	buf.WriteString(Magic)
+	buf.WriteByte('\n')
+	buf.Write(headerRaw)
+	buf.WriteByte('\n')
+	buf.WriteByte('\n')
+	buf.Write(body)
+	content := buf.Bytes()
 
-	if err := writeFileSync(tmpBody, body, 0o644); err != nil {
+	tmpBody := path + ".tmp"
+	if err := writeFileSync(tmpBody, content, 0o644); err != nil {
 		return fail(StatusUnknownError, err)
 	}
-	if err := writeFileSync(tmpMeta, metaRaw, 0o600); err != nil {
-		_ = os.Remove(tmpBody)
-		return fail(StatusUnknownError, err)
+
+	// 测试注入点：临时文件已写但 rename 之前崩溃。
+	if afterTmpHook != nil {
+		if hookErr := afterTmpHook(tmpBody); hookErr != nil {
+			_ = os.Remove(tmpBody)
+			return fail(StatusUnknownError, hookErr)
+		}
 	}
 
 	if err := atomicReplace(tmpBody, path); err != nil {
 		_ = os.Remove(tmpBody)
-		_ = os.Remove(tmpMeta)
-		return fail(StatusUnknownError, err)
-	}
-	if err := atomicReplace(tmpMeta, MetaPath(path)); err != nil {
-		_ = os.Remove(tmpMeta)
 		return fail(StatusUnknownError, err)
 	}
 	return nil
@@ -166,49 +183,35 @@ type Result struct {
 
 // ReadSnapshot 先校验后解析地回读一份快照。
 //
-// 校验顺序：正文存在 → 伴随元信息存在且可解析 → 正文可读 → 正文非空 →
-// 字节数一致 → SHA-256 一致。任一环节失败都返回非成功态，绝不返回 SUCCESS。
+// 校验顺序：文件存在 → 头区可解析 → 正文可读 → 正文非空 → 字节数一致 →
+// SHA-256 一致。任一环节失败都返回非成功态，绝不返回 SUCCESS。
 // 完整性校验通过后，状态码沿用 meta 里记录的状态（例如 DATA_STALE /
 // PARTIAL_SUCCESS 不会被升级成 SUCCESS）。
 func ReadSnapshot(path string) (*Result, error) {
-	// 1. 正文是否存在、能不能 stat。
-	bStat, err := os.Stat(path)
+	// 1. 文件是否存在、能不能 stat。
+	if _, err := os.Stat(path); err != nil {
+		return nil, fail(classifyReadErr(err), err)
+	}
+
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fail(classifyReadErr(err), err)
 	}
 
-	// 2. 伴随元信息是否存在。
-	metaRaw, err := os.ReadFile(MetaPath(path))
+	meta, body, err := ParseSnapshot(data)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, fail(StatusValidationFailed, err)
-		}
-		return nil, fail(StatusValidationFailed, err)
-	}
-	var meta Meta
-	if err := json.Unmarshal(metaRaw, &meta); err != nil {
 		return nil, fail(StatusValidationFailed, err)
 	}
 
-	// 3. 读正文。
-	body, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fail(classifyReadErr(err), err)
-	}
-
-	// 4. 空文件不可信。
+	// 2. 空文件不可信。
 	if len(body) == 0 {
 		return nil, fail(StatusValidationFailed, errors.New("快照正文为空"))
 	}
-	if bStat.Size() != int64(len(body)) {
-		return nil, fail(StatusValidationFailed,
-			errors.New("正文大小与文件状态不符"))
-	}
-
-	// 5. 字节数与指纹双重比对。
+	// 3. 字节数比对。
 	if meta.Size != int64(len(body)) {
 		return nil, fail(StatusValidationFailed, errors.New("元信息记录的字节数与正文不符"))
 	}
+	// 4. 指纹比对。
 	sum := sha256.Sum256(body)
 	if hex.EncodeToString(sum[:]) != meta.SHA256 {
 		return nil, fail(StatusValidationFailed, errors.New("SHA-256 指纹不符"))
@@ -220,6 +223,35 @@ func ReadSnapshot(path string) (*Result, error) {
 		res.Status = StatusSuccess
 	}
 	return res, nil
+}
+
+// ParseSnapshot 从字节内容里拆出头区 Meta 与正文，不做完整性校验。
+// 供自查脚本等入口复用解析逻辑。
+func ParseSnapshot(data []byte) (Meta, []byte, error) {
+	nl1 := bytes.IndexByte(data, '\n')
+	if nl1 < 0 {
+		return Meta{}, nil, errInvalid
+	}
+	if string(data[:nl1]) != Magic {
+		return Meta{}, nil, errInvalid
+	}
+	rest := data[nl1+1:]
+	nl2 := bytes.IndexByte(rest, '\n')
+	if nl2 < 0 {
+		return Meta{}, nil, errInvalid
+	}
+	headerRaw := rest[:nl2]
+	rest2 := rest[nl2+1:]
+	if !bytes.HasPrefix(rest2, []byte("\n")) {
+		return Meta{}, nil, errInvalid
+	}
+	body := rest2[1:]
+
+	var meta Meta
+	if err := json.Unmarshal(headerRaw, &meta); err != nil {
+		return Meta{}, nil, err
+	}
+	return meta, body, nil
 }
 
 // classifyReadErr 把读取期错误归到七态：缺文件 → RESOURCE_MISSING，

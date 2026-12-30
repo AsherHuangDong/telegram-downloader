@@ -1,8 +1,10 @@
 package evidence
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -20,29 +22,38 @@ func writeHealthy(t *testing.T, dir, name string, meta Meta) string {
 	return path
 }
 
-// readMetaFile 直接读回伴随元信息（绕过 ReadSnapshot，供故障注入改字段）。
-func readMetaFile(t *testing.T, path string) Meta {
+// parseFile 直接解析磁盘上的快照文件（绕过完整性校验），供故障注入取头区与正文。
+func parseFile(t *testing.T, path string) (Meta, []byte) {
 	t.Helper()
-	raw, err := os.ReadFile(MetaPath(path))
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("读伴随 meta 失败: %v", err)
+		t.Fatalf("读快照失败: %v", err)
 	}
-	var m Meta
-	if err := json.Unmarshal(raw, &m); err != nil {
-		t.Fatalf("解析伴随 meta 失败: %v", err)
+	m, body, err := ParseSnapshot(raw)
+	if err != nil {
+		t.Fatalf("解析快照失败: %v", err)
 	}
-	return m
+	return m, body
 }
 
-// writeMetaFile 直接覆写伴随 meta（不经过 WriteSnapshot 的哈希流程）。
-func writeMetaFile(t *testing.T, path string, m Meta) {
+// rewriteHeader 改写完头区 Meta 后，按单文件格式重新组装落盘（绕过哈希流程）。
+func rewriteHeader(t *testing.T, path string, mutate func(*Meta)) {
 	t.Helper()
-	raw, err := json.MarshalIndent(m, "", "  ")
+	m, body := parseFile(t, path)
+	mutate(&m)
+	headerRaw, err := json.Marshal(m)
 	if err != nil {
-		t.Fatalf("序列化 meta 失败: %v", err)
+		t.Fatalf("序列化头区失败: %v", err)
 	}
-	if err := os.WriteFile(MetaPath(path), raw, 0o600); err != nil {
-		t.Fatalf("覆写 meta 失败: %v", err)
+	var buf bytes.Buffer
+	buf.WriteString(Magic)
+	buf.WriteByte('\n')
+	buf.Write(headerRaw)
+	buf.WriteByte('\n')
+	buf.WriteByte('\n')
+	buf.Write(body)
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("覆写快照失败: %v", err)
 	}
 }
 
@@ -62,18 +73,22 @@ func TestRoundTripHealthy(t *testing.T) {
 		t.Fatalf("正文回读不一致:\n got=%s\n want=%s", res.Body, testBody)
 	}
 	if res.Meta.SHA256 == "" || res.Meta.Size == 0 {
-		t.Fatal("伴随 meta 必须带 sha256 与 size")
+		t.Fatal("头区必须带 sha256 与 size")
+	}
+
+	// 落盘文件首行必须是 Magic。
+	raw, _ := os.ReadFile(path)
+	if !bytes.HasPrefix(raw, []byte(Magic+"\n")) {
+		t.Fatalf("文件首行应为 Magic: %q", raw[:min(len(Magic)+1, len(raw))])
 	}
 
 	// 不应残留临时文件。
-	for _, p := range []string{path + ".tmp", MetaPath(path) + ".tmp"} {
-		if _, err := os.Stat(p); !os.IsNotExist(err) {
-			t.Fatalf("临时文件残留: %s", p)
-		}
+	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("临时文件残留: %s.tmp", path)
 	}
 }
 
-// TestAtomicReplaceOverwrites 二次落盘覆盖旧正文与 meta，不残留临时文件。
+// TestAtomicReplaceOverwrites 二次落盘覆盖旧正文与头区，不残留临时文件。
 func TestAtomicReplaceOverwrites(t *testing.T) {
 	dir := t.TempDir()
 	path := writeHealthy(t, dir, "result.json", Meta{Status: StatusSuccess})
@@ -92,10 +107,8 @@ func TestAtomicReplaceOverwrites(t *testing.T) {
 	if res.Status != StatusPartialSuccess {
 		t.Fatalf("覆盖后状态应为 PARTIAL_SUCCESS，实际 %s", res.Status)
 	}
-	for _, p := range []string{path + ".tmp", MetaPath(path) + ".tmp"} {
-		if _, err := os.Stat(p); !os.IsNotExist(err) {
-			t.Fatalf("二次写后临时文件残留: %s", p)
-		}
+	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("二次写后临时文件残留: %s.tmp", path)
 	}
 }
 
@@ -125,9 +138,7 @@ func TestHundredReadsNoCrash(t *testing.T) {
 			t.Fatalf("第 %d 次读取报错: %v", i, err)
 		}
 		if res.Status != StatusSuccess {
-			if res.Status != StatusSuccess {
-				falseSuccess++
-			}
+			falseSuccess++
 			t.Fatalf("第 %d 次读取状态应为 SUCCESS，实际 %s", i, res.Status)
 		}
 		if string(res.Body) != testBody {
@@ -159,34 +170,35 @@ func TestFaultInjectionNeverSuccess(t *testing.T) {
 		{
 			name: "正文截断",
 			mutate: func(t *testing.T, path string) {
-				body, _ := os.ReadFile(path)
-				half := body[:len(body)/2]
-				_ = os.WriteFile(path, half, 0o644)
+				raw, _ := os.ReadFile(path)
+				_ = os.WriteFile(path, raw[:len(raw)/2], 0o644)
 			},
 			wantCode: StatusValidationFailed,
 		},
 		{
 			name: "正文字节翻转",
 			mutate: func(t *testing.T, path string) {
-				body, _ := os.ReadFile(path)
-				body[len(body)/2] ^= 0xFF
-				_ = os.WriteFile(path, body, 0o644)
+				raw, _ := os.ReadFile(path)
+				// 翻转正文区域（跳过前两行头区）里的一个字节。
+				idx := len(raw) - 1
+				raw[idx] ^= 0xFF
+				_ = os.WriteFile(path, raw, 0o644)
 			},
 			wantCode: StatusValidationFailed,
 		},
 		{
-			name: "meta 记录的 SHA-256 不符",
+			name: "头区记录的 SHA-256 不符",
 			mutate: func(t *testing.T, path string) {
-				m := readMetaFile(t, path)
-				m.SHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
-				writeMetaFile(t, path, m)
+				rewriteHeader(t, path, func(m *Meta) {
+					m.SHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
+				})
 			},
 			wantCode: StatusValidationFailed,
 		},
 		{
-			name: "伴随 meta 缺失",
+			name: "头区缺失（仅正文）",
 			mutate: func(t *testing.T, path string) {
-				_ = os.Remove(MetaPath(path))
+				_ = os.WriteFile(path, []byte(testBody), 0o644)
 			},
 			wantCode: StatusValidationFailed,
 		},
@@ -198,18 +210,25 @@ func TestFaultInjectionNeverSuccess(t *testing.T) {
 			wantCode: StatusValidationFailed,
 		},
 		{
-			name: "meta 记录的字节数不符",
+			name: "头区记录的字节数不符",
 			mutate: func(t *testing.T, path string) {
-				m := readMetaFile(t, path)
-				m.Size = m.Size + 1
-				writeMetaFile(t, path, m)
+				rewriteHeader(t, path, func(m *Meta) {
+					m.Size = m.Size + 1
+				})
 			},
 			wantCode: StatusValidationFailed,
 		},
 		{
-			name: "meta JSON 损坏",
+			name: "头区 JSON 损坏",
 			mutate: func(t *testing.T, path string) {
-				_ = os.WriteFile(MetaPath(path), []byte("{\"sha256\": \"未闭合"), 0o600)
+				var buf bytes.Buffer
+				buf.WriteString(Magic)
+				buf.WriteByte('\n')
+				buf.WriteString("{\"sha256\": \"未闭合")
+				buf.WriteByte('\n')
+				buf.WriteByte('\n')
+				buf.WriteString(testBody)
+				_ = os.WriteFile(path, buf.Bytes(), 0o644)
 			},
 			wantCode: StatusValidationFailed,
 		},
@@ -252,7 +271,7 @@ func TestFaultInjectionNeverSuccess(t *testing.T) {
 		},
 	}
 
-	// 记录型非成功态在写入时就把 wantCode 带进 meta。
+	// 记录型非成功态在写入时就把 wantCode 带进头区。
 	recorded := map[string]bool{
 		StatusPartialSuccess:   true,
 		StatusDataStale:        true,
@@ -295,6 +314,68 @@ func TestFaultInjectionNeverSuccess(t *testing.T) {
 		t.Fatalf("故障注入中有 %d 次被误判 SUCCESS", falseSuccess)
 	}
 	t.Logf("故障注入矩阵：%d 条用例，误判 SUCCESS 0 次", len(cases))
+}
+
+// TestInterruptionBeforeRename 注入点 1：临时文件已写、rename 之前进程崩溃。
+// 正式文件不存在，读取只能判缺资源，绝不允许是 SUCCESS。
+func TestInterruptionBeforeRename(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "result.json")
+
+	oldHook := afterTmpHook
+	defer func() { afterTmpHook = oldHook }()
+	afterTmpHook = func(tmp string) error {
+		return fmt.Errorf("模拟 rename 前崩溃")
+	}
+
+	err := WriteSnapshot(path, []byte(testBody), Meta{Status: StatusSuccess})
+	if err == nil {
+		t.Fatal("注入崩溃后 WriteSnapshot 应返回错误")
+	}
+
+	// 正式文件未提交，应当缺失；临时文件已清理。
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Fatal("崩溃前不应存在正式快照文件")
+	}
+	if _, statErr := os.Stat(path + ".tmp"); !os.IsNotExist(statErr) {
+		t.Fatal("崩溃后临时文件应被清理")
+	}
+
+	res, readErr := ReadSnapshot(path)
+	code := ErrorCode(readErr)
+	if res != nil {
+		code = res.Status
+	}
+	if code == StatusSuccess {
+		t.Fatalf("中断态被判 SUCCESS")
+	}
+	if code != StatusResourceMissing {
+		t.Fatalf("期望 RESOURCE_MISSING，实际 %s（err=%v）", code, readErr)
+	}
+}
+
+// TestInterruptionAfterRenameHeaderUnavailable 注入点 2：rename 已发生，
+// 但落下来的文件头区尚不可用（只有正文、没有 Magic/头区/空行）。
+// 读取必须判 VALIDATION_FAILED，绝不允许是 SUCCESS。
+func TestInterruptionAfterRenameHeaderUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "result.json")
+	// 模拟「替换完成瞬间只写进了正文」的中间态。
+	if err := os.WriteFile(path, []byte(testBody), 0o644); err != nil {
+		t.Fatalf("写中间态失败: %v", err)
+	}
+
+	res, readErr := ReadSnapshot(path)
+	code := ErrorCode(readErr)
+	if res != nil {
+		code = res.Status
+	}
+	if code == StatusSuccess {
+		t.Fatal("头区不可用的中间态被判 SUCCESS")
+	}
+	if code != StatusValidationFailed {
+		t.Fatalf("期望 VALIDATION_FAILED，实际 %s（err=%v）", code, readErr)
+	}
 }
 
 // TestClassifyReadErr 错误归类口径：缺文件 → MISSING，权限 → LOCKED，其余 → UNKNOWN。
