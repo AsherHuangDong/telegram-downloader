@@ -184,6 +184,14 @@ go test ./internal/download/ ./internal/store/ ./internal/telegram/ ./internal/l
 - **高 DPI 取证不依赖窗口截图**：CU 权限被占时，用 `@wailsio/runtime` 夹具替身 + vite + headless Chrome 渲染**真实组件与真实 style.css**，页面里挂度量（`docOverflowX/Y`、元素 rect、非祖孙重叠、被裁），三档 DPR 各出一图。比肉眼看截图更能判「有没有重叠/裁切」。
 - **启退 20 次脚本**：`kvcheck`（store.OpenKVWithTimeout + Verify）预检 → 记录 sha256 → `Start-Process -WindowStyle Hidden`（`MainWindowHandle=0`，不抢桌面）→ EnumWindows 对 pid 所有窗口发 `WM_CLOSE` → 等退出（超时才强杀并计数）→ 查残留进程 → 再 kvcheck。20/20、forced=0、kvBad=0、residual=0 才算过。
 
+## 任务卡失败组（Phase64，2026-12-31）
+
+- **失败原因按 `error_code` 聚合**：任务卡在渲染前 `files.filter(status==="failed")` 聚合出 `{code,count}`，一行显示 `失败原因  not_found ×4  network ×1`；码为空统一显示 `unknown`。别再只留一句「失败 N 个」——批量失败时用户要靠码判断是网络还是缺源。
+- **进度条不许「60% + 失败」混着说**：有失败项时进度条改灰底灰条（`.has-failed`/`.is-failed`），百分比文案写 `已完成 60%（失败 5）`，统计行末尾不再重复 `· 失败 N`。蓝色进度只表示「仍在正常推进」。
+- **失败组按钮顺序**：`重试全部失败`（只有失败项时 `btn-primary`）→ `继续未完成`（`btn-ghost`）→ `打开目录` → `移除`。
+- **`.task-actions` 必须有样式**：历史坑——该 class 完全没有 CSS，按钮 `inline-block` 挨着排，150% 缩放下「打开目录/移除」几乎贴住。现在是 `flex + gap:8px + margin-left:16px`，改动后回压 150% 量一次相邻间隙应为 8px。
+- **`.task-dir` 用省略号 + title**：`max-width:420px; min-width:0`，全文留在 `title`。超长目录（>200 字符）不许把按钮挤出视野。
+
 ## 参考文档
 
 - [skill/architecture.md](skill/architecture.md) — 分层与文件地图、数据流、SQLite 表结构、命名与环境变量。

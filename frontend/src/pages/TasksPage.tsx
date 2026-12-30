@@ -360,6 +360,20 @@ export function TasksPage({
                             : preparing && remembered.files
                             ? remembered.files
                             : task.files ?? [];
+                    // 失败原因按 error_code 聚合：同一个码只出一行，后面跟条数。
+                    // 以前只显示一句「下载失败」，有几个码混在一起时根本看不出是缺文件还是网络。
+                    const failReasons = files
+                        .filter((f) => f.status === "failed")
+                        .reduce<{code: string; count: number}[]>((acc, f) => {
+                            const code = (f.code ?? "").trim() || "unknown";
+                            const hit = acc.find((x) => x.code === code);
+                            if (hit) {
+                                hit.count++;
+                            } else {
+                                acc.push({code, count: 1});
+                            }
+                            return acc;
+                        }, []);
                     // 单文件任务把文件名提到任务行上，避免同一状态出现两次。
                     const single = files.length === 1 ? files[0] : null;
                     // 还没下完的行：失败、已取消、已暂停都算，继续时都能接着下。
@@ -417,20 +431,24 @@ export function TasksPage({
                                             取消
                                         </button>
                                     )}
+                                    {!running && !paused && task.failed > 0 && (
+                                        <button
+                                            className={
+                                                unfinished === task.failed
+                                                    ? "btn btn-primary btn-sm"
+                                                    : "btn btn-ghost btn-sm"
+                                            }
+                                            onClick={() => retryFailed(task.id)}
+                                        >
+                                            重试全部失败
+                                        </button>
+                                    )}
                                     {!running && !paused && unfinished > 0 && (
                                         <button
-                                            className="btn btn-primary btn-sm"
+                                            className="btn btn-ghost btn-sm"
                                             onClick={() => resumeUnfinished(task.id)}
                                         >
                                             继续未完成
-                                        </button>
-                                    )}
-                                    {!running && !paused && task.failed > 0 && (
-                                        <button
-                                            className="btn btn-ghost btn-sm"
-                                            onClick={() => retryFailed(task.id)}
-                                        >
-                                            只重试失败项
                                         </button>
                                     )}
                                     {!running && !paused && (
@@ -452,9 +470,15 @@ export function TasksPage({
                                 </div>
                             </div>
 
-                            <div className="progress-bar">
+                            <div
+                                className={`progress-bar${
+                                    task.failed > 0 ? " has-failed" : ""
+                                }`}
+                            >
                                 <div
-                                    className="progress-fill"
+                                    className={`progress-fill${
+                                        task.failed > 0 ? " is-failed" : ""
+                                    }`}
                                     style={{width: `${shownPercent}%`}}
                                 />
                             </div>
@@ -464,8 +488,14 @@ export function TasksPage({
                                     {formatSize(shownDownloaded)} /{" "}
                                     {formatSize(shownTotal)}
                                 </span>
-                                <span className="stat-percent">
-                                    {shownPercent}%
+                                <span
+                                    className={`stat-percent${
+                                        task.failed > 0 ? " is-warn" : ""
+                                    }`}
+                                >
+                                    {task.failed > 0
+                                        ? `已完成 ${shownPercent}%（失败 ${task.failed}）`
+                                        : `${shownPercent}%`}
                                 </span>
                                 {running &&
                                     (preparing ? (
@@ -484,9 +514,25 @@ export function TasksPage({
                                     ))}
                                 <span>
                                     完成 {task.completed}/{task.total}
-                                    {task.failed > 0 && ` · 失败 ${task.failed}`}
                                 </span>
                             </div>
+
+                            {failReasons.length > 0 && (
+                                <div className="fail-reasons">
+                                    <span className="fail-reasons-label">
+                                        失败原因
+                                    </span>
+                                    {failReasons.map((r) => (
+                                        <span
+                                            key={r.code}
+                                            className="fail-code"
+                                            title={`error_code=${r.code}`}
+                                        >
+                                            {r.code} ×{r.count}
+                                        </span>
+                                    ))}
+                                </div>
+                            )}
 
                             {task.error && (
                                 <ErrorAlert
