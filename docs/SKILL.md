@@ -138,8 +138,33 @@ go test ./internal/download/ ./internal/store/ ./internal/telegram/ ./internal/l
 | `-jobs` | 批量并发 1–5（进程内并发；**不要**并起多个进程抢 bbolt） |
 | `-direct` | `auto`（默认）/ `on` / `off` |
 | `-global` | 不指定会话：在账号能访问的全部会话里搜（`messages.searchGlobal`）。`-chat` 留空或给 `0` 也等价于此 |
+| `-stale-after` | 会话库最后写入距今超过 N 秒就标 `DATA_STALE`；`0`（默认）不判定。过期不阻断结果，只写在 `meta.status` 里 |
 
 限制：批量模式服务端单次最多 50 条（tgsearch 会自动分片拼接）；结果里 `kind` 原样回填，`media` 是本地筛（服务端只有 photo/document 过滤器）；下载器没开接口时自动回落快照，每次多约 1 秒。**全局搜索**（`-global` / 空 `-chat`）时顶层 `chatId=0`、`chatTitle=全部会话`，`hits[]` 每条都带 `chatId/chatTitle/chatUsername/chatKind`，调用方按会话分桶自己挑；实测全局配 `-kind document` 服务器不给结果（`scanned=0`），跨会话搜一律用默认 `all` 或 `media`。
+
+## 读取元信息与状态码（Session Read Stability v1，2026-12-30）
+
+每次搜索的结果 JSON 多一个 `meta`（批量模式每条 item 各带一份），原有字段一个没动：
+
+```json
+"meta": {
+  "readMode": "local",          // direct / local / snapshot
+  "databaseLocked": false,
+  "snapshotCreatedAt": "2026-12-30T15:07:31Z",  // 仅 snapshot 模式有
+  "sourceDbMtime": "2026-12-29T14:01:19Z",
+  "dataAgeSeconds": 90372,
+  "readAt": "2026-12-30T15:07:31Z",
+  "status": "SUCCESS",
+  "errorCode": null,
+  "warnings": []
+}
+```
+
+- 三个时间分开记：`snapshotCreatedAt` 只说明快照何时生成，`sourceDbMtime` 才是数据最后一次被写的时间，`readAt` 是本次读取时刻。**不要把 snapshotCreatedAt 当数据新鲜度**。
+- `status` 取值：`SUCCESS` / `PARTIAL_SUCCESS`（快照兜底）/ `DATA_STALE`（超过 `-stale-after`）/ `RESOURCE_LOCKED` / `RESOURCE_MISSING` / `VALIDATION_FAILED` / `UNKNOWN_ERROR`；非成功态时 `errorCode` 与 `status` 同值。
+- 失败仍走 rc=1，但 stderr 带机读前缀：`[tgsearch] 失败: error_code=RESOURCE_LOCKED …`，调用方据此决定要不要重试。
+- 会话库被占**必定秒级返回**：`open bolt` 只用 250ms 短探，占着就转快照；连读都不允许（对方 `FileShare.None`）则立刻报 `RESOURCE_LOCKED`，不等锁。
+- 快照路径对原库零写入（单测按 SHA-256 比对）；`local` 模式是正常连接，Telegram 会写 session 状态，属既有的预期行为。
 
 ## 参考文档
 
