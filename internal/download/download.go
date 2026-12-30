@@ -381,6 +381,9 @@ func (p *Progress) OnDone(elem downloader.Elem, err error) {
 	default:
 		state.Status = StatusFailed
 		state.Error = err.Error()
+		// 分类码要和文案一起给：界面上「文案 + 码 + 详情」三件套缺一不可，
+		// 这里不补的话沙箱/断网这类非 Telegram 错误到了前端就只有一句中文。
+		state.Code = apperr.CodeOf(err)
 	}
 
 	snapshot := *state

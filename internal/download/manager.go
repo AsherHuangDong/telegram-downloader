@@ -234,6 +234,8 @@ type Manager struct {
 	rewriteExt bool
 	// dedupe 同内容只存一份（秒传）。默认开：用户要的就是「同一文件不占两份空间」。
 	dedupe bool
+	// chunkSource 可注入的分片来源（沙箱用）；nil 表示走 Telegram。
+	chunkSource func(*Elem) ChunkSource
 }
 
 // Options 是 Manager 的构造参数。
@@ -254,6 +256,10 @@ type Options struct {
 	Limit int
 	// Notify 进度回调（可为 nil）。第二个参数为 nil 表示这是任务级事件。
 	Notify func(Task, *FileProgress)
+	// ChunkSource 自定义分片来源（端到端沙箱用）。为 nil 时走 Telegram 的 upload.getFile；
+	// 置为非 nil 后，「链接 → 解析 → 分片 → 落盘 → 校验」整条链路跑的还是这里的真实代码，
+	// 只是把「分片从哪来」换成可注入的来源（本地 HTTP Range），不需要登录 Telegram。
+	ChunkSource func(*Elem) ChunkSource
 }
 
 // NewManager 创建任务管理器。
@@ -282,7 +288,8 @@ func NewManager(opts Options) *Manager {
 		activeTmp:          make(map[string]struct{}),
 		speed:              newRateLimiter(0),
 		// 秒传默认开启；设置页里可以关掉。
-		dedupe: true,
+		dedupe:      true,
+		chunkSource: opts.ChunkSource,
 	}
 	go m.monitorLoop()
 	return m
@@ -544,7 +551,7 @@ func (m *Manager) runOnce(taskID string, runCtx context.Context, seq int) {
 	}
 
 	pool := m.downloadPool()
-	if pool == nil {
+	if pool == nil && m.chunkSource == nil {
 		m.failPending(taskID, seq, "Telegram 下载连接未就绪，请重新登录后重试")
 		m.finish(taskID, seq, TaskFailed, "Telegram 下载连接未就绪")
 		return
@@ -1130,6 +1137,14 @@ func (m *Manager) exec(ctx context.Context, pool dcpool.Pool, taskID string,
 }
 
 // fetchOne 下载单个文件，负责引用失效后的重新解析与有限重试。
+// sourceFor 选分片来源：注入了自定义来源就用它（端到端沙箱），否则走 Telegram。
+func (m *Manager) sourceFor(pool dcpool.Pool, e *Elem) ChunkSource {
+	if m.chunkSource != nil {
+		return m.chunkSource(e)
+	}
+	return newChunkSource(pool, e.Media.DC, e.Media.InputFileLoc)
+}
+
 func (m *Manager) fetchOne(ctx context.Context, pool dcpool.Pool, taskID string,
 	e *Elem, progress *Progress) error {
 	start := e.Start
@@ -1147,7 +1162,7 @@ func (m *Manager) fetchOne(ctx context.Context, pool dcpool.Pool, taskID string,
 			}
 		}
 
-		var src chunkReader = newChunkSource(pool, e.Media.DC, e.Media.InputFileLoc)
+		var src chunkReader = m.sourceFor(pool, e)
 		if limiter := m.limiter(); limiter != nil {
 			// 全局限速：每个分片写盘前按额度等待，多个 worker 共享同一上限。
 			src = &throttledSource{src: src, limiter: limiter}

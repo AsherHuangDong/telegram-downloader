@@ -304,9 +304,9 @@ func NewChunkSource(pool dcpool.Pool, dc int, loc tg.InputFileLocationClass) Chu
 }
 
 // chunkReader 是 fetchFile 依赖的取片能力，抽成接口便于用假数据做测试。
-type chunkReader interface {
-	Chunk(ctx context.Context, offset int64, limit int64) ([]byte, error)
-}
+// chunkReader 是 fetchFile 需要的最小能力，等价于已导出的 ChunkSource。
+// Options.ChunkSource 用的就是 ChunkSource，端到端沙箱里注入本地 HTTP Range 实现。
+type chunkReader = ChunkSource
 
 func fetchFile(ctx context.Context, src chunkReader, f writerAt, size int64,
 	start int64, threads int, onProgress func(written int64)) (int64, error) {

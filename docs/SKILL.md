@@ -200,6 +200,24 @@ go test ./internal/download/ ./internal/store/ ./internal/telegram/ ./internal/l
 - **前端同口径**：`TasksPage.tsx` 的 `doneCount/failCount/totalCount` 从 `files` 推，不直接用 `task.completed/task.failed`；「重试全部失败」点下去禁用并显示「重试中…」，等后端快照变 `running/pending` 或 5 秒兜底再解锁。
 - 回归测试：`internal/download/retry_counts_test.go`（第一帧快照 + 完整计数序列 + 失败与下载中不并存 + 临时文件/断点为 0）。
 
+## 端到端验收（Phase66，2026-12-31）
+
+- **沙箱要跑真链路，只注入「分片从哪来」**：`download.Options.ChunkSource func(*Elem) ChunkSource`
+  （`Manager.sourceFor`）；为 nil 走 Telegram。别在沙箱里另写一套下载循环——并发分片、连续前缀、
+  断点、`.tmp → 改名`、校验都在 `fetchFile` 里，绕开它等于没验。
+- **沙箱必须同时注入 `PartialStore`**：`keepOrDropPartial` 在 `m.partials == nil` 时会直接删 `.tmp`
+  且不留断点记录，`ResumeUnfinished` 只能从头下——「断网续传」就变成假的。夹具用 `e2e.MemPartials`。
+- **断点位置取断点记录，不要取临时文件长度**：后面的分片先落盘会把 `.tmp` 长度顶到全量，
+  看起来「已下完」，实际中间有洞。证据用 `PartialRecord.Bytes` / `task.ResumeBytes`。
+- **最后一片不足 `ChunkSize`**：分片源实现要按 `resp.ContentLength` 决定读多少，按 `limit` 读满
+  就会 `unexpected EOF`（沙箱 8 条曾因此全灭）。
+- **报错要带码**：`Progress.OnDone` 失败分支补 `state.Code = apperr.CodeOf(err)`，
+  否则非 Telegram 错误到前端只有一句中文，破坏「文案 + 码 + 详情」。
+- **验收命令**（无 GUI、全程命令行）：`go run ./cmd/e2e -mode gen|sandbox|real|scan|report`；
+  证据落 `C:/Users/Public/e2e-tel-r10/`（`report.json`/`report.md`/`dl/`/`data-real/`）。
+  判据：字节数与源一致、SHA-256 与源一致、ffprobe 时长 > 0 或图片可解码、状态 `completed`、
+  `.tmp/.part` 归零、`kv.db` 前后可解析且键数不变；任一不达标退出码 1。
+
 ## 参考文档
 
 - [skill/architecture.md](skill/architecture.md) — 分层与文件地图、数据流、SQLite 表结构、命名与环境变量。
