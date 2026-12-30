@@ -27,6 +27,20 @@ export function TasksPage({
     // 之前只把错误放进页头那条提示里，用户视线在任务卡中间时根本看不到，
     // 点了没变化，体感就是「重试这个按钮坏了」。
     const [retrying, setRetrying] = useState<Record<string, boolean>>({});
+    // 「重试全部失败」在请求途中：按钮禁用并显示「重试中…」。
+    // 后端重试是一瞬间把整组行重置成排队中，这期间连点会排进两次重试，
+    // 界面上表现为失败数忽上忽下，所以这里直接挡住第二次点击。
+    const [retryingAll, setRetryingAll] = useState<Record<string, boolean>>({});
+    const clearRetryingAll = (taskId: string) => {
+        setRetryingAll((prev) => {
+            if (!prev[taskId]) {
+                return prev;
+            }
+            const next = {...prev};
+            delete next[taskId];
+            return next;
+        });
+    };
     const [rowError, setRowError] = useState<Record<string, string>>({});
     const rowKey = (taskId: string, chatId: number, messageId: number) =>
         `${taskId}:${chatId}:${messageId}`;
@@ -103,6 +117,25 @@ export function TasksPage({
         // 页面挂载时拉一次全量，实时更新靠事件推送。
         downloads.list().catch((err) => setError(errorMessage(err)));
     }, []);
+
+    // 后端已经把这一组切成「下载中/排队中」就解锁重试按钮：此时行与计数都已重置，
+    // 卡片走的是正常的下拉进度，不需要再挂着「重试中…」。
+    useEffect(() => {
+        setRetryingAll((prev) => {
+            let changed = false;
+            const next = {...prev};
+            for (const t of tasks) {
+                if (!next[t.id]) {
+                    continue;
+                }
+                if (t.status === "running" || t.status === "pending") {
+                    delete next[t.id];
+                    changed = true;
+                }
+            }
+            return changed ? next : prev;
+        });
+    }, [tasks]);
 
     const cancel = async (taskId: string) => {
         try {
@@ -209,20 +242,24 @@ export function TasksPage({
     };
 
     const retryFailed = async (taskId: string) => {
-        // 原地重试：还是这张卡，状态先乐观切回「下载中」，进度从 0 重新累计，
-        // 记住的旧百分比要清掉，否则会显示上一轮失败前的进度。
+        if (retryingAll[taskId]) {
+            return;
+        }
+        // 原地重试：还是这张卡，进度从 0 重新累计，记住的旧百分比要清掉，
+        // 否则会显示上一轮失败前的进度。
         delete lastKnown.current[taskId];
-        setOverride([taskId], "running");
+        setRetryingAll((prev) => ({...prev, [taskId]: true}));
+        // 后端会在同一时刻把行重置成排队中并推快照；状态一到就解锁，
+        // 万一事件丢了（比如刚好任务被移除），5 秒后也自动解锁，免得按钮一直禁用。
+        const guard = window.setTimeout(() => clearRetryingAll(taskId), 5000);
         try {
             await downloads.retryFailed(taskId);
             onRefresh();
         } catch (err) {
-            setOverrides((prev) => {
-                const next = {...prev};
-                delete next[taskId];
-                return next;
-            });
+            clearRetryingAll(taskId);
             setError(errorMessage(err));
+        } finally {
+            window.clearTimeout(guard);
         }
     };
 
@@ -376,6 +413,21 @@ export function TasksPage({
                         }, []);
                     // 单文件任务把文件名提到任务行上，避免同一状态出现两次。
                     const single = files.length === 1 ? files[0] : null;
+                    // 计数只从行状态推：组头「完成 x/y · 失败 n」、进度条、每行状态必须同一口径。
+                    // 后端也按同一口径算（internal/download 的 recount），这里再算一遍是双保险：
+                    // 就算收到的是旧快照，界面也不会出现「失败 1」和某行「下载中」并存。
+                    const doneCount =
+                        files.length > 0
+                            ? files.filter((f) => f.status === "completed").length
+                            : task.completed;
+                    const failCount =
+                        files.length > 0
+                            ? files.filter((f) => f.status === "failed").length
+                            : task.failed;
+                    const totalCount =
+                        files.length > 0
+                            ? Math.max(task.total ?? 0, files.length)
+                            : task.total;
                     // 还没下完的行：失败、已取消、已暂停都算，继续时都能接着下。
                     const unfinished = files.filter(
                         (f) => f.status !== "completed"
@@ -431,21 +483,26 @@ export function TasksPage({
                                             取消
                                         </button>
                                     )}
-                                    {!running && !paused && task.failed > 0 && (
+                                    {!running && !paused && failCount > 0 && (
                                         <button
                                             className={
-                                                unfinished === task.failed
+                                                unfinished === failCount
                                                     ? "btn btn-primary btn-sm"
                                                     : "btn btn-ghost btn-sm"
                                             }
+                                            disabled={!!retryingAll[task.id]}
+                                            title="重下这一组里所有失败的文件；已完成的不会重下"
                                             onClick={() => retryFailed(task.id)}
                                         >
-                                            重试全部失败
+                                            {retryingAll[task.id]
+                                                ? "重试中…"
+                                                : "重试全部失败"}
                                         </button>
                                     )}
                                     {!running && !paused && unfinished > 0 && (
                                         <button
                                             className="btn btn-ghost btn-sm"
+                                            disabled={!!retryingAll[task.id]}
                                             onClick={() => resumeUnfinished(task.id)}
                                         >
                                             继续未完成
@@ -472,12 +529,12 @@ export function TasksPage({
 
                             <div
                                 className={`progress-bar${
-                                    task.failed > 0 ? " has-failed" : ""
+                                    failCount > 0 ? " has-failed" : ""
                                 }`}
                             >
                                 <div
                                     className={`progress-fill${
-                                        task.failed > 0 ? " is-failed" : ""
+                                        failCount > 0 ? " is-failed" : ""
                                     }`}
                                     style={{width: `${shownPercent}%`}}
                                 />
@@ -490,11 +547,11 @@ export function TasksPage({
                                 </span>
                                 <span
                                     className={`stat-percent${
-                                        task.failed > 0 ? " is-warn" : ""
+                                        failCount > 0 ? " is-warn" : ""
                                     }`}
                                 >
-                                    {task.failed > 0
-                                        ? `已完成 ${shownPercent}%（失败 ${task.failed}）`
+                                    {failCount > 0
+                                        ? `已完成 ${shownPercent}%（失败 ${failCount}）`
                                         : `${shownPercent}%`}
                                 </span>
                                 {running &&
@@ -513,7 +570,7 @@ export function TasksPage({
                                         </>
                                     ))}
                                 <span>
-                                    完成 {task.completed}/{task.total}
+                                    完成 {doneCount}/{totalCount}
                                 </span>
                             </div>
 

@@ -2001,6 +2001,68 @@ func (m *Manager) emitFile(taskID string, seq int, fp FileProgress) {
 	m.onFileProgress(taskID, fp)
 }
 
+// recount 按文件行的当前状态重算完成 / 失败数（调用方持锁）。
+//
+// 这是任务卡计数的唯一来源：Completed / Failed 不再由事件累加，而是每次行状态变化后
+// 重新数一遍。以前两者各走一条路，重试时就会出现「组头说失败 1、某行已经在下载」。
+func recount(task *Task) {
+	completed, failed := 0, 0
+	for _, f := range task.Files {
+		switch f.Status {
+		case StatusCompleted:
+			completed++
+		case StatusFailed:
+			failed++
+		}
+	}
+	task.Completed, task.Failed = completed, failed
+}
+
+// prepareRunRowsLocked 在切到「下载中」的那一刻就把这一轮要跑的行重置成「排队中」，
+// 并按行状态重算整组计数（调用方持锁）。
+//
+// 这一步必须在推快照之前同步做：以前它留在 goroutine 里，还要先等上一轮退出（最长 5 秒），
+// 界面先收到「下载中 + 上一轮的失败行」，中间那段就是「失败 1 与下载中并存」、
+// 计数和进度条各说各话。
+func (m *Manager) prepareRunRowsLocked(taskID string, task *Task, items []ItemSpec) {
+	wanted := make(map[string]bool, len(items))
+	for _, item := range items {
+		wanted[progressKey(item.ChatID, item.MessageID)] = true
+	}
+	// 每行的字节基线跟着换：重试的行从 0 起算，已完成的文件保留原值。
+	bytes := make(map[string]int64, len(task.Files))
+	sum := int64(0)
+	for i := range task.Files {
+		f := &task.Files[i]
+		if wanted[progressKey(f.ChatID, f.MessageID)] {
+			f.Status = StatusPending
+			f.Downloaded = 0
+			f.Speed = 0
+			f.ETA = 0
+			f.Error = ""
+			f.Code = ""
+			f.Note = ""
+		}
+		bytes[progressKey(f.ChatID, f.MessageID)] = f.Downloaded
+		sum += f.Downloaded
+	}
+	// 组里已经完成的文件仍留在行里（它们本来就是这一组的一部分），
+	// 总条数按整组算：不能把「完成 1/3」写成「完成 0/2」。
+	if n := len(task.Items); n > task.Total {
+		task.Total = n
+	}
+	if len(task.Files) > task.Total {
+		task.Total = len(task.Files)
+	}
+	recount(task)
+	// 进度条也按留下的行重算：已完成的那份仍算数，重试的行从 0 开始。
+	task.DownloadedBytes = sum
+	// 增量采样的基线一起换掉，否则「下载字节不能倒退」的保护会把重试的行钳在旧字节上。
+	m.snapshotDownloaded[taskID] = bytes
+	m.fileSpeed[taskID] = make(map[string]float64)
+	task.avgs = make(map[string]*speedAverage)
+}
+
 // onFileProgress 处理单个文件的进度更新。
 func (m *Manager) onFileProgress(taskID string, fp FileProgress) {
 	m.mu.Lock()
@@ -2035,22 +2097,9 @@ func (m *Manager) onFileProgress(taskID string, fp FileProgress) {
 	}
 	task.lastProgress = time.Now()
 
-	switch fp.Status {
-	case StatusCompleted:
-		if oldStatus != StatusCompleted {
-			task.Completed++
-			if oldStatus == StatusFailed && task.Failed > 0 {
-				task.Failed--
-			}
-		}
-	case StatusFailed:
-		if oldStatus != StatusFailed {
-			task.Failed++
-			if oldStatus == StatusCompleted && task.Completed > 0 {
-				task.Completed--
-			}
-		}
-	}
+	// 计数只从行状态推出来，不再单独 ±1：这样任务卡上的「完成 x/y · 失败 n」、
+	// 进度条和每一行的状态永远说同一件事，不会再出现「失败 1」和「下载中」并存。
+	recount(task)
 
 	// 汇总已下载字节（速度另算：累计平均，见 refreshSpeeds）。
 	previous := m.snapshotDownloaded[taskID][key]
@@ -2259,6 +2308,7 @@ func (m *Manager) Pause(taskID string) error {
 			task.Files[i].Speed = 0
 		}
 	}
+	recount(task)
 	cancel := task.cancel
 	snapshot := cloneTask(task)
 	m.mu.Unlock()
@@ -2336,6 +2386,9 @@ func (m *Manager) restart(taskID string, items []ItemSpec) error {
 	task.ETA = 0
 	task.StartedAt = time.Now()
 	task.FinishedAt = time.Time{}
+	// 行与计数当场一起重置，和「下载中」这个状态同一时刻生效：界面收到的第一帧快照
+	// 就已经是「重试的行排队中、失败计数已归零」，不会出现失败与下载中并存。
+	m.prepareRunRowsLocked(taskID, task, items)
 	snapshot := cloneTask(task)
 	m.mu.Unlock()
 	m.notifyWithFile(snapshot, nil)
@@ -2391,24 +2444,36 @@ func (m *Manager) restart(taskID string, items []ItemSpec) error {
 		// Items 保留整批（重试过的文件之后还能再单独重试），本轮只跑 items 这一批。
 		task.Items = mergeItems(task.Items, items)
 		task.runItems = items
-		// 不能留 len(items) 个零值占位：onFileProgress 按「会话 + 消息」查找，
-		// 查不到会追加，界面上就会多出一行 0 B 的空文件名。
-		task.Files = make([]FileProgress, 0, len(items))
-		task.Total = len(items)
-		task.Completed = 0
-		task.Failed = 0
-		task.TotalBytes = 0
-		task.DownloadedBytes = 0
-		task.Resumed = task.Resumed || resumeBytes > 0
-		task.ResumeBytes = resumeBytes
+		// 行、计数、字节基数已经在切状态时重置过（prepareRunRowsLocked），
+		// 这里只补本轮真正要跑的那批条目，不能再把 Files 整个清空——
+		// 清空会把已经完成的文件从组里抹掉，组头就变成「完成 0/2」。
+		for _, item := range items {
+			key := progressKey(item.ChatID, item.MessageID)
+			found := false
+			for i := range task.Files {
+				if progressKey(task.Files[i].ChatID, task.Files[i].MessageID) == key {
+					found = true
+					break
+				}
+			}
+			if found {
+				continue
+			}
+			// 极端情况下（老任务卡没有这一行）补一条排队中的空行，至少计数对得上组。
+			task.Files = append(task.Files, FileProgress{
+				TaskID:    taskID,
+				ChatID:    item.ChatID,
+				MessageID: item.MessageID,
+				Name:      item.OriginalName,
+				Status:    StatusPending,
+			})
+		}
 		task.cancel = cancel
 		task.resumes = resumes
-		// 重新累计字节，旧的采样必须清掉，否则增量会被判成 0。
-		m.snapshotDownloaded[taskID] = make(map[string]int64)
-		m.fileSpeed[taskID] = make(map[string]float64)
-		// 速度基线也要清：它记的是上一轮的起算字节，重启后从断点续传，
-		// 新的基线会在第一条进度事件里按当时的字节数重建。
-		task.avgs = make(map[string]*speedAverage)
+		task.Resumed = task.Resumed || resumeBytes > 0
+		task.ResumeBytes = resumeBytes
+		// 体积由本轮 prepare 重新累加，旧值必须先清掉，否则重试一轮就翻一倍。
+		task.TotalBytes = 0
 		task.lastProgress = time.Time{}
 		m.mu.Unlock()
 

@@ -192,6 +192,14 @@ go test ./internal/download/ ./internal/store/ ./internal/telegram/ ./internal/l
 - **`.task-actions` 必须有样式**：历史坑——该 class 完全没有 CSS，按钮 `inline-block` 挨着排，150% 缩放下「打开目录/移除」几乎贴住。现在是 `flex + gap:8px + margin-left:16px`，改动后回压 150% 量一次相邻间隙应为 8px。
 - **`.task-dir` 用省略号 + title**：`max-width:420px; min-width:0`，全文留在 `title`。超长目录（>200 字符）不许把按钮挤出视野。
 
+## 重试后的计数口径（Phase65，2026-12-31）
+
+- **计数只有一个来源**：`recount(task)` 按 `task.Files` 的行状态数出 `Completed/Failed`，`onFileProgress` / `Pause` 都不再自己 ±1。写新逻辑时别再动这两个字段，否则「组头数字」和「行状态」会再次分叉。
+- **切状态与重置行必须同一时刻**：`restart()` 在推第一帧快照前同步调 `prepareRunRowsLocked`（本轮行 → `pending`、清 `Error/Code`、重算 `Total/DownloadedBytes`、换掉 `snapshotDownloaded/fileSpeed/avgs`）。历史坑：重置放在 goroutine 里、还要等上一轮退出（最长 5 秒），界面先看到「下载中 + 上一轮的失败行」，就是「失败与下载中并存」。
+- **组里已完成的文件要留在 `Files` 里**：`Total = max(len(Items), len(Files))`。旧代码 `task.Files = make(...)` 会把已完成的那行抹掉，组头从「完成 1/3」变成「完成 0/2」。
+- **前端同口径**：`TasksPage.tsx` 的 `doneCount/failCount/totalCount` 从 `files` 推，不直接用 `task.completed/task.failed`；「重试全部失败」点下去禁用并显示「重试中…」，等后端快照变 `running/pending` 或 5 秒兜底再解锁。
+- 回归测试：`internal/download/retry_counts_test.go`（第一帧快照 + 完整计数序列 + 失败与下载中不并存 + 临时文件/断点为 0）。
+
 ## 参考文档
 
 - [skill/architecture.md](skill/architecture.md) — 分层与文件地图、数据流、SQLite 表结构、命名与环境变量。

@@ -158,12 +158,12 @@ func TestRetryFailedReusesTask(t *testing.T) {
 		t.Fatalf("status = %s, want running", got.Status)
 	}
 
-	// 重启流程在 goroutine 里重建条目，等它把「只重试失败的那一条」装回去。
-	// （这里没有注入下载连接，run 会立刻以「连接未就绪」收尾，所以只看条目本身。）
+	// 重启流程会先把「这一轮要跑的行」重置成排队中、计数按行重算，再在 goroutine 里装回条目。
+	// （这里没有注入下载连接，run 会立刻以「连接未就绪」收尾，所以只看条目与计数口径。）
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		task := m.tasks[id]
-		if len(task.runItems) == 1 && task.Total == 1 {
+		if len(task.runItems) == 1 && task.Total == 2 {
 			if task.runItems[0].MessageID != 11 {
 				t.Fatalf("retried item = %+v, want message 11", task.runItems[0])
 			}
@@ -171,8 +171,12 @@ func TestRetryFailedReusesTask(t *testing.T) {
 			if len(task.Items) != 2 {
 				t.Fatalf("items = %+v, want the whole batch kept", task.Items)
 			}
-			if len(task.Files) > 1 {
-				t.Fatalf("files = %+v, want at most 1 entry", task.Files)
+			// 组里已完成的那一行也要留着，否则组头会写成「完成 0/1」，和行状态对不上。
+			if len(task.Files) != 2 {
+				t.Fatalf("files = %+v, want both rows kept（含已完成的那一行）", task.Files)
+			}
+			if task.Completed != 1 {
+				t.Fatalf("completed = %d, want 1", task.Completed)
 			}
 			return
 		}
