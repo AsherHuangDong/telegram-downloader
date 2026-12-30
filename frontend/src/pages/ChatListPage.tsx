@@ -6,6 +6,7 @@ import {useEffect, useMemo, useRef, useState} from "react";
 import {chats, ChatType} from "../api";
 import type {Chat, ItemSpec, SearchHit} from "../api";
 import {ChatAvatar} from "../ChatAvatar";
+import {ErrorAlert} from "../components/ErrorAlert";
 import {errorMessage, extIcon, formatSize, formatTime, isNearBottom} from "../utils";
 
 const PAGE_SIZE = 50;
@@ -353,7 +354,12 @@ export function ChatListPage({
     useEffect(() => {
         const q = keyword.trim();
         const timer = setTimeout(() => {
-            setError("");
+            // 只有「关键词真的变了」才清错误条。
+            // 以前这里无条件 setError("")：首屏列表加载失败（会话库被占/断网）刚把错误写上去，
+            // 就被这个首轮 effect 抹掉，左栏只剩一句「没有会话」——等于空白，看不出错在哪。
+            if (q !== activeKeyword) {
+                setError("");
+            }
             if (!q) {
                 // 清空：命中清掉，会话列表原样留着（不请求、不重建 DOM）。
                 setActiveKeyword("");
@@ -626,7 +632,7 @@ export function ChatListPage({
                 </button>
             </div>
 
-            {error && <div className="alert alert-error">{error}</div>}
+            {error && <ErrorAlert text={error} onClose={() => setError("")} />}
 
             <div className="chat-list" ref={listRef} onScroll={onScroll}>
                 {empty && (

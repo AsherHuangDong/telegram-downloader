@@ -175,6 +175,15 @@ go test ./internal/download/ ./internal/store/ ./internal/telegram/ ./internal/l
 - **计数口径用 eff 而不是 len(hits)**：相册展开会补出成员（Phase55 的正当行为），先扣掉 `albumExtra = Σ(len(album)-1)`，再判 `total>0 ⇒ eff≤total`、`len(hits)>0 ⇒ scanned>0`、`hasMore ⇒ total==0 或 eff<total`。直接比 `len(hits)` 会把正常相册整组判成矛盾。
 - 深校验不过一律 `VALIDATION_FAILED`，`ReadSnapshot` 绝不会返回 `SUCCESS`。
 
+## UI 与功能自查（Phase63，2026-12-31）
+
+- **错误一律「文案 + 码 + 详情」**：后端把分类码挂到 `Task.ErrorCode`，单文件失败挂 `FileProgress.Code`，任务级码沿用「第一个失败文件的码」（批量全失败时别只留一句文案）。前端统一用 `components/ErrorAlert.tsx`，不要再裸写红条——`utils.errorMessage` 会把码拼成「文案（code）」，`errorParts` 反向拆出来。
+- **不许「等于空白」**：列表加载失败必须留在界面上。历史坑：首屏 `chats.list` 失败写好的错误条，被首轮关键词 effect 的 `setError("")` 抹掉，左栏只剩「没有会话」。清错误只在关键词真的变化时做。
+- **启动致命错误不许静默退出**：`main.go` 的 `fatalDialog`（正文由 `fatalText` 生成，单测断言「错误码/原因/怎么办/数据目录」四项）——GUI 下 stderr 没人看，`log.Fatalf` 等于「双击没反应」。kv.db 等待 90s→20s，占着就弹框说明并退出 1。
+- **取消 = 明确放弃**：删 `.tmp` 并删断点记录（`keepOrDropPartial` 首判 `StatusCanceled`）。暂停/失败才保留断点。验的证据：真实 405 MB 视频下 8 秒后取消，`LEFTOVER_TMP 0`、目录残留 0 个、协程数两次一致（38）。
+- **高 DPI 取证不依赖窗口截图**：CU 权限被占时，用 `@wailsio/runtime` 夹具替身 + vite + headless Chrome 渲染**真实组件与真实 style.css**，页面里挂度量（`docOverflowX/Y`、元素 rect、非祖孙重叠、被裁），三档 DPR 各出一图。比肉眼看截图更能判「有没有重叠/裁切」。
+- **启退 20 次脚本**：`kvcheck`（store.OpenKVWithTimeout + Verify）预检 → 记录 sha256 → `Start-Process -WindowStyle Hidden`（`MainWindowHandle=0`，不抢桌面）→ EnumWindows 对 pid 所有窗口发 `WM_CLOSE` → 等退出（超时才强杀并计数）→ 查残留进程 → 再 kvcheck。20/20、forced=0、kvBad=0、residual=0 才算过。
+
 ## 参考文档
 
 - [skill/architecture.md](skill/architecture.md) — 分层与文件地图、数据流、SQLite 表结构、命名与环境变量。

@@ -2,6 +2,7 @@
 import {useEffect, useRef, useState} from "react";
 import {dialogs, downloads} from "../api";
 import type {Task} from "../api";
+import {ErrorAlert} from "../components/ErrorAlert";
 import {errorMessage, formatEta, formatSize, formatSpeed} from "../utils";
 
 const STATUS_TEXT: Record<string, string> = {
@@ -324,7 +325,7 @@ export function TasksPage({
                 </div>
             </div>
 
-            {error && <div className="alert alert-error">{error}</div>}
+            {error && <ErrorAlert text={error} onClose={() => setError("")} />}
 
             {tasks.length === 0 && (
                 <div className="empty">还没有下载任务</div>
@@ -488,9 +489,11 @@ export function TasksPage({
                             </div>
 
                             {task.error && (
-                                <div className="alert alert-error task-error">
-                                    {task.error}
-                                </div>
+                                <ErrorAlert
+                                    message={task.error}
+                                    code={task.errorCode}
+                                    compact
+                                />
                             )}
 
                             <div className="task-files">

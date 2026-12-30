@@ -2,6 +2,7 @@
 import {useEffect, useMemo, useRef, useState} from "react";
 import {batch, chats, dialogs, player, send} from "../api";
 import {ChatType} from "../api";
+import {ErrorAlert} from "../components/ErrorAlert";
 import type {
     BatchPreview,
     Chat,
@@ -2213,7 +2214,7 @@ export function MessagePage({
                 )}
             </div>
 
-            {error && <div className="alert alert-error">{error}</div>}
+            {error && <ErrorAlert text={error} onClose={() => setError("")} />}
 
             <div className="message-list" onScroll={onListScroll} ref={listRef}>
                 {searching

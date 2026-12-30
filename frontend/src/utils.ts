@@ -73,15 +73,33 @@ export function formatDateTime(iso: string): string {
     });
 }
 
-/** errorMessage 从任意异常中提取可展示的文案。 */
+/** errorMessage 从任意异常中提取可展示的文案。
+ *
+ * 服务端错误带分类码（network / io / storage / not_found …），这里统一把它
+ * 附在文案末尾：`文案（network）`。这样无论哪一页的提示条，用户都能一眼看到
+ * 错误码，不用再去日志里找。errorParts 负责把它再拆开显示。
+ */
 export function errorMessage(err: unknown): string {
+    let text = "发生未知错误";
     if (err instanceof Error) {
-        return err.message;
+        text = err.message;
+    } else if (typeof err === "string") {
+        text = err;
     }
-    if (typeof err === "string") {
-        return err;
+    const code = (err as {code?: string} | null)?.code;
+    if (!code || code === "unknown" || text.includes(`（${code}）`)) {
+        return text;
     }
-    return "发生未知错误";
+    return `${text}（${code}）`;
+}
+
+/** errorParts 把「文案（code）」拆成文案与错误码两部分。 */
+export function errorParts(text: string): {message: string; code: string} {
+    const m = /^(.*)（([a-z_]+)）\s*$/.exec(text ?? "");
+    if (m) {
+        return {message: m[1], code: m[2]};
+    }
+    return {message: text ?? "", code: ""};
 }
 
 /** isNearBottom 判断滚动容器是否已接近底部（用于滚动到底自动加载）。 */

@@ -3,8 +3,14 @@ package main
 import (
 	"context"
 	"embed"
+	"fmt"
 	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/iyear/tdl/core/dcpool"
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -14,6 +20,7 @@ import (
 	_ "github.com/pczx/telegram-downloader/internal/apicheck"
 
 	"github.com/pczx/telegram-downloader/internal/appcfg"
+	"github.com/pczx/telegram-downloader/internal/apperr"
 	"github.com/pczx/telegram-downloader/internal/download"
 	"github.com/pczx/telegram-downloader/internal/localapi"
 	"github.com/pczx/telegram-downloader/internal/service"
@@ -34,25 +41,26 @@ func init() {
 	application.RegisterEvent[string]("time")
 }
 
-func main() {	// 集中加载配置，启动即校验，失败快速退出。
+func main() { // 集中加载配置，启动即校验，失败快速退出。
 	cfg, err := appcfg.Load()
 	if err != nil {
-		log.Fatalf("[main] 配置加载失败: %v", err)
+		fatalDialog("配置加载失败", "invalid_argument", err, "")
 	}
 
 	// 打开本地存储：session/peers 用 bbolt，历史记录用 SQLite。
 	//
 	// bbolt 是独占锁：追更脚本（tgsearch）跑一次搜索时也会打开同一个 kv.db。
 	// 那种情况不该让客户端起不来——等它几十秒，比直接退出友好得多。
-	kv, err := openKVWithRetry(cfg.SessionDir()+"/kv.db", 90*time.Second)
+	kv, err := openKVWithRetry(cfg.SessionDir()+"/kv.db", 20*time.Second)
 	if err != nil {
-		log.Fatalf("[main] 打开会话存储失败: %v", err)
+		fatalDialog("会话库被占用，客户端无法启动", "storage", err,
+			"请先关闭正在运行的 tgsearch / 追更脚本，或在设置里换一个数据目录，然后重新打开客户端。")
 	}
 	defer func() { _ = kv.Close() }()
 
 	history, err := store.OpenHistory(cfg.DatabasePath())
 	if err != nil {
-		log.Fatalf("[main] 打开历史数据库失败: %v", err)
+		fatalDialog("历史数据库打开失败", string(apperr.CodeOf(err)), err, "")
 	}
 	defer func() { _ = history.Close() }()
 
@@ -254,4 +262,46 @@ func openKVWithRetry(path string, timeout time.Duration) (*store.KV, error) {
 		log.Printf("[main] 会话库被占用，%s 后重试…", time.Second)
 		time.Sleep(time.Second)
 	}
+}
+
+// fatalText 组装启动失败时给用户看的正文。
+//
+// 单拎成函数是为了能单测：真正的弹框要人看着，但「文案里有没有错误码、有没有怎么办、
+// 有没有数据目录」这些是必须可断言的，不能靠肉眼。
+func fatalText(code string, err error, hint, dir string) string {
+	if code == "" {
+		code = "unknown"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "错误码：%s\r\n\r\n", code)
+	if err != nil {
+		fmt.Fprintf(&b, "原因：%v\r\n\r\n", err)
+	}
+	if hint != "" {
+		fmt.Fprintf(&b, "怎么办：%s\r\n\r\n", hint)
+	}
+	fmt.Fprintf(&b, "数据目录：%s\r\n", dir)
+	return b.String()
+}
+
+// fatalDialog 在窗口起不来的致命错误上弹一个原生提示框，替代直接 log.Fatalf。
+//
+// 以前的写法是进程静默退出（GUI 启动时 stderr 没人看），用户只看到“双击没反应”。
+// 现在至少能看到：错误码、原因、怎么办、数据目录在哪。
+func fatalDialog(title, code string, err error, hint string) {
+	dir := os.Getenv(appcfg.EnvDataDir)
+	if dir == "" {
+		dir = filepath.Join(os.Getenv("APPDATA"), "TelegramDownloader")
+	}
+	body := fatalText(code, err, hint, dir)
+
+	user32 := syscall.NewLazyDLL("user32.dll")
+	mb := user32.NewProc("MessageBoxW")
+	t, _ := syscall.UTF16PtrFromString(title)
+	m, _ := syscall.UTF16PtrFromString(body)
+	const mbIconError = 0x10
+	const mbOK = 0x0
+	_, _, _ = mb.Call(0, uintptr(unsafe.Pointer(m)), uintptr(unsafe.Pointer(t)), uintptr(mbIconError|mbOK))
+	log.Printf("[main] %s: %s (%v)", title, code, err)
+	os.Exit(1)
 }

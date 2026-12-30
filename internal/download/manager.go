@@ -133,6 +133,9 @@ type Task struct {
 	ETA float64 `json:"eta"`
 	// Error 任务级错误信息。
 	Error string `json:"error"`
+	// ErrorCode 任务级错误分类码（与 apperr.Code 一致，例如 network / io / storage / not_found）。
+	// 前端把它单独显示成一个可复制的标签，排查时不用再从中文文案里猜分类。
+	ErrorCode string `json:"errorCode"`
 	// CreatedAt 创建时间。
 	CreatedAt time.Time `json:"createdAt"`
 	// StartedAt 开始时间。
@@ -564,6 +567,7 @@ func (m *Manager) runOnce(taskID string, runCtx context.Context, seq int) {
 			m.settlePending(taskID, seq, fileStatus, msg)
 			m.finish(taskID, seq, taskStatus, msg)
 		} else {
+			m.setCode(taskID, apperr.CodeOf(err))
 			m.finish(taskID, seq, TaskFailed, apperr.MessageOf(err))
 		}
 		return
@@ -573,7 +577,7 @@ func (m *Manager) runOnce(taskID string, runCtx context.Context, seq int) {
 		// 任务级提示要带上它，否则用户只看到「没有可下载的文件」不知道错在哪。
 		msg := "没有可下载的文件"
 		m.mu.RLock()
-		failed, completed, first := 0, 0, ""
+		failed, completed, first, firstCode := 0, 0, "", apperr.CodeUnknown
 		if t := m.tasks[taskID]; t != nil {
 			for _, f := range t.Files {
 				if f.Status == StatusCompleted {
@@ -585,6 +589,7 @@ func (m *Manager) runOnce(taskID string, runCtx context.Context, seq int) {
 				failed++
 				if first == "" {
 					first = f.Error
+					firstCode = f.Code
 				}
 			}
 		}
@@ -596,6 +601,8 @@ func (m *Manager) runOnce(taskID string, runCtx context.Context, seq int) {
 		}
 		if failed > 0 && first != "" {
 			msg = fmt.Sprintf("%d 个文件全部失败：%s", failed, first)
+			// 任务级错误码沿用第一个失败文件的分类，界面才能显示「文案 + 码」。
+			m.setCode(taskID, firstCode)
 		}
 		m.finish(taskID, seq, TaskFailed, msg)
 		return
@@ -604,6 +611,7 @@ func (m *Manager) runOnce(taskID string, runCtx context.Context, seq int) {
 	// 阶段一之后就能算出真实体积，先做磁盘预检，避免下到一半把盘写满。
 	if err := m.checkDiskSpace(task, elems); err != nil {
 		msg := apperr.MessageOf(err)
+		m.setCode(taskID, apperr.CodeOf(err))
 		m.finalize(taskID, seq, elems, nil, StatusFailed, msg)
 		m.finish(taskID, seq, TaskFailed, msg)
 		return
@@ -631,6 +639,7 @@ func (m *Manager) runOnce(taskID string, runCtx context.Context, seq int) {
 			m.finish(taskID, seq, taskStatus, msg)
 			return
 		}
+		m.setCode(taskID, apperr.CodeOf(err))
 		m.finish(taskID, seq, TaskFailed, "下载失败："+apperr.MessageOf(err))
 		return
 	}
@@ -831,6 +840,7 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec, seq
 				Name:      item.OriginalName,
 				Status:    StatusFailed,
 				Error:     apperr.MessageOf(err),
+				Code:      apperr.CodeOf(err),
 			})
 			m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID, docID,
 				item.OriginalName, item.OriginalName, "", 0, StatusFailed, apperr.MessageOf(err))
@@ -844,6 +854,7 @@ func (m *Manager) prepareOne(ctx context.Context, task *Task, item ItemSpec, seq
 				Name:      item.OriginalName,
 				Status:    StatusFailed,
 				Error:     "该消息没有可下载的媒体",
+				Code:      apperr.CodeNotFound,
 			})
 			m.appendHistory(task.ID, item.ChatID, item.ChatName, item.MessageID, docID,
 				item.OriginalName, item.OriginalName, "", 0, StatusFailed, "该消息没有可下载的媒体")
@@ -1285,6 +1296,16 @@ func (m *Manager) savePartialNow(e *Elem, bytes int64) {
 
 // keepOrDropPartial 中断或失败时决定保留（可续传）还是删除临时文件。
 func (m *Manager) keepOrDropPartial(e *Elem, state FileProgress) {
+	// 取消是明确放弃：不留半截 .tmp，也不留断点记录，
+	// 免得用户下次打开看到一堆「看不见的垃圾」和能续传的残片。
+	// （暂停/失败才走保留逻辑，那两类的断点是有意义的。）
+	if state.Status == StatusCanceled {
+		_ = os.Remove(e.Path())
+		if m.partials != nil {
+			_ = m.partials.DeletePartialByTmp(context.Background(), e.Path())
+		}
+		return
+	}
 	bytes := state.Downloaded
 	if bytes < e.Start {
 		bytes = e.Start
@@ -2141,6 +2162,21 @@ func (m *Manager) notifyWithFile(task Task, file *FileProgress) {
 //
 // seq 是这一轮的序号：已经被更晚的一轮接管时直接忽略，否则旧一轮迟到的
 // 「已取消 / 已暂停」会把刚恢复的任务打回原样（用户点重试却看到任务被取消）。
+// setCode 把分类后的错误码挂到任务上。
+//
+// 任务级 Error 只保留面向用户的中文文案，错误码单独存一份：前端把它显示成
+// 一个可复制的小标签，排查时不必再从文案里猜是哪一类失败。
+func (m *Manager) setCode(taskID string, code apperr.Code) {
+	if code == "" || code == apperr.CodeUnknown {
+		return
+	}
+	m.mu.Lock()
+	if t := m.tasks[taskID]; t != nil {
+		t.ErrorCode = string(code)
+	}
+	m.mu.Unlock()
+}
+
 func (m *Manager) finish(taskID string, seq int, status TaskStatus, errMsg string) {
 	if m.superseded(taskID, seq) {
 		return

@@ -24,6 +24,8 @@ import (
 
 	"github.com/iyear/tdl/core/downloader"
 	"github.com/iyear/tdl/core/tmedia"
+
+	"github.com/pczx/telegram-downloader/internal/apperr"
 )
 
 // TempExt 是下载中的临时文件扩展名。
@@ -207,6 +209,8 @@ type FileProgress struct {
 	Status string `json:"status"`
 	// Error 失败原因。
 	Error string `json:"error"`
+	// Code 失败分类码（与任务级 errorCode 同一套），空表示未分类。
+	Code apperr.Code `json:"code,omitempty"`
 	// Note 一句话说明：秒传 / 同名跳过这类「没有走网络但已经完成」的情况。
 	Note string `json:"note,omitempty"`
 }

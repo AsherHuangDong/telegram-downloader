@@ -3520,3 +3520,108 @@ body {
     padding-left: 10px;
     border-left: 1px solid rgba(255, 120, 120, 0.28);
 }
+
+/* ---- 统一错误条：文案 + 错误码 + 详情 / 日志（Phase63） ---- */
+
+.err-bar {
+    background: rgba(248, 81, 73, 0.08);
+    border: 1px solid rgba(248, 81, 73, 0.35);
+    border-radius: var(--radius);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 8px 10px;
+    padding: 8px 10px;
+}
+
+.err-bar-compact {
+    margin: 6px 0 0;
+    padding: 6px 8px;
+}
+
+.err-line {
+    align-items: baseline;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.err-ico {
+    color: var(--danger);
+    font-size: 13px;
+    line-height: 1.2;
+}
+
+.err-msg {
+    color: #ffb4ad;
+    flex: 1 1 220px;
+    font-size: 13px;
+    line-height: 1.45;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.err-code {
+    background: rgba(248, 81, 73, 0.16);
+    border-radius: 4px;
+    color: #ffb4ad;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    padding: 1px 6px;
+    white-space: nowrap;
+}
+
+.err-actions {
+    display: flex;
+    flex: 0 0 auto;
+    gap: 10px;
+}
+
+.err-link {
+    background: none;
+    border: none;
+    color: var(--accent);
+    cursor: pointer;
+    font-size: 12px;
+    padding: 0;
+    white-space: nowrap;
+}
+
+.err-link:hover {
+    text-decoration: underline;
+}
+
+.err-detail {
+    border-top: 1px dashed rgba(248, 81, 73, 0.3);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-top: 6px;
+}
+
+.err-row {
+    align-items: baseline;
+    display: flex;
+    gap: 8px;
+    font-size: 12px;
+}
+
+.err-key {
+    color: var(--text-muted, #8b949e);
+    flex: 0 0 64px;
+}
+
+.err-val {
+    color: #d7dde5;
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.err-detail-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 2px;
+}
+
