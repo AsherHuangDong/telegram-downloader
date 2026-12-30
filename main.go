@@ -21,6 +21,7 @@ import (
 
 	"github.com/pczx/telegram-downloader/internal/appcfg"
 	"github.com/pczx/telegram-downloader/internal/apperr"
+	"github.com/pczx/telegram-downloader/internal/boot"
 	"github.com/pczx/telegram-downloader/internal/download"
 	"github.com/pczx/telegram-downloader/internal/localapi"
 	"github.com/pczx/telegram-downloader/internal/service"
@@ -42,10 +43,15 @@ func init() {
 }
 
 func main() { // 集中加载配置，启动即校验，失败快速退出。
+	// 发布回归用的启动计时（TD_GUI_BOOT_LOG=1 才写日志，正常运行零副作用）。
+	boot.Mark("main-enter")
+
 	cfg, err := appcfg.Load()
 	if err != nil {
 		fatalDialog("配置加载失败", "invalid_argument", err, "")
 	}
+	boot.SetDir(cfg.DataDir)
+	boot.Mark("config-loaded", "dataDir", cfg.DataDir, "version", version.Version)
 
 	// 打开本地存储：session/peers 用 bbolt，历史记录用 SQLite。
 	//
@@ -63,6 +69,7 @@ func main() { // 集中加载配置，启动即校验，失败快速退出。
 		fatalDialog("历史数据库打开失败", string(apperr.CodeOf(err)), err, "")
 	}
 	defer func() { _ = history.Close() }()
+	boot.Mark("storage-open")
 
 	// 片库索引与下载历史共用同一个 SQLite：一次迁移、一个文件、不会写冲突。
 	indexStore := history.Index()
@@ -234,10 +241,14 @@ func main() { // 集中加载配置，启动即校验，失败快速退出。
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := tgClient.Connect(ctx); err != nil {
+			boot.Mark("connect-failed", "err", err)
 			log.Printf("[main] 自动恢复会话失败（将引导用户登录）: %v", err)
+			return
 		}
+		boot.Mark("connected")
 	}()
 
+	boot.Mark("app-built")
 	if err = app.Run(); err != nil {
 		log.Fatal(err)
 	}

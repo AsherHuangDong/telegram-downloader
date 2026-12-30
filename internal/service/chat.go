@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 
+	"github.com/pczx/telegram-downloader/internal/apperr"
+	"github.com/pczx/telegram-downloader/internal/boot"
 	"github.com/pczx/telegram-downloader/internal/telegram"
 )
 
@@ -29,14 +31,29 @@ func (s *ChatService) OpenLink(ref string) (telegram.ChatTarget, *ErrorPayload) 
 }
 
 // ListChats 分页返回会话列表。
+//
+// 首屏那一次（无关键词、第一页）会顺手记一笔启动阶段：发布回归要证明「会话列表真的
+// 出来了」而不是窗口空了 8 秒。失败也记，且把错误码写进去——首屏报错条被清空这类
+// 问题，光看界面是看不出来的。
 func (s *ChatService) ListChats(offset int, limit int, search string) ([]telegram.Chat, *ErrorPayload) {
+	first := offset == 0 && search == ""
 	chats, err := s.client.ListChats(context.Background(), telegram.ChatQuery{
 		Offset: offset,
 		Limit:  limit,
 		Search: search,
 	})
 	if err != nil {
+		if first {
+			boot.Mark("chats-error", "code", string(apperr.CodeOf(err)), "err", apperr.MessageOf(err))
+		}
 		return nil, ptr(Failure(err))
+	}
+	if first {
+		unread := 0
+		for _, c := range chats {
+			unread += c.UnreadCount
+		}
+		boot.Mark("chats-ready", "chats", len(chats), "unread", unread, "ids", telegram.ChatIDsDigest(chats))
 	}
 	return chats, nil
 }

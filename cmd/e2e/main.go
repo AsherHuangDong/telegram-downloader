@@ -102,7 +102,7 @@ var sandboxSpecs = []struct {
 
 func main() {
 	var (
-		mode     = flag.String("mode", "sandbox", "gen | sandbox | real | scan | report")
+		mode     = flag.String("mode", "sandbox", "gen | sandbox | real | scan | report | regress | parse | chats")
 		out      = flag.String("out", `C:\Users\Public\e2e-tel-r10`, "证据目录")
 		assets   = flag.String("assets", "", "素材目录（默认 <out>\\assets）")
 		manifest = flag.String("manifest", "", "假消息 JSON（默认 <out>\\sandbox-manifest.json）")
@@ -150,6 +150,12 @@ func main() {
 		runReal(ctx, *out, *dlDir, *dataDir, *srcData, *links, *threads, *limit, *timeout)
 	case "scan":
 		runScan(ctx, *srcData, *chat, *maxMB)
+	case "regress":
+		runRegress(ctx, *out, *assets, *dlDir, *threads, *limit, *timeout)
+	case "parse":
+		runParse(ctx, *out, *dataDir, *srcData, *links)
+	case "chats":
+		runChats(ctx, *out, *dataDir, *srcData)
 	case "report":
 		rep := collect(*out, *dlDir)
 		must(writeReport(*out, rep))

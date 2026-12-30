@@ -223,3 +223,22 @@ go test ./internal/download/ ./internal/store/ ./internal/telegram/ ./internal/l
 - [skill/architecture.md](skill/architecture.md) — 分层与文件地图、数据流、SQLite 表结构、命名与环境变量。
 - [skill/pitfalls.md](skill/pitfalls.md) — Phase 1–36 踩坑清单（现象 → 根因 → 修法），改相关模块前先看。
 - [skill/build-and-verify.md](skill/build-and-verify.md) — 构建/测试/打包细节、真机沙箱 harness 模板、读库与排障配方。
+
+## 发布回归（Phase67，2026-12-31）
+
+发版前的四件事各有一条命令，别靠肉眼。证据目录例：`C:\Users\Public\release-r11\tel\`。
+
+1) **启动计时**：`TD_GUI_BOOT_LOG=1` 启动 exe，阶段写进 `<数据目录>\startup.log`；
+   `stage=chats-ready` 那一行的 `t=<ms>` 就是「进程创建 → 首屏列表数据到手」。判据 <8000ms。
+   首屏失败会写 `chats-error code=<码>`，用来证伪「报错条被清空」。
+2) **数据兼容**：先 `cp` 一份旧数据目录，`go run ./cmd/e2e -mode chats -data <副本>` 拿基线
+   （首屏 50 条会话数/未读、全量 200、kv 键数、`idsDigest`），再用新 exe 指向另一份同源副本启动，
+   比 `chats-ready` 的 `chats/unread/ids`。**未读会随时间漂**，锚点用 `idsDigest`（会话集合摘要）。
+3) **三文件回归**：`go run ./cmd/e2e -mode regress -out <证据目录> -assets <素材目录> -dl <短路径下载目录>`。
+   中文名/带空格/205 字符长名各一条；长名那条的 `dl` 必须用短路径，否则 260 会以「落盘失败」的形式
+   冒充命名缺陷。
+4) **真实会话只解析不下载**：`go run ./cmd/e2e -mode parse -links https://t.me/<频道>/<消息> -data <副本>`。
+
+排他注意：真实 `kv.db` 常被 `tgsearch.exe`（追更脚本）独占并写入。要证明「exe 没写真实数据目录」，
+先把 `TD_GUI_DATA_DIR` 指到副本再量 before/after；要查当前持有者，用重启管理器
+（`RmGetList`）而不是猜——本项目实测返回 `29884 | tgsearch.exe`。

@@ -2,8 +2,11 @@ package telegram
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/gotd/td/telegram/message/peer"
 	"github.com/gotd/td/telegram/peers"
@@ -91,8 +94,8 @@ func (c *Client) ListChats(ctx context.Context, q ChatQuery) ([]Chat, error) {
 	const maxDialogs = 1000
 
 	var (
-		all       []Chat
-		offsetID  int
+		all        []Chat
+		offsetID   int
 		offsetDate int
 		offsetPeer tg.InputPeerClass = &tg.InputPeerEmpty{}
 	)
@@ -113,7 +116,7 @@ func (c *Client) ListChats(ctx context.Context, q ChatQuery) ([]Chat, error) {
 		}
 
 		var (
-			dialogs []tg.DialogClass
+			dialogs  []tg.DialogClass
 			messages []tg.MessageClass
 			users    []tg.UserClass
 			chats    []tg.ChatClass
@@ -449,4 +452,22 @@ func offsetPeerFor(entities peer.Entities, forbidden map[int64]*tg.ChannelForbid
 	default:
 		return nil, apperr.New(apperr.CodeNotFound, "未知 peer 类型")
 	}
+}
+
+// ChatIDsDigest 返回会话 ID 集合的摘要（升序、逗号连接，取 SHA-256 前 16 位）。
+//
+// 用途：证明「两次读到的会话是同一批」。未读数会跟着服务端实时变，几秒之内就能
+// 差出几条，拿未读总数去判数据兼容是拿活物当基准；ID 集合才是稳的。
+func ChatIDsDigest(list []Chat) string {
+	ids := make([]int64, 0, len(list))
+	for _, c := range list {
+		ids = append(ids, c.ID)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, ",")))
+	return hex.EncodeToString(sum[:])[:16]
 }
