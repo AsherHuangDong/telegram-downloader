@@ -48,6 +48,12 @@ SHA-256 与字节数在落盘前由正文计算，写进头区。
 
 ## 2. (a) 统一状态码映射（七态）
 
+> 本节表格与 4.1 的 `required`、`readMode` 枚举都由代码里的唯一定义生成：
+> 定义在 `internal/evidence/status.go`，`docs/evidence-schema.md` 只是它的呈现。
+> 改了定义跑 `go run ./cmd/schemacheck -print-tables` 重新生成表格，
+> 用 `go run ./cmd/schemacheck -check-docs` 校验文档与代码逐格一致（不一致退出码 1）。
+> `cmd/schemacheck` 不再用正则从本文档抽枚举——文档表格怎么改都不会让自查静默失效。
+
 | 状态码 | 含义 | 典型触发条件 | 调用方可否重试 |
 | --- | --- | --- | --- |
 | `SUCCESS` | 快照完整、可读、内容可信 | 直连正常返回，或本地直连会话库正常读取 | — |
@@ -55,7 +61,7 @@ SHA-256 与字节数在落盘前由正文计算，写进头区。
 | `DATA_STALE` | 快照完整，但数据年龄超过 `-stale-after` 阈值 | `sourceDbMtime` 距今秒数超过给定阈值 | 一般不重试；按业务决定是否继续采信 |
 | `RESOURCE_LOCKED` | 资源被其它进程独占，连读都读不到 | 文件被对方以独占共享模式打开；或读取命中权限异常 | 可退避后重试 |
 | `RESOURCE_MISSING` | 快照正文文件不存在 | 结果文件被删除、路径错误 | 不重试；检查输出路径 |
-| `VALIDATION_FAILED` | 完整性校验未过 | 正文截断、字节被改写、指纹不符、头区缺失/损坏、字节数不符、空文件、会话库本身损坏 | 不重试；产物不可信，需重新生成 |
+| `VALIDATION_FAILED` | 完整性校验未过 | 正文截断、字节被改写、指纹不符、头区缺失/损坏、字节数不符、空文件、正文结构不合规（hits 字段类型错、total/scanned/hasMore 与条数矛盾）、会话库本身损坏 | 不重试；产物不可信，需重新生成 |
 | `UNKNOWN_ERROR` | 未归类的读取/序列化错误 | 未列入上述分类的异常 | 可重试；仍失败转人工排查 |
 
 补充口径：
@@ -252,7 +258,40 @@ SHA-256 与字节数在落盘前由正文计算，写进头区。
 ]
 ```
 
-## 5. 故障注入覆盖
+## 5. 正文深校验（结构 + 计数口径）
+
+头区和正文合法性验完还不够：一份字节没坏、JSON 也合法的正文，照样可能字段类型写错或
+计数自相矛盾。这类快照一律判 `VALIDATION_FAILED`，绝不因为「指纹对得上」就落到 `SUCCESS`。
+
+实现：`internal/evidence/body.go` 的 `ValidateBody`，回读（`ReadSnapshot`）与
+`schemacheck` 共用同一份校验。
+
+结构校验：
+
+- 单条结果必填 `chatId`(int)、`chatTitle`(string)、`query`(string)、`kind`(枚举)、
+  `total`(int)、`scanned`(int)、`hasMore`(bool)、`hits`(array)、`meta`(object)；
+- 整数字段必须是整数，写成字符串或小数直接判错（不接受隐式转换）；
+- `kind` 只能是 `all` / `media` / `photo` / `document`；
+- `hits` 每条必填 `id`(int)、`text`(string)、`date`(int)、`groupedId`(int)、`album`(array)；
+  可选 `chatId` / `chatTitle` / `chatUsername` / `chatKind` 校验类型；
+- `album` 每条媒体的 `id/size/duration/width/height` 必须是整数、`kind/file/ext/text` 必须是字符串；
+- `meta` 必填 `readMode`(三态枚举)、`databaseLocked`(bool)、`readAt`(非空 string)、`status`(七态枚举)；
+  `errorCode` 成功态必须为 `null`，非成功态必须与 `status` 同值；`warnings` 必须是字符串数组；
+- **头区与正文交叉**：正文 `meta.status` 必须与头区 `status` 同值，两处不一致判 `VALIDATION_FAILED`
+  （防止「头区写失败、正文写成功」这种错配被当成成功）。
+
+计数口径一致性（相册展开补出来的成员要先扣掉：同一 `groupedId` 的命中，`album` 里除第一条外的
+成员不来自服务端本页命中，记作 `albumExtra`；有效命中数 `eff = len(hits) - albumExtra`）：
+
+- `total ≥ 0`、`scanned ≥ 0`；
+- `total > 0 ⇒ eff ≤ total`（命中条数不可能超过服务端报告的命中总数）；
+- `len(hits) > 0 ⇒ scanned > 0`（一条都没扫到却声称有命中，矛盾）；
+- `hasMore == true ⇒ total == 0 或 eff < total`（声称还有下一页，就不能已经取满 total）。
+
+批量结果（`-batch`）按数组逐条校验：带 `page` 的按页校验；直连批量把页字段摊在条目上、
+`ok=false` 的条目允许没有 `page`；两者都不满足的条目判错。
+
+## 6. 故障注入覆盖
 
 回归测试在临时目录造假快照，不触碰真实 `kv.db` 与下载产物。注入用例与判定：
 

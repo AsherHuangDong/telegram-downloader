@@ -7,16 +7,39 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-const testBody = `{"chatId":3925969589,"chatTitle":"测试频道","query":"第二季","total":3,"hits":[{"id":12,"text":"第二季 第 1 集"}]}`
+// bodyForStatus 造一份结构完整的单条搜索正文，meta.status 与头区保持一致
+// （深校验会交叉比对两处状态，不一致直接判 VALIDATION_FAILED）。
+func bodyForStatus(status string) []byte {
+	errCode := "null"
+	if status != StatusSuccess {
+		errCode = `"` + status + `"`
+	}
+	return []byte(fmt.Sprintf(`{"chatId":3925969589,"chatTitle":"测试频道","query":"第二季",`+
+		`"kind":"all","total":3,"scanned":40,"hasMore":false,`+
+		`"hits":[{"id":12,"text":"第二季 第 1 集","date":1766000000,"groupedId":0,`+
+		`"album":[{"id":12,"kind":"video","file":"第二季01.mp4","ext":"mp4","size":1048576,`+
+		`"duration":60,"width":1280,"height":720,"text":"第二季 第 1 集"}]}],`+
+		`"meta":{"readMode":"local","databaseLocked":false,"readAt":"2026-12-31T02:00:00Z",`+
+		`"status":"%s","errorCode":%s}}`, status, errCode))
+}
+
+// testBody 是默认的健康正文（SUCCESS）。
+var testBody = bodyForStatus(StatusSuccess)
 
 // writeHealthy 在临时目录写一份完整可信的快照，返回路径。
+// 正文里的 meta.status 会跟着头区状态一起改，保证两处自洽。
 func writeHealthy(t *testing.T, dir, name string, meta Meta) string {
 	t.Helper()
+	status := meta.Status
+	if status == "" {
+		status = StatusSuccess
+	}
 	path := filepath.Join(dir, name)
-	if err := WriteSnapshot(path, []byte(testBody), meta); err != nil {
+	if err := WriteSnapshot(path, bodyForStatus(status), meta); err != nil {
 		t.Fatalf("写快照失败: %v", err)
 	}
 	return path
@@ -69,7 +92,7 @@ func TestRoundTripHealthy(t *testing.T) {
 	if res.Status != StatusSuccess {
 		t.Fatalf("状态应为 SUCCESS，实际 %s", res.Status)
 	}
-	if string(res.Body) != testBody {
+	if string(res.Body) != string(testBody) {
 		t.Fatalf("正文回读不一致:\n got=%s\n want=%s", res.Body, testBody)
 	}
 	if res.Meta.SHA256 == "" || res.Meta.Size == 0 {
@@ -93,7 +116,7 @@ func TestAtomicReplaceOverwrites(t *testing.T) {
 	dir := t.TempDir()
 	path := writeHealthy(t, dir, "result.json", Meta{Status: StatusSuccess})
 
-	second := []byte(`{"chatId":1,"total":1,"hits":[]}`)
+	second := bodyForStatus(StatusPartialSuccess)
 	if err := WriteSnapshot(path, second, Meta{Status: StatusPartialSuccess}); err != nil {
 		t.Fatalf("二次写快照失败: %v", err)
 	}
@@ -141,7 +164,7 @@ func TestHundredReadsNoCrash(t *testing.T) {
 			falseSuccess++
 			t.Fatalf("第 %d 次读取状态应为 SUCCESS，实际 %s", i, res.Status)
 		}
-		if string(res.Body) != testBody {
+		if string(res.Body) != string(testBody) {
 			t.Fatalf("第 %d 次读取正文不一致", i)
 		}
 	}
@@ -198,7 +221,7 @@ func TestFaultInjectionNeverSuccess(t *testing.T) {
 		{
 			name: "头区缺失（仅正文）",
 			mutate: func(t *testing.T, path string) {
-				_ = os.WriteFile(path, []byte(testBody), 0o644)
+				_ = os.WriteFile(path, testBody, 0o644)
 			},
 			wantCode: StatusValidationFailed,
 		},
@@ -227,7 +250,7 @@ func TestFaultInjectionNeverSuccess(t *testing.T) {
 				buf.WriteString("{\"sha256\": \"未闭合")
 				buf.WriteByte('\n')
 				buf.WriteByte('\n')
-				buf.WriteString(testBody)
+				buf.Write(testBody)
 				_ = os.WriteFile(path, buf.Bytes(), 0o644)
 			},
 			wantCode: StatusValidationFailed,
@@ -328,7 +351,7 @@ func TestInterruptionBeforeRename(t *testing.T) {
 		return fmt.Errorf("模拟 rename 前崩溃")
 	}
 
-	err := WriteSnapshot(path, []byte(testBody), Meta{Status: StatusSuccess})
+	err := WriteSnapshot(path, testBody, Meta{Status: StatusSuccess})
 	if err == nil {
 		t.Fatal("注入崩溃后 WriteSnapshot 应返回错误")
 	}
@@ -378,7 +401,93 @@ func TestInterruptionAfterRenameHeaderUnavailable(t *testing.T) {
 	}
 }
 
-// TestClassifyReadErr 错误归类口径：缺文件 → MISSING，权限 → LOCKED，其余 → UNKNOWN。
+// deepCase 是深校验（正文结构 / 计数口径）的一条用例。
+type deepCase struct {
+	name string
+	body string
+}
+
+// TestDeepValidation 深校验正文结构：字段类型错、计数自相矛盾必须判 VALIDATION_FAILED；
+// 相册展开（成员数超过服务端命中数）是合法的，不许误判。
+func TestDeepValidation(t *testing.T) {
+	hit := func(id string) string {
+		return `{"id":` + id + `,"text":"第 1 集","date":1766000000,"groupedId":0,` +
+			`"album":[{"id":12,"kind":"video","file":"a.mp4"}]}`
+	}
+	page := func(total, scanned string, hasMore bool, hits string) string {
+		return fmt.Sprintf(`{"chatId":1,"chatTitle":"c","query":"q","kind":"all",`+
+			`"total":%s,"scanned":%s,"hasMore":%t,"hits":[%s],`+
+			`"meta":{"readMode":"local","databaseLocked":false,"readAt":"2026-12-31T02:00:00Z",`+
+			`"status":"SUCCESS","errorCode":null}}`, total, scanned, hasMore, hits)
+	}
+
+	good := []deepCase{
+		{name: "正常单条", body: page("3", "40", false, hit("12"))},
+		{name: "相册展开 9 条而服务端命中 1", body: page("1", "40", false, albumHit())},
+		{name: "空命中且 total 0", body: page("0", "0", false, "")},
+	}
+	bad := []deepCase{
+		{name: "hits 的 id 写成字符串", body: page("3", "40", false, hit(`"12"`))},
+		{name: "hits 缺 text", body: page("3", "40", false, `{"id":12,"date":1,"groupedId":0,"album":[]}`)},
+		{name: "album 不是数组", body: page("3", "40", false, `{"id":12,"text":"x","date":1,"groupedId":0,"album":{}}`)},
+		{name: "total 与 hits 条数矛盾", body: page("1", "40", false, hit("12")+","+hit("13")+","+hit("14"))},
+		{name: "有命中却 scanned 0", body: page("3", "0", false, hit("12"))},
+		{name: "hasMore 为真但条数已达 total", body: page("1", "40", true, hit("12"))},
+		{name: "hasMore 写成字符串", body: `{"chatId":1,"chatTitle":"c","query":"q","kind":"all","total":1,"scanned":2,"hasMore":"yes","hits":[],"meta":{"readMode":"local","databaseLocked":false,"readAt":"2026-12-31T02:00:00Z","status":"SUCCESS","errorCode":null}}`},
+		{name: "kind 不在枚举", body: `{"chatId":1,"chatTitle":"c","query":"q","kind":"voice","total":1,"scanned":2,"hasMore":false,"hits":[],"meta":{"readMode":"local","databaseLocked":false,"readAt":"2026-12-31T02:00:00Z","status":"SUCCESS","errorCode":null}}`},
+		{name: "正文 meta.status 与头区不一致", body: `{"chatId":1,"chatTitle":"c","query":"q","kind":"all","total":0,"scanned":0,"hasMore":false,"hits":[],"meta":{"readMode":"local","databaseLocked":false,"readAt":"2026-12-31T02:00:00Z","status":"PARTIAL_SUCCESS","errorCode":"PARTIAL_SUCCESS"}}`},
+		{name: "成功态却带 errorCode", body: `{"chatId":1,"chatTitle":"c","query":"q","kind":"all","total":0,"scanned":0,"hasMore":false,"hits":[],"meta":{"readMode":"local","databaseLocked":false,"readAt":"2026-12-31T02:00:00Z","status":"SUCCESS","errorCode":"SUCCESS"}}`},
+		{name: "批量条目缺 page/hits/ok", body: `[{"chat":"t.me/x"}]`},
+	}
+	_ = bad
+
+	for _, c := range good {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "ok.json")
+		if err := WriteSnapshot(path, []byte(c.body), Meta{Tool: "tgsearch"}); err != nil {
+			t.Fatalf("%s：写快照失败: %v", c.name, err)
+		}
+		res, err := ReadSnapshot(path)
+		if err != nil {
+			t.Fatalf("%s：结构合规的正文不应报错，实际 %v", c.name, err)
+		}
+		if res.Status != StatusSuccess {
+			t.Fatalf("%s：应为 SUCCESS，实际 %s", c.name, res.Status)
+		}
+	}
+
+	for _, c := range bad {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "bad.json")
+		// 头区状态按 SUCCESS 写（除「正文 meta 与头区不一致」那条本身就该露馅）。
+		if err := WriteSnapshot(path, []byte(c.body), Meta{Tool: "tgsearch"}); err != nil {
+			t.Fatalf("%s：写快照失败: %v", c.name, err)
+		}
+		res, err := ReadSnapshot(path)
+		code := ErrorCode(err)
+		if res != nil {
+			code = res.Status
+		}
+		if code == StatusSuccess {
+			t.Fatalf("%s：深校验没拦住，被判 SUCCESS", c.name)
+		}
+		if code != StatusValidationFailed {
+			t.Fatalf("%s：期望 VALIDATION_FAILED，实际 %s（err=%v）", c.name, code, err)
+		}
+	}
+	t.Logf("深校验：合规 %d 条全过，不合规 %d 条全部判 VALIDATION_FAILED", len(good), len(bad))
+}
+
+// albumHit 造一条相册展开后的命中：同一 groupedId，album 里 9 个成员。
+func albumHit() string {
+	members := make([]string, 0, 9)
+	for i := 0; i < 9; i++ {
+		members = append(members, fmt.Sprintf(`{"id":%d,"kind":"video","file":"e%d.mp4"}`, 100+i, i+1))
+	}
+	return `{"id":100,"text":"第 1 集","date":1766000000,"groupedId":777,"album":[` +
+		strings.Join(members, ",") + `]}`
+}
+
 func TestClassifyReadErr(t *testing.T) {
 	cases := []struct {
 		err  error

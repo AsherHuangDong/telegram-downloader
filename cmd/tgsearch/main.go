@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/pczx/telegram-downloader/internal/appcfg"
+	"github.com/pczx/telegram-downloader/internal/evidence"
 	"github.com/pczx/telegram-downloader/internal/store"
 	"github.com/pczx/telegram-downloader/internal/telegram"
 )
@@ -118,16 +119,17 @@ func isLockTimeout(err error) bool {
 	return strings.Contains(s, "timeout")
 }
 
-// 读取状态码：与「跨工具运行状态规范」对齐（OMIYRA 只看这几个值决定重试与否，
+// 读取状态码：字面量只在 internal/evidence/status.go 定义一处，这里只做别名，
+// 避免再抄一遍字符串导致两处漂移（OMIYRA 只看这几个值决定重试与否，
 // 不需要知道内部用的是 bbolt 还是别的实现）。
 const (
-	statusSuccess         = "SUCCESS"
-	statusPartial         = "PARTIAL_SUCCESS"
-	statusDataStale       = "DATA_STALE"
-	statusResourceLocked  = "RESOURCE_LOCKED"
-	statusResourceMissing = "RESOURCE_MISSING"
-	statusValidation      = "VALIDATION_FAILED"
-	statusUnknown         = "UNKNOWN_ERROR"
+	statusSuccess         = evidence.StatusSuccess
+	statusPartial         = evidence.StatusPartialSuccess
+	statusDataStale       = evidence.StatusDataStale
+	statusResourceLocked  = evidence.StatusResourceLocked
+	statusResourceMissing = evidence.StatusResourceMissing
+	statusValidation      = evidence.StatusValidationFailed
+	statusUnknown         = evidence.StatusUnknownError
 )
 
 // readMeta 是「这次结果可不可信」的元信息，随搜索 JSON 一起给出。

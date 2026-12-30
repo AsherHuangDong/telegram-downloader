@@ -1,14 +1,18 @@
 // schemacheck 是 evidence 快照的只读自查程序：
 //
-//   - 从 docs/evidence-schema.md 解析声明的状态码枚举、run metadata 字段、
-//     头区必填字段（不引入第三方 JSON Schema 库，按字段手写结构化校验）；
-//   - 校验本工具实际产出的快照文件头区 Meta 是否符合声明；
-//   - 不符合时打印具体字段路径（meta.<field>），以非 0 退出。
+//   - 状态码 / readMode / 头区必填字段一律取自 internal/evidence 里的唯一定义，
+//     不再用正则从 markdown 表格里抽（文档表格改了也不影响自查程序）；
+//     反过来，文档表格与代码定义是否一致由 -check-docs 校验，表格由 -print-tables 生成；
+//   - 校验快照头区 Meta，并深校验正文结构（hits 每条字段类型/必填项、
+//     total/scanned/hasMore 与 hits 条数是否自相矛盾）；
+//   - 不符合时打印具体字段路径（meta.<field> / body.<field>），以非 0 退出。
 //
 // 用法：
 //
 //	go run ./cmd/schemacheck -snapshot <快照路径>
 //	go run ./cmd/schemacheck -snapshot <快照路径> -schema docs/evidence-schema.md
+//	go run ./cmd/schemacheck -check-docs     # 只校验文档与代码定义一致
+//	go run ./cmd/schemacheck -print-tables   # 打印应由代码生成的文档表格
 //
 // 程序只读快照与文档，不写任何文件。
 package main
@@ -16,7 +20,6 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -28,45 +31,65 @@ import (
 )
 
 var (
-	reCodeRow  = regexp.MustCompile(`\|\s*` + "`" + `([A-Z_]+)` + "`" + `\s*\|`)
-	reFieldRow = regexp.MustCompile(`\|\s*` + "`" + `([a-zA-Z]+)` + "`" + `\s*\|`)
-	reRequired = regexp.MustCompile(`"required"\s*:\s*\[([^\]]*)\]`)
-	reQuoted   = regexp.MustCompile(`"([^"]+)"`)
-	reHex      = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	reReadMode = regexp.MustCompile(`"enum"\s*:\s*\[([^\]]*direct[^\]]*)\]`)
+	reCell  = regexp.MustCompile(`\|`)
+	reHex   = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	reReq   = regexp.MustCompile(`"required"\s*:\s*\[([^\]]*)\]`)
+	reQuote = regexp.MustCompile(`"([^"]+)"`)
 )
 
-// declarations 是从 schema 文档解析出的声明。
-type declarations struct {
-	statusCodes []string
-	metaFields  []string
-	required    []string
-	readModes   []string
-}
-
 func main() {
-	snapshotPath := flag.String("snapshot", "", "待校验的 evidence 快照文件路径（必填）")
+	snapshotPath := flag.String("snapshot", "", "待校验的 evidence 快照文件路径")
 	schemaPath := flag.String("schema", "", "evidence-schema.md 路径（默认按仓库根定位）")
+	checkDocs := flag.Bool("check-docs", false, "只校验文档表格与代码里的定义一致")
+	printTables := flag.Bool("print-tables", false, "打印应由代码生成的文档表格")
 	flag.Parse()
 
-	if *snapshotPath == "" {
-		fmt.Fprintln(os.Stderr, "error: 必须用 -snapshot 指定待校验的快照文件")
+	if *printTables {
+		fmt.Print(renderTables())
+		return
+	}
+
+	// 代码里的定义是唯一事实来源。
+	decl := declarations{
+		statusCodes: evidence.StatusCodes(),
+		readModes:   evidence.ReadModes(),
+		required:    evidence.MetaRequiredFields(),
+	}
+
+	if !*checkDocs && *snapshotPath == "" {
+		fmt.Fprintln(os.Stderr, "error: 必须用 -snapshot 指定待校验的快照文件（或用 -check-docs / -print-tables）")
 		os.Exit(2)
 	}
 
-	root, err := repoRoot()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "error: 定位仓库根目录失败:", err)
-		os.Exit(2)
-	}
-	if *schemaPath == "" {
-		*schemaPath = filepath.Join(root, "docs", "evidence-schema.md")
+	if *snapshotPath != "" || *checkDocs {
+		root, err := repoRoot()
+		if err == nil {
+			if *schemaPath == "" {
+				*schemaPath = filepath.Join(root, "docs", "evidence-schema.md")
+			}
+		} else if *schemaPath == "" {
+			fmt.Fprintln(os.Stderr, "error: 定位仓库根目录失败:", err)
+			os.Exit(2)
+		}
+		docProblems, err := checkDocsConsistency(*schemaPath, decl)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error: 读取 schema 文档失败:", err)
+			os.Exit(2)
+		}
+		if len(docProblems) > 0 {
+			fmt.Printf("schemacheck: 文档与代码定义不一致 %d 处\n", len(docProblems))
+			for _, p := range docProblems {
+				fmt.Println("  " + p)
+			}
+			fmt.Println("提示: 用 `go run ./cmd/schemacheck -print-tables` 重新生成表格")
+			os.Exit(1)
+		}
 	}
 
-	decl, err := loadDeclarations(*schemaPath)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "error: 解析 schema 文档失败:", err)
-		os.Exit(2)
+	if *checkDocs {
+		fmt.Printf("schemacheck: 文档一致（状态码 %d 个、readMode %d 个、头区必填字段 %d 个，均取自 internal/evidence）\n",
+			len(decl.statusCodes), len(decl.readModes), len(decl.required))
+		return
 	}
 
 	problems := checkSnapshot(*snapshotPath, decl)
@@ -78,8 +101,129 @@ func main() {
 		os.Exit(1)
 	}
 
-	fmt.Printf("schemacheck: 通过（状态码 %d 个、元信息字段 %d 个、必填字段 %d 个；快照 %s 符合声明）\n",
-		len(decl.statusCodes), len(decl.metaFields), len(decl.required), *snapshotPath)
+	fmt.Printf("schemacheck: 通过（状态码 %d 个、readMode %d 个、必填字段 %d 个；快照 %s 头区与正文均符合声明）\n",
+		len(decl.statusCodes), len(decl.readModes), len(decl.required), *snapshotPath)
+}
+
+// declarations 是校验用的声明：全部来自代码。
+type declarations struct {
+	statusCodes []string
+	required    []string
+	readModes   []string
+}
+
+// renderTables 生成文档里该由代码提供的两块内容。
+func renderTables() string {
+	var b strings.Builder
+	b.WriteString("<!-- 以下两张表由 `go run ./cmd/schemacheck -print-tables` 生成，改定义请改 internal/evidence/status.go -->\n\n")
+	b.WriteString("| 状态码 | 含义 | 典型触发条件 | 调用方可否重试 |\n| --- | --- | --- | --- |\n")
+	for _, d := range evidence.StatusDocs() {
+		fmt.Fprintf(&b, "| `%s` | %s | %s | %s |\n", d.Code, d.Meaning, d.Trigger, d.Retry)
+	}
+	b.WriteString("\n")
+	b.WriteString("readMode 枚举：" + inlineCodes(evidence.ReadModes()) + "\n\n")
+	b.WriteString("头区必填字段：" + inlineCodes(evidence.MetaRequiredFields()) + "\n")
+	return b.String()
+}
+
+func inlineCodes(list []string) string {
+	out := make([]string, 0, len(list))
+	for _, v := range list {
+		out = append(out, "`"+v+"`")
+	}
+	return strings.Join(out, "、")
+}
+
+// checkDocsConsistency 校验文档表格与代码定义逐格一致。
+func checkDocsConsistency(path string, decl declarations) ([]string, error) {
+	text, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	md := string(text)
+	var problems []string
+
+	// 第 2 节状态码表。
+	got := parseStatusTable(section(md, "## 2.", "## 3."))
+	want := evidence.StatusDocs()
+	if len(got) != len(want) {
+		problems = append(problems, fmt.Sprintf("状态码表行数 %d，代码定义 %d 个", len(got), len(want)))
+	}
+	for i := 0; i < len(got) && i < len(want); i++ {
+		if got[i][0] != want[i].Code {
+			problems = append(problems, fmt.Sprintf("状态码表第 %d 行代码为 %q，代码定义为 %q", i+1, got[i][0], want[i].Code))
+			continue
+		}
+		for col, name := range []string{"含义", "典型触发条件", "调用方可否重试"} {
+			if got[i][col+1] != pick(want[i], col) {
+				problems = append(problems, fmt.Sprintf("状态码表 `%s` 的「%s」与代码定义不一致", want[i].Code, name))
+			}
+		}
+	}
+
+	// 4.1 的 required 列表。
+	sec := section(md, "### 4.1", "### 4.2")
+	if m := reReq.FindStringSubmatch(sec); m != nil {
+		docReq := quotedList(m[1])
+		if strings.Join(docReq, ",") != strings.Join(decl.required, ",") {
+			problems = append(problems, fmt.Sprintf("4.1 required %v 与代码定义的 %v 不一致", docReq, decl.required))
+		}
+	} else {
+		problems = append(problems, "4.1 里没找到 required 字段列表")
+	}
+
+	// readMode 枚举出现在 4.1 的 readMode.enum 里。
+	if !strings.Contains(sec, `"`+evidence.ReadModeDirect+`", "`+evidence.ReadModeLocal+`", "`+evidence.ReadModeSnapshot+`"`) {
+		problems = append(problems, "4.1 readMode 枚举与代码定义 direct/local/snapshot 不一致")
+	}
+	return problems, nil
+}
+
+// pick 取状态码表格第 col 列（0 含义、1 触发条件、2 重试建议）的代码定义值。
+func pick(d evidence.StatusDoc, col int) string {
+	switch col {
+	case 0:
+		return d.Meaning
+	case 1:
+		return d.Trigger
+	default:
+		return d.Retry
+	}
+}
+
+// parseStatusTable 从第 2 节 markdown 里抽出状态码表的数据行（跳过表头与分隔行）。
+func parseStatusTable(sec string) [][4]string {
+	var rows [][4]string
+	for _, line := range strings.Split(sec, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "|") || !strings.Contains(line, "`") {
+			continue
+		}
+		cells := splitCells(line)
+		if len(cells) < 4 {
+			continue
+		}
+		code := strings.Trim(cells[0], "`")
+		if !evidence.IsStatusCode(code) {
+			continue
+		}
+		rows = append(rows, [4]string{code, cells[1], cells[2], cells[3]})
+	}
+	return rows
+}
+
+// splitCells 按表竖线切单元格并去掉首尾空白。
+func splitCells(line string) []string {
+	parts := reCell.Split(line, -1)
+	// 首尾各有一个空片段（行首行尾的竖线）。
+	if len(parts) >= 2 {
+		parts = parts[1 : len(parts)-1]
+	}
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		out = append(out, strings.TrimSpace(p))
+	}
+	return out
 }
 
 // repoRoot 从当前目录向上找包含 go.mod 的目录。
@@ -101,79 +245,28 @@ func repoRoot() (string, error) {
 	return "", fmt.Errorf("未在当前目录及其上级找到 go.mod")
 }
 
-// loadDeclarations 解析 markdown 里的声明。
-func loadDeclarations(path string) (declarations, error) {
-	text, err := os.ReadFile(path)
-	if err != nil {
-		return declarations{}, err
-	}
-	md := string(text)
-
-	// 第 2 节：七态状态码。
-	sec2 := section(md, "## 2.", "## 3.")
-	decl := declarations{
-		statusCodes: uniqueMatches(reCodeRow, sec2),
-		metaFields:  uniqueMatches(reFieldRow, section(md, "## 3.", "## 4.")),
-		readModes:   readModes(md),
-	}
-
-	// 4.1 头区必填字段。
-	if m := reRequired.FindStringSubmatch(sec41(md)); m != nil {
-		decl.required = quotedList(m[1])
-	}
-	if len(decl.required) == 0 {
-		return declarations{}, fmt.Errorf("schema 文档里没解析到 required 字段")
-	}
-	return decl, nil
-}
-
 func section(md, start, end string) string {
 	i := strings.Index(md, start)
 	if i < 0 {
 		return ""
 	}
-	j := strings.Index(md, end)
-	if j < 0 || j < i {
+	j := strings.Index(md[i:], end)
+	if j < 0 {
 		return md[i:]
 	}
-	return md[i:j]
-}
-
-func sec41(md string) string {
-	return section(md, "### 4.1", "### 4.2")
-}
-
-func readModes(md string) []string {
-	if m := reReadMode.FindStringSubmatch(md); m != nil {
-		return quotedList(m[1])
-	}
-	return []string{"direct", "local", "snapshot"}
+	return md[i : i+j]
 }
 
 func quotedList(s string) []string {
 	var out []string
-	for _, q := range reQuoted.FindAllStringSubmatch(s, -1) {
+	for _, q := range reQuote.FindAllStringSubmatch(s, -1) {
 		out = append(out, q[1])
-	}
-	return out
-}
-
-func uniqueMatches(re *regexp.Regexp, text string) []string {
-	var out []string
-	seen := map[string]bool{}
-	for _, m := range re.FindAllStringSubmatch(text, -1) {
-		if !seen[m[1]] {
-			seen[m[1]] = true
-			out = append(out, m[1])
-		}
 	}
 	return out
 }
 
 // checkSnapshot 校验快照文件，返回字段路径级别的问题列表。
 func checkSnapshot(path string, decl declarations) []string {
-	var problems []string
-
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return []string{fmt.Sprintf("meta: 无法读取快照文件: %v", err)}
@@ -184,6 +277,8 @@ func checkSnapshot(path string, decl declarations) []string {
 		return []string{fmt.Sprintf("meta: 快照头区不可解析: %v", err)}
 	}
 
+	var problems []string
+
 	// 必填字段非空。
 	for _, f := range decl.required {
 		if !metaHasValue(meta, f) {
@@ -191,13 +286,13 @@ func checkSnapshot(path string, decl declarations) []string {
 		}
 	}
 
-	// status 必须在声明枚举内。
-	if !contains(decl.statusCodes, meta.Status) {
-		problems = append(problems, fmt.Sprintf("meta.status: 值 %q 不在声明的状态码枚举 %v 内", meta.Status, decl.statusCodes))
+	// status 必须在七态内。
+	if !evidence.IsStatusCode(meta.Status) {
+		problems = append(problems, fmt.Sprintf("meta.status: 值 %q 不在状态码枚举 %v 内", meta.Status, decl.statusCodes))
 	}
 
-	// readMode（可选字段）在声明枚举内。
-	if meta.ReadMode != "" && !contains(decl.readModes, meta.ReadMode) {
+	// readMode（可选字段）在三态内。
+	if meta.ReadMode != "" && !evidence.IsReadMode(meta.ReadMode) {
 		problems = append(problems, fmt.Sprintf("meta.readMode: 值 %q 不在 %v 内", meta.ReadMode, decl.readModes))
 	}
 
@@ -221,12 +316,12 @@ func checkSnapshot(path string, decl declarations) []string {
 		problems = append(problems, "meta.sha256: 与正文重算的 SHA-256 不符")
 	}
 
-	// 正文必须是可解析的 JSON（单条为对象，批量为数组）。
-	var bodyAny any
+	// 正文必须是可解析的 JSON。
 	if len(body) == 0 {
 		problems = append(problems, "body: 正文为空")
-	} else if err := json.Unmarshal(body, &bodyAny); err != nil {
-		problems = append(problems, fmt.Sprintf("body: 不是合法 JSON: %v", err))
+	} else {
+		// 深校验：命中体逐字段 + 计数口径一致性。
+		problems = append(problems, evidence.ValidateBody(body, meta)...)
 	}
 
 	return problems
@@ -252,13 +347,4 @@ func metaHasValue(m evidence.Meta, field string) bool {
 	default:
 		return true
 	}
-}
-
-func contains(list []string, v string) bool {
-	for _, x := range list {
-		if x == v {
-			return true
-		}
-	}
-	return false
 }

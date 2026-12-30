@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -28,26 +29,8 @@ import (
 // Magic 是快照文件首行的固定标识，用来把证据快照和普通 JSON 文件区分开。
 const Magic = "# tgsearch-evidence v1"
 
-// 七个统一状态码（与 tgsearch 的 readMeta 状态一一对齐）。
-//
-// 这里只放字符串常量，不依赖 CLI main 包，避免形成循环导入；
-// 状态码的语义映射见 docs/evidence-schema.md。
-const (
-	// StatusSuccess 快照完整、可读、内容可信。
-	StatusSuccess = "SUCCESS"
-	// StatusPartialSuccess 结果来自只读快照兜底（会话库被占用），可用但非直连。
-	StatusPartialSuccess = "PARTIAL_SUCCESS"
-	// StatusDataStale 快照完整，但数据年龄超过调用方给定阈值。
-	StatusDataStale = "DATA_STALE"
-	// StatusResourceLocked 资源被其它进程独占，连读都读不到。
-	StatusResourceLocked = "RESOURCE_LOCKED"
-	// StatusResourceMissing 快照正文文件不存在。
-	StatusResourceMissing = "RESOURCE_MISSING"
-	// StatusValidationFailed 完整性校验未过：头区缺失/损坏、正文截断、字节被改写、指纹不符等。
-	StatusValidationFailed = "VALIDATION_FAILED"
-	// StatusUnknownError 未归类的读取错误。
-	StatusUnknownError = "UNKNOWN_ERROR"
-)
+// 七个统一状态码的唯一字面量定义在 status.go；本文件只引用。
+// 语义映射见 docs/evidence-schema.md。
 
 // Meta 是写在快照文件头区的运行元信息与完整性指纹。
 //
@@ -215,6 +198,12 @@ func ReadSnapshot(path string) (*Result, error) {
 	sum := sha256.Sum256(body)
 	if hex.EncodeToString(sum[:]) != meta.SHA256 {
 		return nil, fail(StatusValidationFailed, errors.New("SHA-256 指纹不符"))
+	}
+	// 5. 深校验正文结构：命中体逐字段、计数口径是否自相矛盾。
+	//    指纹对得上也不代表内容是合规的（例如 hits 里字段类型写错、total 与条数矛盾），
+	//    这类快照一律判 VALIDATION_FAILED，不允许因为「字节没坏」就落到 SUCCESS。
+	if problems := ValidateBody(body, meta); len(problems) > 0 {
+		return nil, fail(StatusValidationFailed, fmt.Errorf("正文结构校验未过: %s", joinProblems(problems)))
 	}
 
 	res := &Result{Body: body, Meta: meta}

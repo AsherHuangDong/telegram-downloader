@@ -166,6 +166,15 @@ go test ./internal/download/ ./internal/store/ ./internal/telegram/ ./internal/l
 - 会话库被占**必定秒级返回**：`open bolt` 只用 250ms 短探，占着就转快照；连读都不允许（对方 `FileShare.None`）则立刻报 `RESOURCE_LOCKED`，不等锁。
 - 快照路径对原库零写入（单测按 SHA-256 比对）；`local` 模式是正常连接，Telegram 会写 session 状态，属既有的预期行为。
 
+## 状态码单一来源与正文深校验（Phase62，2026-12-31）
+
+- **状态码只在一处定义**：字符串字面量只在 `internal/evidence/status.go`；`cmd/tgsearch` 用 `evidence.Status*` 别名，`cmd/schemacheck` 调 `StatusCodes()/ReadModes()/MetaRequiredFields()`。**不要再从 markdown 表格里正则抽枚举**——抽不到会静默变成空集合，自查程序照样打印「通过」。
+- **文档表格由代码生成**：改定义后 `go run ./cmd/schemacheck -print-tables` 重新生成表格；`go run ./cmd/schemacheck -check-docs` 逐格比对（不一致 rc=1）。文档改了但没同步代码，会当场失败而不是悄悄失效。
+- **正文要深校验，不只是「JSON 合法」**：`internal/evidence/body.go` 的 `ValidateBody` 逐项验——`chatId/chatTitle/query/kind/total/scanned/hasMore/hits/meta` 的类型与必填、每条 hit 的 `id/text/date/groupedId/album`、album 里每条媒体的类型；整数字段写成字符串或小数一律判错。
+- **头区与正文交叉对齐**：正文 `meta.status` 必须等于头区 `status`；成功态 `errorCode` 必须为 `null`，非成功态必须与 `status` 同值。两处不一致判 `VALIDATION_FAILED`，不许「头区写失败、正文写成功」被当成功。
+- **计数口径用 eff 而不是 len(hits)**：相册展开会补出成员（Phase55 的正当行为），先扣掉 `albumExtra = Σ(len(album)-1)`，再判 `total>0 ⇒ eff≤total`、`len(hits)>0 ⇒ scanned>0`、`hasMore ⇒ total==0 或 eff<total`。直接比 `len(hits)` 会把正常相册整组判成矛盾。
+- 深校验不过一律 `VALIDATION_FAILED`，`ReadSnapshot` 绝不会返回 `SUCCESS`。
+
 ## 参考文档
 
 - [skill/architecture.md](skill/architecture.md) — 分层与文件地图、数据流、SQLite 表结构、命名与环境变量。
