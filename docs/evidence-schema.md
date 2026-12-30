@@ -1,0 +1,272 @@
+# Evidence 快照与运行元信息规范（tgsearch）
+
+> 适用范围：本仓库命令行工具 `tgsearch`（`cmd/tgsearch`）落盘的结果快照及其伴随元信息。
+> 本规范只约束本工具自己的产物字段与状态码；**不引入跨工具共享运行时**：调用方（追更管家等）
+> 按本文档列出的字符串字段自行解析，不依赖本仓库的 Go 包或 Python 模块。
+>
+> 代码实现：`internal/evidence/snapshot.go`；回归测试：`internal/evidence/snapshot_test.go`。
+
+## 1. 产物形态
+
+一次搜索用 `-out <path>` 落盘时，目录下会出现两个文件：
+
+| 文件 | 内容 | 说明 |
+| --- | --- | --- |
+| `<path>` | 结果正文 JSON（搜索命中与元信息） | 业务数据；可被外部脚本按本文档第 4 节解析 |
+| `<path>.meta` | 伴随元信息 JSON（含完整性指纹） | 只供校验与审计；正文被改写、截断后，回读会先校验再解析 |
+
+不落盘到 stdout 时（`-out` 留空）两个文件都不产生，只把正文打到标准输出。
+
+### 原子落盘保证
+
+正文与伴随 `.meta` 都按下面顺序写：
+
+1. 在**同一目录**写临时文件（`<path>.tmp`、`<path>.meta.tmp`）；
+2. 写完 `fsync` 落盘；
+3. 原子替换为正式文件（同目录 rename，不跨盘，避免跨盘 rename 失败残留半截文件）；
+4. 任一步失败都清理临时文件，不产生半截正式文件。
+
+SHA-256 与字节数在落盘前由正文计算，随 `.meta` 一起写入。
+
+### 回读校验顺序（先校验后解析）
+
+`evidence.ReadSnapshot` 按以下顺序校验，**任何一环不过都判非成功态，绝不回落到 SUCCESS**：
+
+1. 正文存在 → 缺失判 `RESOURCE_MISSING`；
+2. 伴随 `.meta` 存在且 JSON 可解析 → 缺失/损坏判 `VALIDATION_FAILED`；
+3. 正文可读 → 权限/占用判 `RESOURCE_LOCKED`，其余未归类判 `UNKNOWN_ERROR`；
+4. 正文非空 → 空文件判 `VALIDATION_FAILED`；
+5. 字节数与 `.meta.size` 一致 → 不符判 `VALIDATION_FAILED`；
+6. 重算 SHA-256 与 `.meta.sha256` 一致 → 不符判 `VALIDATION_FAILED`。
+
+完整性校验通过后，状态码沿用 `.meta.status` 记录的取值；已记录的 `PARTIAL_SUCCESS`、
+`DATA_STALE` 等非成功态不会被升级成 `SUCCESS`。
+
+## 2. (a) 统一状态码映射（七态）
+
+| 状态码 | 含义 | 典型触发条件 | 调用方可否重试 |
+| --- | --- | --- | --- |
+| `SUCCESS` | 快照完整、可读、内容可信 | 直连正常返回，或本地直连会话库正常读取 | — |
+| `PARTIAL_SUCCESS` | 结果来自只读快照兜底，可用但非直连 | 会话库被下载器独占，已复制只读副本读取 | 可重试；若直连恢复下轮即回到 `SUCCESS` |
+| `DATA_STALE` | 快照完整，但数据年龄超过 `-stale-after` 阈值 | `sourceDbMtime` 距今秒数超过给定阈值 | 一般不重试；按业务决定是否继续采信 |
+| `RESOURCE_LOCKED` | 资源被其它进程独占，连读都读不到 | 文件被对方以独占共享模式打开；或读取命中权限异常 | 可退避后重试 |
+| `RESOURCE_MISSING` | 快照正文文件不存在 | 结果文件被删除、路径错误 | 不重试；检查输出路径 |
+| `VALIDATION_FAILED` | 完整性校验未过 | 正文截断、字节被改写、指纹不符、`.meta` 缺失/损坏、字节数不符、空文件、会话库本身损坏 | 不重试；产物不可信，需重新生成 |
+| `UNKNOWN_ERROR` | 未归类的读取/序列化错误 | 未列入上述分类的异常 | 可重试；仍失败转人工排查 |
+
+补充口径：
+
+- 非成功态时，结果 JSON 的 `meta.errorCode` 与 `meta.status` 同值；CLI stderr 带机读前缀
+  `[tgsearch] 失败: error_code=<CODE> …`。
+- 状态码是跨工具约定的字符串，不含内部实现（bbolt / 文件 / 接口）细节；调用方只看这七个值决定重试与否。
+- `VALIDATION_FAILED` 与 `DATA_STALE` 的区别：前者是**完整性不可信**（别采信），后者是**完整但陈旧**（可采信但要标注）。
+
+## 3. (b) Run metadata 字段
+
+结果正文 JSON 的 `meta` 块（批量模式每条结果的 `page.meta` 各带一份）字段如下：
+
+| 字段 | 类型 | 出现条件 | 含义 |
+| --- | --- | --- | --- |
+| `readMode` | string | 总是 | 读取路径：`direct`（进程内只读接口）/ `local`（本地直连会话库）/ `snapshot`（只读快照兜底） |
+| `databaseLocked` | bool | 总是 | 会话库是否被其它进程占用 |
+| `snapshotCreatedAt` | string (RFC3339 UTC) | 仅 `snapshot` 模式 | 快照副本生成时刻；**不代表数据新鲜度** |
+| `sourceDbMtime` | string (RFC3339 UTC) | `local` / `snapshot` 模式 | 源会话库最后一次被写入的时间，才是数据本身的新旧 |
+| `dataAgeSeconds` | int64 | `local` / `snapshot` 模式 | 源库最后写入距今秒数 |
+| `readAt` | string (RFC3339 UTC) | 总是 | 本次读取发生时刻 |
+| `status` | string | 总是 | 七态状态码，见第 2 节 |
+| `errorCode` | string \| null | 非成功态 | 与 `status` 同值；成功态为 `null` |
+| `warnings` | string[] | 有提醒时 | 非致命提醒列表（如「结果来自只读快照」） |
+
+三个时间字段分开记，不要混成一个：
+
+- `snapshotCreatedAt`：副本什么时候抓的；
+- `sourceDbMtime`：源数据最后什么时候被写的；
+- `readAt`：这次读取什么时候发生的。
+
+把「快照新」当成「数据新」会误判新鲜度，过期判断只依据 `dataAgeSeconds` 与 `-stale-after`。
+
+伴随文件 `<path>.meta` 在上述字段之外还携带完整性指纹字段（见第 4 节）。
+
+## 4. (c) Evidence JSON Schema（本工具字段）
+
+### 4.1 伴随元信息文件 `<path>.meta`
+
+JSON Schema（draft-07）：
+
+```json
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "tgsearch snapshot sidecar meta",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["tool", "writtenAt", "status", "sha256", "size"],
+  "properties": {
+    "tool": {
+      "type": "string",
+      "const": "tgsearch",
+      "description": "产出该快照的工具名"
+    },
+    "version": {
+      "type": "string",
+      "description": "产出工具版本号（与 internal/version.Version 对齐）"
+    },
+    "writtenAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "快照落盘时刻，RFC3339 UTC"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "SUCCESS",
+        "PARTIAL_SUCCESS",
+        "DATA_STALE",
+        "RESOURCE_LOCKED",
+        "RESOURCE_MISSING",
+        "VALIDATION_FAILED",
+        "UNKNOWN_ERROR"
+      ]
+    },
+    "readMode": {
+      "type": "string",
+      "enum": ["direct", "local", "snapshot"]
+    },
+    "sourceDbMtime": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "dataAgeSeconds": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "正文的十六进制 SHA-256，回读必须与重算值一致"
+    },
+    "size": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "正文字节数，回读必须与实际长度一致"
+    }
+  }
+}
+```
+
+### 4.2 结果正文（单条搜索）
+
+```json
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "tgsearch single result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["chatId", "chatTitle", "query", "kind", "total", "scanned", "hasMore", "hits", "meta"],
+  "properties": {
+    "chatId": { "type": "integer" },
+    "chatTitle": { "type": "string" },
+    "query": { "type": "string" },
+    "kind": { "type": "string", "enum": ["all", "media", "photo", "document"] },
+    "total": { "type": "integer" },
+    "scanned": { "type": "integer" },
+    "hasMore": { "type": "boolean" },
+    "hits": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/hit" }
+    },
+    "meta": { "$ref": "#/definitions/meta" }
+  },
+  "definitions": {
+    "meta": {
+      "type": "object",
+      "required": ["readMode", "databaseLocked", "readAt", "status"],
+      "properties": {
+        "readMode": { "type": "string", "enum": ["direct", "local", "snapshot"] },
+        "databaseLocked": { "type": "boolean" },
+        "snapshotCreatedAt": { "type": "string", "format": "date-time" },
+        "sourceDbMtime": { "type": "string", "format": "date-time" },
+        "dataAgeSeconds": { "type": ["integer", "null"], "minimum": 0 },
+        "readAt": { "type": "string", "format": "date-time" },
+        "status": { "type": "string" },
+        "errorCode": { "type": ["string", "null"] },
+        "warnings": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "hit": {
+      "type": "object",
+      "required": ["id", "text", "date", "groupedId", "album"],
+      "properties": {
+        "id": { "type": "integer" },
+        "text": { "type": "string" },
+        "date": { "type": "integer" },
+        "groupedId": { "type": "integer" },
+        "album": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/media" }
+        },
+        "chatId": { "type": "integer" },
+        "chatTitle": { "type": "string" },
+        "chatUsername": { "type": "string" },
+        "chatKind": { "type": "string" }
+      }
+    },
+    "media": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "kind": { "type": "string" },
+        "file": { "type": "string" },
+        "ext": { "type": "string" },
+        "size": { "type": "integer" },
+        "duration": { "type": "integer" },
+        "width": { "type": "integer" },
+        "height": { "type": "integer" },
+        "text": { "type": "string" }
+      }
+    }
+  }
+}
+```
+
+### 4.3 批量结果
+
+批量模式（`-batch`）正文是上面单条结果的数组，每条带自己的 `page.meta`：
+
+```json
+[
+  {
+    "chat": "t.me/xxx",
+    "query": "剧名",
+    "ok": true,
+    "page": { "/* 同 4.2 单条结果字段，含 meta */" : {} },
+    "error": "仅 ok=false 时出现"
+  }
+]
+```
+
+## 5. 故障注入覆盖
+
+回归测试在临时目录造假快照，不触碰真实 `kv.db` 与下载产物。注入用例与判定：
+
+| 故障 | 注入方式 | 判定状态码 |
+| --- | --- | --- |
+| 正文截断 | 保留正文前半段覆写 | `VALIDATION_FAILED` |
+| 字节翻转 | 正文中段某字节 XOR 0xFF | `VALIDATION_FAILED` |
+| SHA 不符 | `.meta` 里写成错误哈希 | `VALIDATION_FAILED` |
+| 伴随 meta 缺失 | 删除 `.meta` | `VALIDATION_FAILED` |
+| 空文件 | 正文覆写为 0 字节 | `VALIDATION_FAILED` |
+| 字节数不符 | `.meta.size` 加 1 | `VALIDATION_FAILED` |
+| meta JSON 损坏 | `.meta` 写成未闭合 JSON | `VALIDATION_FAILED` |
+| 正文缺失 | 删除正文文件 | `RESOURCE_MISSING` |
+| 记录快照兜底 | `.meta.status = PARTIAL_SUCCESS`，正文完整 | `PARTIAL_SUCCESS` |
+| 记录数据过期 | `.meta.status = DATA_STALE`，正文完整 | `DATA_STALE` |
+| 记录占用 | `.meta.status = RESOURCE_LOCKED`，正文完整 | `RESOURCE_LOCKED` |
+| 记录缺资源 | `.meta.status = RESOURCE_MISSING`，正文完整 | `RESOURCE_MISSING` |
+| 记录校验失败 | `.meta.status = VALIDATION_FAILED`，正文完整 | `VALIDATION_FAILED` |
+| 记录未知错误 | `.meta.status = UNKNOWN_ERROR`，正文完整 | `UNKNOWN_ERROR` |
+
+核心断言：以上任何一条都不得被判 `SUCCESS`。

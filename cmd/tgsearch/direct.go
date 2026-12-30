@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"github.com/pczx/telegram-downloader/internal/appcfg"
+	"github.com/pczx/telegram-downloader/internal/evidence"
 	"github.com/pczx/telegram-downloader/internal/localapi"
+	"github.com/pczx/telegram-downloader/internal/version"
 )
 
 // directMode 是 -direct 的取值：auto / on / off。
@@ -159,9 +161,10 @@ func silentDirectMiss(err error) bool {
 
 // writeResult 把结果写到文件或标准输出。
 //
-// 直连拿回来的是紧凑 JSON，本地路径是 MarshalIndent 出来的缩进版；
-// 这里统一重排一次，保证两条路径的产物可读性一致（追更脚本按 JSON 解析，不受影响）。
-func writeResult(body []byte, outPath string) error {
+// 落盘走 evidence 快照：同目录临时文件 + 原子替换，SHA-256 与字节数随
+// 伴随 `.meta` 一起落盘；标准输出路径不落盘、不产生伴随文件。
+// 这里统一重排一次 JSON，保证直连紧凑版与本地缩进版可读性一致。
+func writeResult(body []byte, outPath string, m readMeta) error {
 	var pretty any
 	if err := json.Unmarshal(body, &pretty); err == nil {
 		if b, err := json.MarshalIndent(pretty, "", "  "); err == nil {
@@ -172,7 +175,16 @@ func writeResult(body []byte, outPath string) error {
 		fmt.Println(string(body))
 		return nil
 	}
-	if err := os.WriteFile(outPath, body, 0o644); err != nil {
+	em := evidence.Meta{
+		Tool:           "tgsearch",
+		Version:        version.Version,
+		Status:         m.Status,
+		ReadMode:       m.ReadMode,
+		SourceDBMtime:  m.SourceDBMtime,
+		DataAgeSeconds: m.DataAgeSeconds,
+		Warnings:       m.Warnings,
+	}
+	if err := evidence.WriteSnapshot(outPath, body, em); err != nil {
 		return fmt.Errorf("写结果失败: %w", err)
 	}
 	return nil

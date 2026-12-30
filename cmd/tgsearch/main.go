@@ -508,7 +508,7 @@ func run(chatRef, query, kind string, limit, seconds int, outPath string) error 
 			_ = json.Unmarshal(body, &brief)
 			meta := newMeta("direct")
 			meta.Status = statusSuccess
-			if err := writeResult(attachMeta(body, meta), outPath); err != nil {
+			if err := writeResult(attachMeta(body, meta), outPath, meta); err != nil {
 				return meta.fail(statusUnknown, err)
 			}
 			where := outPath
@@ -598,7 +598,7 @@ func run(chatRef, query, kind string, limit, seconds int, outPath string) error 
 		fmt.Println(string(body))
 		return nil
 	}
-	if err := os.WriteFile(outPath, body, 0o644); err != nil {
+	if err := writeResult(body, outPath, meta); err != nil {
 		return meta.fail(statusUnknown, fmt.Errorf("写结果失败: %w", err))
 	}
 	fmt.Printf("[tgsearch] %s | 命中 %d 条 | %s | -> %s\n", chatTitle, len(hits), meta.Status, outPath)
@@ -631,7 +631,7 @@ func runBatch(reqPath string, jobs, defaultLimit, seconds int, outPath string) e
 		raw, err := dc.batch(context.Background(), reqs)
 		if err == nil {
 			meta := newMeta("direct")
-			if err := writeResult(attachBatchMeta(raw, meta), outPath); err != nil {
+			if err := writeResult(attachBatchMeta(raw, meta), outPath, meta); err != nil {
 				return meta.fail(statusUnknown, err)
 			}
 			var items []struct {
@@ -783,7 +783,7 @@ func runBatch(reqPath string, jobs, defaultLimit, seconds int, outPath string) e
 		fmt.Println(string(body))
 		return nil
 	}
-	if err := os.WriteFile(outPath, body, 0o644); err != nil {
+	if err := writeResult(body, outPath, meta); err != nil {
 		return &statusError{code: statusUnknown, err: fmt.Errorf("写结果失败: %w", err)}
 	}
 	okCount := 0
