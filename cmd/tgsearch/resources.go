@@ -29,6 +29,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gotd/td/session"
+	corestorage "github.com/iyear/tdl/core/storage"
+
 	"github.com/pczx/telegram-downloader/internal/appcfg"
 	"github.com/pczx/telegram-downloader/internal/searchindex"
 	"github.com/pczx/telegram-downloader/internal/store"
@@ -139,11 +142,26 @@ type unknownTextOut struct {
 //
 // 只做**只读采样**：不打开 bbolt（那会抢 GUI 的独占锁），直接按字节读；
 // 读不到（被其它进程以独占方式打开）就明确报 LOCKED，绝不因此崩掉整个 stats。
+//
+// 四种状态互斥，别混：
+//   - 没采样：skipped=true，reason="未指定 -session-dir，未采样"（给了 -db 又没给 -session-dir）
+//   - 不存在：skipped=true，reason="kv.db 不存在"（路径写错/还没登录过）
+//   - 被独占：locked=true（GUI 正在跑，能 stat 到大小但读不出字节）
+//   - 正常：size>0 且 sha256Prefix16 非空
 type sessionKVOut struct {
 	Path      string `json:"path"`
 	Size      int64  `json:"size"`
 	SHA256x16 string `json:"sha256Prefix16"`
 	Locked    bool   `json:"locked"`
+	Skipped   bool   `json:"skipped"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// newCrawlClient 是「建 Telegram client」的唯一入口。
+//
+// 抽成变量是为了让 R4-1 的「无 auth key 时一次都不建连」可被测试断言（替换成计数器后应为 0）。
+var newCrawlClient = func(cfg appcfg.Config, kv *store.KV) *telegram.Client {
+	return telegram.New(cfg, kv)
 }
 
 // runResources 执行 -mode resources 的一次调用，返回进程退出码。
@@ -348,6 +366,29 @@ func runCrawlOrProbe(ctx context.Context, f resFlags, action string) int {
 		return exitFail
 	}
 	kvPath := filepath.Join(sessionDir, "kv.db")
+
+	// R4-1 第一关：会话库必须**已经存在**。
+	//
+	// 为什么不能直接 open：bbolt 的 Open 会创建文件。于是 -session-dir 少写一层
+	// （指到 %APPDATA%\TelegramDownloader 而不是 …\session）时，会悄悄建出一个空会话库，
+	// 再拿它去发 RPC，回报 401 AUTH_KEY_UNREGISTERED——看着像账号异常，实际是路径写错。
+	// 所以这里 stat 失败就停，**绝不创建任何文件**。
+	if _, statErr := os.Stat(kvPath); statErr != nil {
+		if os.IsNotExist(statErr) {
+			msg := fmt.Sprintf("会话库不存在：%s（-session-dir 应指向含 kv.db 的目录，通常是 %%APPDATA%%\\TelegramDownloader\\session）", kvPath)
+			fmt.Fprintln(os.Stderr, "[tgsearch]", msg)
+			_ = emitJSON(map[string]any{
+				"status":     "SESSION_MISSING",
+				"error":      msg,
+				"sessionDir": sessionDir,
+				"kvPath":     kvPath,
+			}, f.out)
+			return exitFail
+		}
+		fmt.Fprintf(os.Stderr, "[tgsearch] 无法读取会话库 %s: %v\n", kvPath, statErr)
+		return exitFail
+	}
+
 	kv, err := openKVWithRetry(kvPath, 3)
 	if err != nil {
 		if isLockTimeout(err) {
@@ -365,13 +406,41 @@ func runCrawlOrProbe(ctx context.Context, f resFlags, action string) int {
 		return exitFail
 	}
 
+	// R4-1 第二关：库内必须已有 auth key。
+	//
+	// 只读一遍会话存储（tdl 的 storage.NewSession + gotd 的 session.Loader），
+	// 不建连接、不发任何 RPC；没有 key 就停在这里，提示用户先登录。
+	hasKey, keyErr := kvHasAuthKey(ctx, kv)
+	if keyErr != nil {
+		_ = kv.Close()
+		msg := fmt.Sprintf("读取会话库 auth key 失败：%v", keyErr)
+		fmt.Fprintln(os.Stderr, "[tgsearch]", msg)
+		_ = emitJSON(map[string]any{
+			"status": "SESSION_UNREADABLE",
+			"error":  msg,
+			"kvPath": kvPath,
+		}, f.out)
+		return exitFail
+	}
+	if !hasKey {
+		_ = kv.Close()
+		msg := "会话库内没有 auth key：请先用 GUI 登录（登录成功后可直接重跑本命令）"
+		fmt.Fprintln(os.Stderr, "[tgsearch]", msg)
+		_ = emitJSON(map[string]any{
+			"status": "AUTH_REQUIRED",
+			"error":  msg,
+			"kvPath": kvPath,
+		}, f.out)
+		return exitFail
+	}
+
 	cfg, err := resourcesConfig(f)
 	if err != nil {
 		_ = kv.Close()
 		fmt.Fprintln(os.Stderr, "[tgsearch] 配置加载失败:", err)
 		return exitFail
 	}
-	client := telegram.New(cfg, kv)
+	client := newCrawlClient(cfg, kv)
 	timeout := f.timeout
 	if timeout <= 0 {
 		timeout = 150
@@ -593,6 +662,25 @@ func openKVWithRetry(path string, attempts int) (*store.KV, error) {
 	return nil, last
 }
 
+// kvHasAuthKey 只读检查会话库里是否已有 auth key。
+//
+// 走的是 GUI 登录时写同一份存储的那套解码（tdl storage.NewSession + gotd session.Loader），
+// 因此判断口径与真正 Connect 时完全一致：**只读一次 kv，不建连接、不发 RPC**。
+// 键不存在（从未登录）→ (false, nil)；解码失败等真错误才返回 err。
+func kvHasAuthKey(ctx context.Context, kv *store.KV) (bool, error) {
+	data, err := (&session.Loader{Storage: corestorage.NewSession(kv, false)}).Load(ctx)
+	if err != nil {
+		if errors.Is(err, session.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if data == nil {
+		return false, nil
+	}
+	return len(data.AuthKey) > 0, nil
+}
+
 // taskID 生成本进程的唯一标识（maintenance_log.task_id，采集自动操作的审计来源）。
 func taskID() string {
 	host, _ := os.Hostname()
@@ -779,7 +867,11 @@ func buildStats(ctx context.Context, st *searchindex.Store, dbPath string, f res
 	}
 	out.UnknownText = unknownTextOut{Total: total, Recent7d: recent}
 
-	kvPath := filepath.Join(sessionDirOf(f), "kv.db")
+	dir := sessionDirOf(f)
+	kvPath := ""
+	if dir != "" {
+		kvPath = filepath.Join(dir, "kv.db")
+	}
 	out.SessionKV = sampleSessionKV(kvPath)
 	return out, nil
 }
@@ -806,15 +898,21 @@ func sessionDirOf(f resFlags) string {
 //
 // 刻意**不**用 bbolt 打开：bolt 的 Open 会拿文件锁，stats 这种只读动作绝不能去抢
 // GUI 手里的锁，否则用户在采集时跑一次 stats 就能把下载器顶掉。
+//
+// 没采样和采样到空文件必须区分开（R4-3）：路径给空 → skipped + reason；
+// 文件不存在 → skipped + reason="kv.db 不存在"；读不出字节 → locked。
 func sampleSessionKV(path string) sessionKVOut {
 	out := sessionKVOut{Path: path}
 	if path == "" {
-		out.Locked = true
+		// 没给 -session-dir 且用的是 -db：这是「没采样」，不是「采样到一个空文件」。
+		out.Skipped = true
+		out.Reason = "未指定 -session-dir，未采样"
 		return out
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		// 文件不存在不是「被占用」，如实留空即可。
+		out.Skipped = true
+		out.Reason = "kv.db 不存在"
 		return out
 	}
 	out.Size = info.Size()

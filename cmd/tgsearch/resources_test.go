@@ -15,8 +15,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/pczx/telegram-downloader/internal/appcfg"
 	"github.com/pczx/telegram-downloader/internal/searchindex"
 	"github.com/pczx/telegram-downloader/internal/store"
 	"github.com/pczx/telegram-downloader/internal/telegram"
@@ -380,5 +382,120 @@ func TestC4CrawlReportsKvLocked(t *testing.T) {
 	}
 	if got["error"] != "kv.db LOCKED（GUI 正在运行）" || got["status"] != "RESOURCE_LOCKED" {
 		t.Fatalf("结果 JSON 应写明 LOCKED，得到 %+v", got)
+	}
+}
+
+// prepareCrawlSource 在索引库里放一个可采集的源，返回它的 id。
+func prepareCrawlSource(t *testing.T, db, username string) string {
+	t.Helper()
+	ctx := context.Background()
+	st, err := searchindex.Open(db)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	id, _, err := st.UpsertSource(ctx, searchindex.SourceChannel{
+		Kind: searchindex.SourceSearch, Ref: "t.me/" + username, Username: username,
+		Enabled: true, AccessStatus: searchindex.AccessUnknown,
+	})
+	if err != nil {
+		t.Fatalf("UpsertSource: %v", err)
+	}
+	return id
+}
+
+// TestC4CrawlSessionMissingDoesNotCreateFile 钉住 R4-1 第一关：
+// -session-dir 指到不含 kv.db 的目录时，必须报 SESSION_MISSING + exit 1，
+// 而且**一个文件都不许多出来**（bbolt 的 Open 会建文件，这正是要防的）。
+func TestC4CrawlSessionMissingDoesNotCreateFile(t *testing.T) {
+	indexDB := newTestIndex(t)
+	prepareCrawlSource(t, indexDB, "some_channel")
+
+	sessionDir := filepath.Join(t.TempDir(), "session") // 故意不创建
+	kvPath := filepath.Join(sessionDir, "kv.db")
+
+	out := filepath.Join(t.TempDir(), "crawl-missing.json")
+	code := runResources(resFlags{
+		action: actCrawl, source: "search:some_channel",
+		dbPath: indexDB, sessionDir: sessionDir, out: out,
+	})
+	if code != exitFail {
+		t.Fatalf("会话库不存在时应退出 %d，得到 %d", exitFail, code)
+	}
+
+	// 关键断言：路径必须仍然不存在。
+	if _, err := os.Stat(kvPath); !os.IsNotExist(err) {
+		t.Fatalf("SESSION_MISSING 分支不该创建 kv.db，但 %s 已经出现了（err=%v）", kvPath, err)
+	}
+	if _, err := os.Stat(sessionDir); !os.IsNotExist(err) {
+		t.Fatalf("SESSION_MISSING 分支不该创建会话目录，但 %s 已经出现了（err=%v）", sessionDir, err)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal(readJSON(t, out), &got); err != nil {
+		t.Fatalf("解析结果: %v", err)
+	}
+	if got["status"] != "SESSION_MISSING" {
+		t.Fatalf("status 应为 SESSION_MISSING，得到 %+v", got)
+	}
+	if msg, _ := got["error"].(string); !strings.Contains(msg, "会话库不存在") ||
+		!strings.Contains(msg, filepath.Join("TelegramDownloader", "session")) {
+		t.Fatalf("错误提示应说明 kv.db 与通常是 session 目录，得到 %q", msg)
+	}
+	if got["kvPath"] != kvPath {
+		t.Fatalf("kvPath 应是绝对路径 %q，得到 %v", kvPath, got["kvPath"])
+	}
+}
+
+// TestC4CrawlWithoutAuthKeyDoesNotCreateClient 钉住 R4-1 第二关：
+// 库存在但里面没有 auth key 时，必须 AUTH_REQUIRED + exit 1，
+// 且**一次都不许建 Telegram client**（不建连、不发 RPC）。
+func TestC4CrawlWithoutAuthKeyDoesNotCreateClient(t *testing.T) {
+	indexDB := newTestIndex(t)
+	prepareCrawlSource(t, indexDB, "some_channel")
+
+	sessionDir := t.TempDir()
+	kvPath := filepath.Join(sessionDir, "kv.db")
+	empty, err := store.OpenKV(kvPath)
+	if err != nil {
+		t.Fatalf("建空会话库: %v", err)
+	}
+	if err := empty.Close(); err != nil {
+		t.Fatalf("关闭空会话库: %v", err)
+	}
+
+	calls := 0
+	orig := newCrawlClient
+	newCrawlClient = func(cfg appcfg.Config, kv *store.KV) *telegram.Client {
+		calls++
+		return orig(cfg, kv)
+	}
+	defer func() { newCrawlClient = orig }()
+
+	out := filepath.Join(t.TempDir(), "crawl-noauth.json")
+	code := runResources(resFlags{
+		action: actCrawl, source: "search:some_channel",
+		dbPath: indexDB, sessionDir: sessionDir, out: out,
+	})
+	if code != exitFail {
+		t.Fatalf("无 auth key 时应退出 %d，得到 %d", exitFail, code)
+	}
+	if calls != 0 {
+		t.Fatalf("无 auth key 时不该建 client，实际建了 %d 次（等于直接打网络）", calls)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal(readJSON(t, out), &got); err != nil {
+		t.Fatalf("解析结果: %v", err)
+	}
+	if got["status"] != "AUTH_REQUIRED" {
+		t.Fatalf("status 应为 AUTH_REQUIRED，得到 %+v", got)
+	}
+	if msg, _ := got["error"].(string); !strings.Contains(msg, "请先用 GUI 登录") {
+		t.Fatalf("错误提示应指向先登录，得到 %q", msg)
+	}
+	// 空库仍然是空库：没被写入 auth key，也没被塞进其它东西。
+	if info, err := os.Stat(kvPath); err != nil || info.Size() == 0 {
+		t.Fatalf("会话库不该被改写，stat=%v size=%v", err, info)
 	}
 }

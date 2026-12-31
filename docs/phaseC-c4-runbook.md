@@ -4,6 +4,8 @@ purpose: 在真实登录态 + 真实索引库上跑一遍 v0.3.0 资源发现链
 前提：`bin\tgsearch.exe` 已构建（`go build -o bin\tgsearch.exe .\cmd\tgsearch`）；命令在仓库根执行；库路径默认走 `%APPDATA%\TelegramDownloader`，不写死用户名。
 纪律：除 `-action crawl/probe` 外都不连 Telegram；`-action crawl` 需要 kv.db 不被 GUI 独占（GUI 退出后再跑，或按第 9 条看 GUI 在跑时的报错样子）。
 
+注意：会话库是 `%APPDATA%\TelegramDownloader\session\kv.db`（**多一层 session**）。`-session-dir` 要指到 `...\session` 这一层；指到上一级或别的目录会直接报 `SESSION_MISSING`，不会新建任何文件（见第 13 条）。
+
 ## 0. 帮助与退出码
 
 ```
@@ -26,7 +28,7 @@ bin\tgsearch.exe -mode resources -action sources
 bin\tgsearch.exe -mode resources -action crawl -source search:durov
 ```
 
-预期：`{sourceId,pages,messages,inserted,updated,resources,hints,stopped,nextOffset}`；`stopped` ∈ `""| page_limit| message_limit| flood_wait| end_of_history| channel_private| channel_invalid`。
+预期：`{sourceId,pages,messages,inserted,updated,resources,hints,stopped,nextOffset}`；`stopped` 是 C3 内核的真实取值：`done`（已到最早）/ `page_limit`（撞 20 页上限）/ `msg_limit`（撞 2000 条上限）/ `permission`（私有或无效）/ `flood`（FLOOD_WAIT 重试用尽）/ `error`（其它错误）。权限类失败另带 `accessStatus`/`lastErrorKind`/`error`。
 
 ## 3. 同一个源再跑一遍（R2 幂等）
 
@@ -34,7 +36,7 @@ bin\tgsearch.exe -mode resources -action crawl -source search:durov
 bin\tgsearch.exe -mode resources -action crawl -source search:durov
 ```
 
-预期：`inserted=0`、`updated` 等于上轮消息数（或 0，取决于是否有更新）、`resources=0`；`stats` 里 `indexedMessages`/`discoveredResources` 行数不增长。
+预期：`inserted=0`、`resources=0`；`stats` 里 `indexedMessages`/`discoveredResources` 行数不增长（`updated` 视是否有新消息而定）。
 
 ## 4. 只读探针（不写资源，只探可读性）
 
@@ -64,7 +66,7 @@ bin\tgsearch.exe -mode resources -action candidates
 bin\tgsearch.exe -mode resources -action confirm -ref t.me/durov
 ```
 
-预期：`confirm` 输出 `{ref,sourceId,created,actor:"human",actorRef:<OS 用户名>}`；确认后才出现 `source_channels` 行（不变式 4），且**不写 access_hash**。
+预期：`confirm` 输出 `{ref,sourceId,created,actor:"human",actorRef:<OS 用户名>}`；确认后才出现 `source_channels` 行（不变式 4），且**不写 access_hash**。`-note` 只进 `source_channels.note`，**不占 title**（title 等真 probe 拿到真频道名再写）。
 
 ## 7. 统计（含 kv.db 采样，R8 前置）
 
@@ -72,7 +74,12 @@ bin\tgsearch.exe -mode resources -action confirm -ref t.me/durov
 bin\tgsearch.exe -mode resources -action stats
 ```
 
-预期：五表行数 + `unknownText.total/recent7d` + `sessionKv`（`size`、`sha256Prefix16`；kv.db 被 GUI 占用时 `locked=true`、`sha256Prefix16` 为空，不崩）。
+预期：五表行数 + `unknownText.total/recent7d` + `sessionKv`。`sessionKv` 四种状态互斥：
+
+- 正常：`size>0`、`sha256Prefix16` 非空、`locked=false`、`skipped=false`
+- 被 GUI 独占：`locked=true`（能 stat 到大小，但读不出字节，不崩）
+- 没给 `-session-dir` 且用了 `-db`：`skipped=true`、`reason="未指定 -session-dir，未采样"`
+- 路径不存在：`skipped=true`、`reason="kv.db 不存在"`
 
 ## 8. 清理候选：dry-run → 真删
 
@@ -107,7 +114,7 @@ copy "%APPDATA%\TelegramDownloader\search_index.db" "%APPDATA%\TelegramDownloade
 bin\tgsearch.exe -mode resources -action stats -db "%APPDATA%\TelegramDownloader\backup\search_index-manual.db"
 ```
 
-预期：备份副本上的五表行数与源库一致（`dbPath` 指向副本）；`copy` 前后源库行数不变，说明 stats 是只读。
+预期：备份副本上的五表行数与源库一致（`dbPath` 指向副本）；`copy` 前后源库行数不变，说明 stats 是只读。注意这条给了 `-db` 却没给 `-session-dir`，所以 `sessionKv.skipped=true`（这是预期，不是错误）。
 
 ## 11. 用临时库完全隔离（不动 %APPDATA%）
 
@@ -126,12 +133,33 @@ bin\tgsearch.exe -mode resources -action confirm -db "%TEMP%\si-probe\index.db" 
 ## 12. 真采集但会话库另取一份（不动 GUI 那份）
 
 ```
-bin\tgsearch.exe -mode resources -action crawl -db "%TEMP%\si-probe\index.db" -session-dir "%APPDATA%\TelegramDownloader" -source search:durov
+bin\tgsearch.exe -mode resources -action crawl -db "%TEMP%\si-probe\index.db" -session-dir "%APPDATA%\TelegramDownloader\session" -source search:durov
 ```
 
 预期：GUI 未运行时可正常采集，写入只发生在 `%TEMP%\si-probe\index.db`；GUI 运行时按第 9 条 exit=2。
 
-## 13. 旧搜索模式回归（OMIYRA 现用口）
+## 13. 会话库指到上一级（不含 kv.db 的目录）：必须报 SESSION_MISSING，且不新建文件（R4-1）
+
+```
+bin\tgsearch.exe -mode resources -action crawl -db "%TEMP%\si-probe\index.db" -session-dir "%APPDATA%\TelegramDownloader" -source search:durov
+```
+```
+dir "%APPDATA%\TelegramDownloader\kv.db"
+```
+
+预期：stderr `会话库不存在：…\TelegramDownloader\kv.db（-session-dir 应指向含 kv.db 的目录，通常是 %APPDATA%\TelegramDownloader\session）`，JSON `status:"SESSION_MISSING"`，**exit=1**；第二条 `dir` 报「找不到文件」，说明那次调用**没有**新建 `kv.db`。正确写法见第 12 条。
+
+## 14. 会话库存在但没有登录态：必须报 AUTH_REQUIRED，且不发任何请求（R4-1）
+
+在没用 GUI 登录过的目录上（临时空目录里放一个空 kv.db）：
+
+```
+bin\tgsearch.exe -mode resources -action crawl -db "%TEMP%\si-probe\index.db" -session-dir "%TEMP%\si-probe\session" -source search:durov
+```
+
+预期：stderr `会话库内没有 auth key：请先用 GUI 登录（登录成功后可直接重跑本命令）`，JSON `status:"AUTH_REQUIRED"`，**exit=1**，且不建 client、不发 RPC。
+
+## 15. 旧搜索模式回归（OMIYRA 现用口）
 
 ```
 bin\tgsearch.exe -global -kind media -batch "%TEMP%\req.json" -jobs 2
@@ -140,4 +168,4 @@ bin\tgsearch.exe -global -kind media -batch "%TEMP%\req.json" -jobs 2
 bin\tgsearch.exe -chat durov -q 测试 -limit 5
 ```
 
-预期：与 v0.2.4 完全同形（`{chatId,chatTitle,hits,hasMore,kind,meta,query,scanned,total,hasMore}`）；`-mode` 留空即老路径。
+预期：与 v0.2.4 完全同形（`{chatId,chatTitle,hits,hasMore,kind,meta,query,scanned,total}`）；`-mode` 留空即老路径。

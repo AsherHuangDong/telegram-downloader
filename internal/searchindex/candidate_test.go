@@ -110,6 +110,20 @@ SELECT access_hash, access_status, username, enabled FROM source_channels WHERE 
 		t.Fatalf("confirm 后源应 enabled=1")
 	}
 
+	// R4-4：note 是备注，不能变成频道标题；它进 note 列，title 留给真 probe 填。
+	var title, noteCol string
+	if err := s.DB().QueryRowContext(ctx,
+		`SELECT title, note FROM source_channels WHERE id = ?`, srcID).
+		Scan(&title, &noteCol); err != nil {
+		t.Fatalf("读 title/note: %v", err)
+	}
+	if title != "" {
+		t.Fatalf("title 应为空（等真 probe 再写），得到 %q", title)
+	}
+	if noteCol != "杜罗夫频道" {
+		t.Fatalf("备注应写进 note 列，得到 %q", noteCol)
+	}
+
 	// 候选状态收尾 + 审计。
 	var candStatus, confirmedAt string
 	if err := s.DB().QueryRowContext(ctx,

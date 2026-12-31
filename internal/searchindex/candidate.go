@@ -183,7 +183,7 @@ func (s *Store) ConfirmCandidate(ctx context.Context, ref, actorRef string) (str
 		Ref:          cand.Ref,
 		ChatID:       cand.ChatID,
 		Username:     usernameOfRef(cand),
-		Title:        cand.Note,
+		Title:        "", // R4-4：note 是备注不是频道标题，标题等真 probe 拿到再写
 		ChatKind:     cand.ChatKind,
 		Enabled:      true,
 		AccessStatus: accessStatusOfCandidate(cand.AccessStatus),
@@ -206,6 +206,13 @@ func (s *Store) ConfirmCandidate(ctx context.Context, ref, actorRef string) (str
 	defer func() { _ = tx.Rollback() }()
 
 	now := nowUTC()
+	if note := strings.TrimSpace(cand.Note); note != "" {
+		// R4-4：备注进 source_channels.note，不占 title。
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE source_channels SET note = ? WHERE id = ?`, note, srcID); err != nil {
+			return "", false, fmt.Errorf("searchindex: write source note: %w", err)
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `
 UPDATE candidate_channels
    SET access_status = ?, confirmed_at = ?, probed_at = CASE WHEN probed_at = '' THEN ? ELSE probed_at END
