@@ -167,6 +167,46 @@ export interface ExportResult {
 }
 
 /**
+ * HintFilter 是 ListHints 的入参。
+ */
+export interface HintFilter {
+    "q": string;
+    "cursor": string;
+    "limit": number;
+}
+
+/**
+ * HintItem 是线索 tab 的一行：文本清单 + 来源频道 + 时间。
+ */
+export interface HintItem {
+    "sourceId": string;
+    "sourceTitle": string;
+    "sourceHandle": string;
+
+    /**
+     * SourceLabel 是前端可直接显示的名字：title → username → sourceId 依次兜底。
+     * 真实库里 source_channels.title 常见空串（采集阶段没落频道标题），
+     * 直接显示 SourceTitle 会是一行空白，所以这里给一个不撒谎的兜底值。
+     */
+    "sourceLabel": string;
+    "messageId": number;
+    "text": string;
+    "links": string[] | null;
+    "names": string[] | null;
+    "createdAt": string;
+}
+
+/**
+ * HintPage 是线索 tab 的一页。
+ */
+export interface HintPage {
+    "items": HintItem[] | null;
+    "nextCursor": string;
+    "totalHint": number;
+    "status": string;
+}
+
+/**
  * IndexPage 是本地索引的一页查询结果。
  */
 export interface IndexPage {
@@ -189,6 +229,29 @@ export interface IndexPage {
      * HasMore 是否还有下一页。
      */
     "hasMore": boolean;
+}
+
+/**
+ * IndexStatus 是资源发现页顶部状态条需要的全部数字。
+ */
+export interface IndexStatus {
+    "schemaVersion": number;
+    "ok": boolean;
+    "errorCode": string;
+
+    /**
+     * Collecting 采集是否正在进行：crawl_state 里有 running，或库文件近 120 秒被写过。
+     */
+    "collecting": boolean;
+    "crawlPhase": string;
+    "lastCommitAt": string;
+    "path": string;
+    "resources": number;
+    "series": number;
+    "seriesResources": number;
+    "messages": number;
+    "hints": number;
+    "photoInSeries": number;
 }
 
 /**
@@ -353,6 +416,40 @@ export interface MessageExportRequest {
 }
 
 /**
+ * PhotoFilter 是 ListPhotos 的入参。
+ */
+export interface PhotoFilter {
+    "q": string;
+    "cursor": string;
+    "limit": number;
+}
+
+/**
+ * PhotoItem 是图片 tab 的一行。
+ */
+export interface PhotoItem {
+    "resourceId": string;
+    "name": string;
+    "size": number;
+    "mime": string;
+    "chatId": number;
+    "messageId": number;
+    "lastSeenAt": string;
+    "localState": string;
+    "inLibrary": boolean;
+}
+
+/**
+ * PhotoPage 是图片 tab 的一页。
+ */
+export interface PhotoPage {
+    "items": PhotoItem[] | null;
+    "nextCursor": string;
+    "totalHint": number;
+    "status": string;
+}
+
+/**
  * RuleRun 是一次规则运行的结果。
  */
 export interface RuleRun {
@@ -366,6 +463,123 @@ export interface RuleRun {
     "includeOld": boolean;
     "message": string;
     "at": number;
+}
+
+/**
+ * SeriesDetail 是 GetSeries 的返回。
+ */
+export interface SeriesDetail {
+    "series": SeriesItem;
+    "episodes": SeriesEpisode[] | null;
+    "status": string;
+}
+
+/**
+ * SeriesEpisode 是详情页里的一集（或一条无集号的资源）。
+ */
+export interface SeriesEpisode {
+    "episode": number;
+
+    /**
+     * Guessed 为 true 表示这是推测集号，只可展示排序，不得用于追更/合并/去重。
+     */
+    "guessed": boolean;
+    "episodeSource": string;
+
+    /**
+     * ReleaseBatchID 是「被真实集号锚点切开的连续段」标识。推测号在不同批次会重号，
+     * 所以排序键必须是 (release_batch_id, episode_number)，不能只看 episode_number。
+     */
+    "releaseBatchId": string;
+    "resourceId": string;
+    "name": string;
+    "size": number;
+    "mime": string;
+    "kind": string;
+    "chatId": number;
+    "messageId": number;
+
+    /**
+     * LocalState none / enqueued / downloading / downloaded（文件层面的进度）。
+     */
+    "localState": string;
+
+    /**
+     * InLibrary 是否已进片库。**与 LocalState 分开**：已下载 ≠ 已在片库。
+     */
+    "inLibrary": boolean;
+}
+
+/**
+ * SeriesFilter 是 ListSeries 的入参。
+ */
+export interface SeriesFilter {
+    /**
+     * Kind "video" 只看含视频资源的剧；"all"（或缺省）不按类型过滤。
+     */
+    "kind": string;
+
+    /**
+     * Q 关键词，在 SQL 里过滤 norm_title / title（不做前端全量过滤）。
+     */
+    "q": string;
+
+    /**
+     * Sort recent（默认，按 last_seen_at）/ count（resource_count）/ episode（episode_count）。
+     */
+    "sort": string;
+
+    /**
+     * Cursor 上一页返回的 nextCursor；切换 Sort 时必须重置。
+     */
+    "cursor": string;
+
+    /**
+     * Limit 每页条数，缺省 50，上限 100。
+     */
+    "limit": number;
+}
+
+/**
+ * SeriesItem 是剧集列表的一行。
+ */
+export interface SeriesItem {
+    "id": number;
+    "title": string;
+    "normTitle": string;
+    "season": number;
+    "resourceCount": number;
+    "episodeCount": number;
+
+    /**
+     * GuessedCount 是该剧里「推测集号」的条数，只用于展示时加“推测”标记，
+     * 不得参与「有没有这一集」的判断（见 searchindex.EstablishedEpisodes）。
+     */
+    "guessedCount": number;
+    "firstSeenAt": string;
+    "lastSeenAt": string;
+}
+
+/**
+ * SeriesPage 是剧集列表的一页。
+ */
+export interface SeriesPage {
+    "items": SeriesItem[] | null;
+
+    /**
+     * NextCursor 为空表示没有下一页。
+     */
+    "nextCursor": string;
+
+    /**
+     * TotalHint 是同一过滤条件下的总条数（给「共 N 部」用，不保证与分页严格一致）。
+     */
+    "totalHint": number;
+
+    /**
+     * Status ok / empty。
+     */
+    "status": string;
 }
 
 /**

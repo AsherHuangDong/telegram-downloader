@@ -1,0 +1,1033 @@
+// Package service 的资源发现查询接口（Phase D2）。
+//
+// 本文件只做一件事：把 search_index.db 里的「发现到的剧集 / 图片 / 线索」以
+// **只读**方式暴露给前端，供 D3 的资源发现页使用。它不采集、不迁移、不写库。
+//
+// 四条硬约束（D2 需求里点名，改代码前先读）：
+//
+//	R1. 库不存在时返回 INDEX_MISSING，**绝不创建任何文件**。
+//	    历史教训：CLI 曾在 -db 指向空目录时悄悄建出一个空库，用户以为「没数据」。
+//	    所以这里先 os.Stat，再以 mode=ro 打开，两道都挡；也绝不调用 searchindex.Open
+//	    （那个函数会 MkdirAll + 迁移）。
+//	R2. 单连接长驻：成功打开后缓存 *sql.DB，禁止每次查询重开（WAL 下重开要付
+//	    -shm 协商与 schema 解析的固定成本）。查询本身是短事务：每次调用开一个
+//	    只读事务，读完立即关。
+//	R3. 打开失败 / 锁超时 → INDEX_BUSY（可重试），绝不静默返回空列表假装没数据。
+//	R4. 库版本低于本程序（v3 及更早）→ INDEX_NEEDS_MIGRATION。GUI 只读，
+//	    **不自动迁移**：迁移是显式动作（D3 的按钮走 tgsearch 那条已验证的路）。
+package service
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite" // 与 searchindex 同一个驱动；这里显式导入以免依赖间接注册
+
+	"github.com/pczx/telegram-downloader/internal/apperr"
+	"github.com/pczx/telegram-downloader/internal/searchindex"
+)
+
+// 资源发现页的错误码（前端按 code 分支）。
+//
+// 单一来源就是这几个常量，别在别处再写字面量。
+const (
+	// CodeIndexMissing 索引库文件不存在（GUI 只读，绝不代为创建）。
+	CodeIndexMissing apperr.Code = "INDEX_MISSING"
+	// CodeIndexBusy 索引库被占用或锁超时（可重试）。
+	CodeIndexBusy apperr.Code = "INDEX_BUSY"
+	// CodeIndexNeedsMigration 索引库版本低于本程序（GUI 不自动迁移）。
+	CodeIndexNeedsMigration apperr.Code = "INDEX_NEEDS_MIGRATION"
+	// CodeIndexTooNew 索引库版本高于本程序（需升级客户端）。
+	CodeIndexTooNew apperr.Code = "INDEX_TOO_NEW"
+	// CodeIndexFailed 其它读库失败（损坏、IO 错误等）。
+	CodeIndexFailed apperr.Code = "INDEX_FAILED"
+)
+
+// indexSchemaVersion 是本服务能读的库结构版本，必须等于 searchindex 的 schemaVersion。
+//
+// 故意不导出 searchindex 的常量（D2 的纪律是不动 schema 包），改为在
+// resources_test.go 里开一个全新迁移库做等值断言：库一升级而这里没跟，测试当场失败。
+const indexSchemaVersion = 4
+
+// collectingWindow 是「库文件近 120 秒内有写入 → 视为正在采集」的窗口。
+const collectingWindow = 120 * time.Second
+
+// defaultQueryTimeout 是一次查询的总时限。只读短事务，超时说明库被卡住，
+// 报错比让 UI 转圈强。
+const defaultQueryTimeout = 10 * time.Second
+
+// ResourcesService 是资源发现页的查询服务（Wails 绑定名为 Resources）。
+type ResourcesService struct {
+	// dataDir 是应用数据根目录（main 传 cfg.DataDir，即 TD_GUI_DATA_DIR 或 %APPDATA%）。
+	dataDir string
+	// busyTimeoutMS 是 SQLite 的 busy_timeout，测试会调小以免每个用例等 5 秒。
+	busyTimeoutMS int
+
+	mu  sync.Mutex
+	db  *sql.DB
+	dsn string
+}
+
+// NewResourcesService 创建资源发现查询服务。dataDir 为空时按 TD_GUI_DATA_DIR →
+// %APPDATA%\TelegramDownloader 兜底解析（**只读，不 mkdir**）。
+func NewResourcesService(dataDir string) *ResourcesService {
+	return &ResourcesService{dataDir: dataDir, busyTimeoutMS: 5000}
+}
+
+// Close 关闭长驻连接；没打开过时是空操作。
+func (s *ResourcesService) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	err := s.db.Close()
+	s.db = nil
+	return err
+}
+
+// IndexPath 返回本服务读的库文件路径（诊断用，也会出现在错误文案里）。
+func (s *ResourcesService) IndexPath() string {
+	dir := strings.TrimSpace(s.dataDir)
+	if dir == "" {
+		dir = strings.TrimSpace(os.Getenv("TD_GUI_DATA_DIR"))
+	}
+	if dir == "" {
+		dir = filepath.Join(os.Getenv("APPDATA"), "TelegramDownloader")
+	}
+	return filepath.Join(dir, "search_index.db")
+}
+
+// conn 返回长驻的只读连接，必要时打开一次。
+//
+// 失败时**不缓存**错误：用户可能刚采集完、刚迁移完，下一次调用应该能自愈。
+func (s *ResourcesService) conn() (*sql.DB, *ErrorPayload) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db != nil {
+		return s.db, nil
+	}
+
+	path := s.IndexPath()
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil, ptr(Failuref(CodeIndexMissing,
+				"索引库不存在，先用采集命令生成："+path))
+		}
+		return nil, ptr(Failuref(CodeIndexFailed, "索引库无法访问："+err.Error()))
+	}
+
+	// mode=ro + query_only 双保险：任何写语句都会在这里被 SQLite 拒掉。
+	dsn := "file:" + filepath.ToSlash(path) +
+		"?mode=ro&_pragma=query_only(1)&_pragma=foreign_keys(1)" +
+		"&_pragma=busy_timeout(" + strconv.Itoa(s.busyTimeoutMS) + ")"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, ptr(classifyOpenErr(err))
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultQueryTimeout)
+	defer cancel()
+	if err = db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, ptr(classifyOpenErr(err))
+	}
+
+	ver, err := searchindex.SchemaVersion(ctx, db)
+	if err != nil {
+		_ = db.Close()
+		if strings.Contains(strings.ToLower(err.Error()), "no such table") {
+			return nil, ptr(Failuref(CodeIndexNeedsMigration,
+				"索引库尚未初始化（缺少 schema_migrations），请先跑一次采集命令完成建库"))
+		}
+		return nil, ptr(Failuref(CodeIndexFailed, "读取库版本失败："+err.Error()))
+	}
+	switch {
+	case ver < indexSchemaVersion:
+		_ = db.Close()
+		return nil, ptr(Failuref(CodeIndexNeedsMigration, fmt.Sprintf(
+			"索引库版本 %d，本程序需要 %d：请先执行一次迁移（GUI 只读，不会自动迁移）",
+			ver, indexSchemaVersion)))
+	case ver > indexSchemaVersion:
+		_ = db.Close()
+		return nil, ptr(Failuref(CodeIndexTooNew, fmt.Sprintf(
+			"索引库版本 %d 高于本程序支持的 %d：请升级客户端", ver, indexSchemaVersion)))
+	}
+
+	s.db = db
+	s.dsn = dsn
+	return db, nil
+}
+
+// classifyOpenErr 把打开阶段的错误分成「可重试的忙」与「真的坏了」。
+func classifyOpenErr(err error) ErrorPayload {
+	if isBusyErr(err) {
+		return Failuref(CodeIndexBusy, "索引库正被采集进程占用，稍后重试（"+err.Error()+"）")
+	}
+	return Failuref(CodeIndexFailed, "索引库打开失败："+err.Error())
+}
+
+// isBusyErr 判断是不是 SQLite 的「锁/忙」类错误。
+//
+// 实测两种文案都会出现：modernc 直译 `database is locked (5) (SQLITE_BUSY)`，
+// 以及打开阶段裸的 `SQLITE_BUSY`。只做一处映射，别在调用点各写一份。
+func isBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "sqlite_locked") ||
+		strings.Contains(msg, "database is locked")
+}
+
+// readTx 开一个只读短事务；调用方负责 defer rollback。
+func (s *ResourcesService) readTx(ctx context.Context) (*sql.Tx, *ErrorPayload) {
+	db, fail := s.conn()
+	if fail != nil {
+		return nil, fail
+	}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		if isBusyErr(err) {
+			return nil, ptr(Failuref(CodeIndexBusy, "索引库正忙，稍后重试（"+err.Error()+"）"))
+		}
+		return nil, ptr(Failuref(CodeIndexFailed, "开启只读事务失败："+err.Error()))
+	}
+	return tx, nil
+}
+
+// ---------------------------------------------------------------------------
+// ① 剧集列表
+// ---------------------------------------------------------------------------
+
+// SeriesFilter 是 ListSeries 的入参。
+type SeriesFilter struct {
+	// Kind "video" 只看含视频资源的剧；"all"（或缺省）不按类型过滤。
+	Kind string `json:"kind"`
+	// Q 关键词，在 SQL 里过滤 norm_title / title（不做前端全量过滤）。
+	Q string `json:"q"`
+	// Sort recent（默认，按 last_seen_at）/ count（resource_count）/ episode（episode_count）。
+	Sort string `json:"sort"`
+	// Cursor 上一页返回的 nextCursor；切换 Sort 时必须重置。
+	Cursor string `json:"cursor"`
+	// Limit 每页条数，缺省 50，上限 100。
+	Limit int `json:"limit"`
+}
+
+// SeriesItem 是剧集列表的一行。
+type SeriesItem struct {
+	ID            int64  `json:"id"`
+	Title         string `json:"title"`
+	NormTitle     string `json:"normTitle"`
+	Season        int    `json:"season"`
+	ResourceCount int    `json:"resourceCount"`
+	EpisodeCount  int    `json:"episodeCount"`
+	// GuessedCount 是该剧里「推测集号」的条数，只用于展示时加“推测”标记，
+	// 不得参与「有没有这一集」的判断（见 searchindex.EstablishedEpisodes）。
+	GuessedCount int    `json:"guessedCount"`
+	FirstSeenAt  string `json:"firstSeenAt"`
+	LastSeenAt   string `json:"lastSeenAt"`
+}
+
+// SeriesPage 是剧集列表的一页。
+type SeriesPage struct {
+	Items []SeriesItem `json:"items"`
+	// NextCursor 为空表示没有下一页。
+	NextCursor string `json:"nextCursor"`
+	// TotalHint 是同一过滤条件下的总条数（给「共 N 部」用，不保证与分页严格一致）。
+	TotalHint int64 `json:"totalHint"`
+	// Status ok / empty。
+	Status string `json:"status"`
+}
+
+// 分页排序方式的取值。
+const (
+	sortRecent  = "recent"
+	sortCount   = "count"
+	sortEpisode = "episode"
+)
+
+// 每页条数口径。
+const (
+	seriesDefaultLimit = 50
+	seriesMaxLimit     = 100
+)
+
+// ListSeries 列出剧集（keyset 分页）。
+//
+// 分页键：recent 用 (last_seen_at, id)，count 用 (resource_count, id)，
+// episode 用 (episode_count, id)。cursor 里带上了排序名，切换排序却复用旧 cursor
+// 会被明确拒绝（否则会静默错位、漏行）。
+func (s *ResourcesService) ListSeries(filter SeriesFilter) (SeriesPage, *ErrorPayload) {
+	sort := strings.ToLower(strings.TrimSpace(filter.Sort))
+	if sort == "" {
+		sort = sortRecent
+	}
+	switch sort {
+	case sortRecent, sortCount, sortEpisode:
+	default:
+		return SeriesPage{}, ptr(Failuref(apperr.CodeInvalidArgument, "不支持的排序："+filter.Sort))
+	}
+	kind := strings.ToLower(strings.TrimSpace(filter.Kind))
+	if kind != "" && kind != "all" && kind != "video" {
+		return SeriesPage{}, ptr(Failuref(apperr.CodeInvalidArgument, "不支持的 kind："+filter.Kind))
+	}
+	limit := clampLimit(filter.Limit)
+
+	cur, fail := decodeSeriesCursor(filter.Cursor, sort)
+	if fail != nil {
+		return SeriesPage{}, fail
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultQueryTimeout)
+	defer cancel()
+	tx, fail := s.readTx(ctx)
+	if fail != nil {
+		return SeriesPage{}, fail
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	where := []string{"1=1"}
+	args := []any{}
+	if q := strings.TrimSpace(filter.Q); q != "" {
+		pat := "%" + q + "%"
+		where = append(where, "(s.norm_title LIKE ? OR s.title LIKE ?)")
+		args = append(args, pat, pat)
+	}
+	if kind == "video" {
+		// 只保留「至少有一条视频资源」的剧；图片不进 series，这里排除的是
+		// 仅由 document 构成的剧（PDF/字幕包之类）。
+		where = append(where, `EXISTS (SELECT 1 FROM series_resources sr
+		                               JOIN discovered_resources r ON r.id = sr.resource_id
+		                              WHERE sr.series_id = s.id AND r.kind = 'video')`)
+	}
+
+	total, err := countSeries(ctx, tx, where, args)
+	if err != nil {
+		return SeriesPage{}, ptr(classifyQueryErr(err))
+	}
+
+	q := seriesSelectSQL(sort, where, cur != nil)
+	qArgs := append([]any{}, args...)
+	if cur != nil {
+		qArgs = append(qArgs, cur.args(sort)...)
+	}
+	qArgs = append(qArgs, limit+1) // 多取一条判断有没有下一页
+
+	rows, err := tx.QueryContext(ctx, q, qArgs...)
+	if err != nil {
+		return SeriesPage{}, ptr(classifyQueryErr(err))
+	}
+	defer rows.Close()
+
+	items := []SeriesItem{}
+	for rows.Next() {
+		var it SeriesItem
+		if err := rows.Scan(&it.ID, &it.Title, &it.NormTitle, &it.Season, &it.ResourceCount,
+			&it.EpisodeCount, &it.GuessedCount, &it.FirstSeenAt, &it.LastSeenAt); err != nil {
+			return SeriesPage{}, ptr(Failuref(CodeIndexFailed, "读取剧集行失败："+err.Error()))
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return SeriesPage{}, ptr(classifyQueryErr(err))
+	}
+
+	page := SeriesPage{Items: items, TotalHint: total, Status: "ok"}
+	if len(items) > limit {
+		page.Items = items[:limit]
+		last := page.Items[len(page.Items)-1]
+		page.NextCursor = encodeSeriesCursor(sort, cursorKeyOf(sort, last), last.ID)
+	}
+	if len(page.Items) == 0 {
+		page.Status = "empty"
+	}
+	return page, nil
+}
+
+func clampLimit(limit int) int {
+	if limit <= 0 {
+		return seriesDefaultLimit
+	}
+	if limit > seriesMaxLimit {
+		return seriesMaxLimit
+	}
+	return limit
+}
+
+// seriesSelectSQL 拼一条列表查询。排序与 keyset 都在这里，别在别处再写一份。
+func seriesSelectSQL(sort string, where []string, withCursor bool) string {
+	var w strings.Builder
+	if withCursor {
+		switch sort {
+		case sortCount:
+			w.WriteString(" AND (s.resource_count < ? OR (s.resource_count = ? AND s.id > ?))")
+		case sortEpisode:
+			w.WriteString(" AND (s.episode_count < ? OR (s.episode_count = ? AND s.id > ?))")
+		default:
+			w.WriteString(" AND (s.last_seen_at < ? OR (s.last_seen_at = ? AND s.id > ?))")
+		}
+	}
+	order := "s.last_seen_at DESC, s.id ASC"
+	switch sort {
+	case sortCount:
+		order = "s.resource_count DESC, s.id ASC"
+	case sortEpisode:
+		order = "s.episode_count DESC, s.id ASC"
+	}
+	return `SELECT s.id, s.title, s.norm_title, s.season, s.resource_count, s.episode_count,
+       (SELECT COUNT(*) FROM series_resources sr WHERE sr.series_id = s.id AND sr.guessed = 1),
+       s.first_seen_at, s.last_seen_at
+  FROM series s
+ WHERE ` + strings.Join(where, " AND ") + w.String() + `
+ ORDER BY ` + order + `
+ LIMIT ?`
+}
+
+func countSeries(ctx context.Context, tx *sql.Tx, where []string, args []any) (int64, error) {
+	var n int64
+	err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM series s WHERE `+strings.Join(where, " AND "), args...).Scan(&n)
+	return n, err
+}
+
+// cursorKeyOf 取出某行在该排序下的分页键。
+func cursorKeyOf(sort string, it SeriesItem) string {
+	switch sort {
+	case sortCount:
+		return strconv.Itoa(it.ResourceCount)
+	case sortEpisode:
+		return strconv.Itoa(it.EpisodeCount)
+	default:
+		return it.LastSeenAt
+	}
+}
+
+// seriesCursor 是解码后的 keyset 位置。
+type seriesCursor struct {
+	sortName string
+	key      string
+	id       int64
+}
+
+// args 返回 keyset 的三个占位参数。
+func (c *seriesCursor) args(sort string) []any {
+	switch sort {
+	case sortCount, sortEpisode:
+		n, err := strconv.ParseInt(c.key, 10, 64)
+		if err != nil {
+			n = 0
+		}
+		return []any{n, n, c.id}
+	default:
+		return []any{c.key, c.key, c.id}
+	}
+}
+
+// encodeSeriesCursor 生成 nextCursor：base64url("<sort>|<key>|<id>")。
+//
+// recent 的 key 就是 last_seen_at（与需求一致），count/episode 用计数值，
+// 三者共用一个格式，前端只需要原样回传。
+func encodeSeriesCursor(sort, key string, id int64) string {
+	raw := sort + "|" + key + "|" + strconv.FormatInt(id, 10)
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func decodeSeriesCursor(cursor, sort string) (*seriesCursor, *ErrorPayload) {
+	cursor = strings.TrimSpace(cursor)
+	if cursor == "" {
+		return nil, nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return nil, ptr(Failuref(apperr.CodeInvalidArgument, "cursor 不是合法的分页游标"))
+	}
+	parts := strings.SplitN(string(raw), "|", 3)
+	if len(parts) != 3 {
+		return nil, ptr(Failuref(apperr.CodeInvalidArgument, "cursor 结构不合法"))
+	}
+	id, err := strconv.ParseInt(parts[2], 10, 64)
+	if err != nil {
+		return nil, ptr(Failuref(apperr.CodeInvalidArgument, "cursor 里的 id 不是整数"))
+	}
+	if parts[0] != sort {
+		return nil, ptr(Failuref(apperr.CodeInvalidArgument,
+			"cursor 属于排序 "+parts[0]+"，与当前排序 "+sort+" 不一致：切换排序请重置 cursor"))
+	}
+	return &seriesCursor{sortName: parts[0], key: parts[1], id: id}, nil
+}
+
+// ---------------------------------------------------------------------------
+// ② 剧集详情
+// ---------------------------------------------------------------------------
+
+// SeriesEpisode 是详情页里的一集（或一条无集号的资源）。
+type SeriesEpisode struct {
+	Episode int `json:"episode"`
+	// Guessed 为 true 表示这是推测集号，只可展示排序，不得用于追更/合并/去重。
+	Guessed       bool   `json:"guessed"`
+	EpisodeSource string `json:"episodeSource"`
+	// ReleaseBatchID 是「被真实集号锚点切开的连续段」标识。推测号在不同批次会重号，
+	// 所以排序键必须是 (release_batch_id, episode_number)，不能只看 episode_number。
+	ReleaseBatchID string `json:"releaseBatchId"`
+	ResourceID     string `json:"resourceId"`
+	Name           string `json:"name"`
+	Size           int64  `json:"size"`
+	Mime           string `json:"mime"`
+	Kind           string `json:"kind"`
+	ChatID         int64  `json:"chatId"`
+	MessageID      int    `json:"messageId"`
+	// LocalState none / enqueued / downloading / downloaded（文件层面的进度）。
+	LocalState string `json:"localState"`
+	// InLibrary 是否已进片库。**与 LocalState 分开**：已下载 ≠ 已在片库。
+	InLibrary bool `json:"inLibrary"`
+}
+
+// SeriesDetail 是 GetSeries 的返回。
+type SeriesDetail struct {
+	Series   SeriesItem      `json:"series"`
+	Episodes []SeriesEpisode `json:"episodes"`
+	Status   string          `json:"status"`
+}
+
+// GetSeries 返回一部剧的详情与集列表。
+//
+// 集列表排序键是 (release_batch_id, episode_number)：同一个 release_batch_id 内
+// 集号才有可比性；跨批次重号的推测集按批次分开排，才不会串成「1,1,2,2」。
+// **图片（kind=photo）一律不出现在剧集详情里**——即便历史脏数据把它挂进了 series。
+func (s *ResourcesService) GetSeries(id int64) (SeriesDetail, *ErrorPayload) {
+	if id <= 0 {
+		return SeriesDetail{}, ptr(Failuref(apperr.CodeInvalidArgument, "剧集 ID 必须为正整数"))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultQueryTimeout)
+	defer cancel()
+	tx, fail := s.readTx(ctx)
+	if fail != nil {
+		return SeriesDetail{}, fail
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var out SeriesDetail
+	err := tx.QueryRowContext(ctx, `
+SELECT s.id, s.title, s.norm_title, s.season, s.resource_count, s.episode_count,
+       (SELECT COUNT(*) FROM series_resources sr WHERE sr.series_id = s.id AND sr.guessed = 1),
+       s.first_seen_at, s.last_seen_at
+  FROM series s WHERE s.id = ?`, id).
+		Scan(&out.Series.ID, &out.Series.Title, &out.Series.NormTitle, &out.Series.Season,
+			&out.Series.ResourceCount, &out.Series.EpisodeCount, &out.Series.GuessedCount,
+			&out.Series.FirstSeenAt, &out.Series.LastSeenAt)
+	if err == sql.ErrNoRows {
+		return SeriesDetail{}, ptr(Failuref(apperr.CodeNotFound, "剧集不存在（可能已被清理）"))
+	}
+	if err != nil {
+		return SeriesDetail{}, ptr(classifyQueryErr(err))
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+SELECT sr.episode_number, sr.guessed, sr.episode_source, sr.release_batch_id,
+       r.id, r.title, r.size, r.mime, r.kind, r.download_status,
+       COALESCE((SELECT rs.chat_id FROM resource_sources rs
+                  WHERE rs.resource_id = r.id AND rs.alive = 1
+                  ORDER BY rs.message_id ASC LIMIT 1), 0),
+       COALESCE((SELECT rs.message_id FROM resource_sources rs
+                  WHERE rs.resource_id = r.id AND rs.alive = 1
+                  ORDER BY rs.message_id ASC LIMIT 1), 0)
+  FROM series_resources sr
+  JOIN discovered_resources r ON r.id = sr.resource_id
+ WHERE sr.series_id = ? AND r.kind <> 'photo'
+ ORDER BY sr.release_batch_id ASC, sr.episode_number ASC, r.id ASC`, id)
+	if err != nil {
+		return SeriesDetail{}, ptr(classifyQueryErr(err))
+	}
+	defer rows.Close()
+
+	out.Episodes = []SeriesEpisode{}
+	for rows.Next() {
+		var ep SeriesEpisode
+		var guessed int
+		var ds string
+		if err := rows.Scan(&ep.Episode, &guessed, &ep.EpisodeSource, &ep.ReleaseBatchID,
+			&ep.ResourceID, &ep.Name, &ep.Size, &ep.Mime, &ep.Kind, &ds,
+			&ep.ChatID, &ep.MessageID); err != nil {
+			return SeriesDetail{}, ptr(Failuref(CodeIndexFailed, "读取剧集明细失败："+err.Error()))
+		}
+		ep.Guessed = guessed == 1
+		ep.LocalState = localStateOf(ds)
+		// TODO(D3)：片库（history.db 的下载完成记录）与本库之间还没有可靠关联键——
+		// 下载历史按「聊天 + 消息」记，片库按落盘文件名认，两边都没有 content_key。
+		// 在补上这条关联之前 InLibrary 恒为 false，只用 LocalState 表达「文件已下载」。
+		// 不许把两者合并成一个字段（需求明写：已下载 ≠ 已在片库）。
+		ep.InLibrary = false
+		out.Episodes = append(out.Episodes, ep)
+	}
+	if err := rows.Err(); err != nil {
+		return SeriesDetail{}, ptr(classifyQueryErr(err))
+	}
+	out.Status = "ok"
+	return out, nil
+}
+
+// localStateOf 把库里的 download_status 映射成前端的四态。
+//
+// failed 归到 none：文件没落地就等于没有，前端不该把它显示成「下载中」。
+func localStateOf(ds string) string {
+	switch searchindex.DownloadStatus(ds) {
+	case searchindex.DlQueued:
+		return "enqueued"
+	case searchindex.DlDownloading:
+		return "downloading"
+	case searchindex.DlDownloaded:
+		return "downloaded"
+	default:
+		return "none"
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ③ 图片
+// ---------------------------------------------------------------------------
+
+// PhotoFilter 是 ListPhotos 的入参。
+type PhotoFilter struct {
+	Q      string `json:"q"`
+	Cursor string `json:"cursor"`
+	Limit  int    `json:"limit"`
+}
+
+// PhotoItem 是图片 tab 的一行。
+type PhotoItem struct {
+	ResourceID string `json:"resourceId"`
+	Name       string `json:"name"`
+	Size       int64  `json:"size"`
+	Mime       string `json:"mime"`
+	ChatID     int64  `json:"chatId"`
+	MessageID  int    `json:"messageId"`
+	LastSeenAt string `json:"lastSeenAt"`
+	LocalState string `json:"localState"`
+	InLibrary  bool   `json:"inLibrary"`
+}
+
+// PhotoPage 是图片 tab 的一页。
+type PhotoPage struct {
+	Items      []PhotoItem `json:"items"`
+	NextCursor string      `json:"nextCursor"`
+	TotalHint  int64       `json:"totalHint"`
+	Status     string      `json:"status"`
+}
+
+// ListPhotos 列出图片资源（kind=photo），keyset 分页口径与剧集列表一致。
+func (s *ResourcesService) ListPhotos(filter PhotoFilter) (PhotoPage, *ErrorPayload) {
+	limit := clampLimit(filter.Limit)
+	cur, fail := decodePhotoCursor(filter.Cursor)
+	if fail != nil {
+		return PhotoPage{}, fail
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultQueryTimeout)
+	defer cancel()
+	tx, fail := s.readTx(ctx)
+	if fail != nil {
+		return PhotoPage{}, fail
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	where := []string{"r.kind = 'photo'"}
+	args := []any{}
+	if q := strings.TrimSpace(filter.Q); q != "" {
+		pat := "%" + q + "%"
+		where = append(where, "(r.norm_title LIKE ? OR r.title LIKE ?)")
+		args = append(args, pat, pat)
+	}
+	whereSQL := strings.Join(where, " AND ")
+
+	var total int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM discovered_resources r WHERE `+whereSQL,
+		args...).Scan(&total); err != nil {
+		return PhotoPage{}, ptr(classifyQueryErr(err))
+	}
+
+	q := `SELECT r.id, r.title, r.size, r.mime,
+       COALESCE((SELECT rs.chat_id FROM resource_sources rs
+                  WHERE rs.resource_id = r.id AND rs.alive = 1
+                  ORDER BY rs.message_id ASC LIMIT 1), 0),
+       COALESCE((SELECT rs.message_id FROM resource_sources rs
+                  WHERE rs.resource_id = r.id AND rs.alive = 1
+                  ORDER BY rs.message_id ASC LIMIT 1), 0),
+       r.last_seen_at, r.download_status
+  FROM discovered_resources r
+ WHERE ` + whereSQL
+	qArgs := append([]any{}, args...)
+	if cur != nil {
+		q += ` AND (r.last_seen_at < ? OR (r.last_seen_at = ? AND r.id > ?))`
+		qArgs = append(qArgs, cur.lastSeenAt, cur.lastSeenAt, cur.resourceID)
+	}
+	q += ` ORDER BY r.last_seen_at DESC, r.id ASC LIMIT ?`
+	qArgs = append(qArgs, limit+1)
+
+	rows, err := tx.QueryContext(ctx, q, qArgs...)
+	if err != nil {
+		return PhotoPage{}, ptr(classifyQueryErr(err))
+	}
+	defer rows.Close()
+
+	items := []PhotoItem{}
+	for rows.Next() {
+		var it PhotoItem
+		var ds string
+		if err := rows.Scan(&it.ResourceID, &it.Name, &it.Size, &it.Mime, &it.ChatID,
+			&it.MessageID, &it.LastSeenAt, &ds); err != nil {
+			return PhotoPage{}, ptr(Failuref(CodeIndexFailed, "读取图片行失败："+err.Error()))
+		}
+		it.LocalState = localStateOf(ds)
+		it.InLibrary = false // 同 GetSeries：片库关联未建立，见那里的 TODO
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return PhotoPage{}, ptr(classifyQueryErr(err))
+	}
+
+	page := PhotoPage{Items: items, TotalHint: total, Status: "ok"}
+	if len(items) > limit {
+		page.Items = items[:limit]
+		last := page.Items[len(page.Items)-1]
+		page.NextCursor = encodePhotoCursor(last.LastSeenAt, last.ResourceID)
+	}
+	if len(page.Items) == 0 {
+		page.Status = "empty"
+	}
+	return page, nil
+}
+
+// ---------------------------------------------------------------------------
+// ④ 线索
+// ---------------------------------------------------------------------------
+
+// HintFilter 是 ListHints 的入参。
+type HintFilter struct {
+	Q      string `json:"q"`
+	Cursor string `json:"cursor"`
+	Limit  int    `json:"limit"`
+}
+
+// HintItem 是线索 tab 的一行：文本清单 + 来源频道 + 时间。
+type HintItem struct {
+	SourceID     string `json:"sourceId"`
+	SourceTitle  string `json:"sourceTitle"`
+	SourceHandle string `json:"sourceHandle"`
+	// SourceLabel 是前端可直接显示的名字：title → username → sourceId 依次兜底。
+	// 真实库里 source_channels.title 常见空串（采集阶段没落频道标题），
+	// 直接显示 SourceTitle 会是一行空白，所以这里给一个不撒谎的兜底值。
+	SourceLabel string   `json:"sourceLabel"`
+	MessageID   int      `json:"messageId"`
+	Text        string   `json:"text"`
+	Links       []string `json:"links"`
+	Names       []string `json:"names"`
+	CreatedAt   string   `json:"createdAt"`
+}
+
+// HintPage 是线索 tab 的一页。
+type HintPage struct {
+	Items      []HintItem `json:"items"`
+	NextCursor string     `json:"nextCursor"`
+	TotalHint  int64      `json:"totalHint"`
+	Status     string     `json:"status"`
+}
+
+// ListHints 列出文本清单线索（listing_hints，与资源表无关联，只是线索）。
+//
+// 排序 recent：created_at DESC, source_id ASC, message_id DESC；keyset 三元组。
+func (s *ResourcesService) ListHints(filter HintFilter) (HintPage, *ErrorPayload) {
+	limit := clampLimit(filter.Limit)
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultQueryTimeout)
+	defer cancel()
+	tx, fail := s.readTx(ctx)
+	if fail != nil {
+		return HintPage{}, fail
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	where := []string{"1=1"}
+	args := []any{}
+	if q := strings.TrimSpace(filter.Q); q != "" {
+		where = append(where, "h.text LIKE ?")
+		args = append(args, "%"+q+"%")
+	}
+	whereSQL := strings.Join(where, " AND ")
+
+	var total int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM listing_hints h WHERE `+whereSQL,
+		args...).Scan(&total); err != nil {
+		return HintPage{}, ptr(classifyQueryErr(err))
+	}
+
+	cur, fail := decodeHintCursor(filter.Cursor)
+	if fail != nil {
+		return HintPage{}, fail
+	}
+
+	q := `SELECT h.source_id, COALESCE(s.title, ''), COALESCE(s.username, ''),
+       h.message_id, h.text, h.links_json, h.names_json, h.created_at
+  FROM listing_hints h
+  LEFT JOIN source_channels s ON s.id = h.source_id
+ WHERE ` + whereSQL
+	qArgs := append([]any{}, args...)
+	if cur != nil {
+		q += ` AND (h.created_at < ? OR (h.created_at = ? AND (h.source_id > ?
+		            OR (h.source_id = ? AND h.message_id < ?))))`
+		qArgs = append(qArgs, cur.createdAt, cur.createdAt, cur.sourceID, cur.sourceID, cur.messageID)
+	}
+	q += ` ORDER BY h.created_at DESC, h.source_id ASC, h.message_id DESC LIMIT ?`
+	qArgs = append(qArgs, limit+1)
+
+	rows, err := tx.QueryContext(ctx, q, qArgs...)
+	if err != nil {
+		return HintPage{}, ptr(classifyQueryErr(err))
+	}
+	defer rows.Close()
+
+	items := []HintItem{}
+	for rows.Next() {
+		var it HintItem
+		var linksJSON, namesJSON string
+		if err := rows.Scan(&it.SourceID, &it.SourceTitle, &it.SourceHandle, &it.MessageID,
+			&it.Text, &linksJSON, &namesJSON, &it.CreatedAt); err != nil {
+			return HintPage{}, ptr(Failuref(CodeIndexFailed, "读取线索行失败："+err.Error()))
+		}
+		it.Links = decodeStringArray(linksJSON)
+		it.Names = decodeStringArray(namesJSON)
+		it.SourceLabel = hintSourceLabel(it.SourceTitle, it.SourceHandle, it.SourceID)
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return HintPage{}, ptr(classifyQueryErr(err))
+	}
+
+	page := HintPage{Items: items, TotalHint: total, Status: "ok"}
+	if len(items) > limit {
+		page.Items = items[:limit]
+		last := page.Items[len(page.Items)-1]
+		page.NextCursor = encodeHintCursor(last.CreatedAt, last.SourceID, last.MessageID)
+	}
+	if len(page.Items) == 0 {
+		page.Status = "empty"
+	}
+	return page, nil
+}
+
+// hintSourceLabel 给线索行挑一个可显示的名字：title → username → sourceId。
+//
+// 实测真库（C:\Users\Public\d1probe\search_index.db）里 4 个 source_channels 的 title
+// 全是空串、username 也全空，所以只认 title 的话线索页会整列空白。
+func hintSourceLabel(title, handle, sourceID string) string {
+	if t := strings.TrimSpace(title); t != "" {
+		return t
+	}
+	if h := strings.TrimSpace(handle); h != "" {
+		return h
+	}
+	return sourceID
+}
+
+// hintCursor 是线索列表的 keyset 位置。
+type hintCursor struct {
+	createdAt string
+	sourceID  string
+	messageID int
+}
+
+func encodeHintCursor(createdAt, sourceID string, messageID int) string {
+	raw := "h|" + createdAt + "|" + sourceID + "|" + strconv.Itoa(messageID)
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func decodeHintCursor(cursor string) (*hintCursor, *ErrorPayload) {
+	cursor = strings.TrimSpace(cursor)
+	if cursor == "" {
+		return nil, nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return nil, ptr(Failuref(apperr.CodeInvalidArgument, "cursor 不是合法的分页游标"))
+	}
+	parts := strings.SplitN(string(raw), "|", 4)
+	if len(parts) != 4 || parts[0] != "h" {
+		return nil, ptr(Failuref(apperr.CodeInvalidArgument, "cursor 结构不合法"))
+	}
+	msgID, err := strconv.Atoi(parts[3])
+	if err != nil {
+		return nil, ptr(Failuref(apperr.CodeInvalidArgument, "cursor 里的消息 ID 不是整数"))
+	}
+	return &hintCursor{createdAt: parts[1], sourceID: parts[2], messageID: msgID}, nil
+}
+
+// decodeStringArray 把库里的 JSON 数组列解析成 []string；坏数据当空数组（展示层容错）。
+func decodeStringArray(raw string) []string {
+	out := []string{}
+	if strings.TrimSpace(raw) == "" {
+		return out
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return []string{}
+	}
+	if out == nil {
+		out = []string{}
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// ⑤ 索引状态
+// ---------------------------------------------------------------------------
+
+// IndexStatus 是资源发现页顶部状态条需要的全部数字。
+type IndexStatus struct {
+	SchemaVersion int    `json:"schemaVersion"`
+	OK            bool   `json:"ok"`
+	ErrorCode     string `json:"errorCode"`
+	// Collecting 采集是否正在进行：crawl_state 里有 running，或库文件近 120 秒被写过。
+	Collecting    bool   `json:"collecting"`
+	CrawlPhase    string `json:"crawlPhase"`
+	LastCommitAt  string `json:"lastCommitAt"`
+	Path          string `json:"path"`
+	Resources     int64  `json:"resources"`
+	Series        int64  `json:"series"`
+	SeriesRes     int64  `json:"seriesResources"`
+	Messages      int64  `json:"messages"`
+	Hints         int64  `json:"hints"`
+	PhotoInSeries int64  `json:"photoInSeries"`
+}
+
+// IndexStatus 返回索引库的可观测状态。
+//
+// collecting 的判定只用两个可验证的事实，不猜：crawl_state.phase = 'running'，
+// 或库文件（含 -wal）最近修改时间在 120 秒内。lastCommitAt 就是那个最新修改时间。
+func (s *ResourcesService) IndexStatus() (IndexStatus, *ErrorPayload) {
+	st := IndexStatus{Path: s.IndexPath()}
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultQueryTimeout)
+	defer cancel()
+	tx, fail := s.readTx(ctx)
+	if fail != nil {
+		st.ErrorCode = fail.Code
+		return st, fail
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&st.SchemaVersion); err != nil {
+		return st, ptr(classifyQueryErr(err))
+	}
+
+	var running, partial, total int64
+	if err := tx.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT COUNT(*) FROM crawl_state WHERE phase = 'running'),0),
+       COALESCE((SELECT COUNT(*) FROM crawl_state WHERE phase = 'partial'),0),
+       COALESCE((SELECT COUNT(*) FROM crawl_state),0)`).
+		Scan(&running, &partial, &total); err != nil {
+		return st, ptr(classifyQueryErr(err))
+	}
+	switch {
+	case running > 0:
+		st.CrawlPhase = "running"
+	case partial > 0:
+		st.CrawlPhase = "partial"
+	case total > 0:
+		st.CrawlPhase = "idle"
+	default:
+		st.CrawlPhase = "none"
+	}
+
+	if err := tx.QueryRowContext(ctx, `
+SELECT (SELECT COUNT(*) FROM discovered_resources),
+       (SELECT COUNT(*) FROM series),
+       (SELECT COUNT(*) FROM series_resources),
+       (SELECT COUNT(*) FROM indexed_messages),
+       (SELECT COUNT(*) FROM listing_hints),
+       (SELECT COUNT(*) FROM series_resources sr
+          JOIN discovered_resources r ON r.id = sr.resource_id
+         WHERE r.kind = 'photo')`).
+		Scan(&st.Resources, &st.Series, &st.SeriesRes, &st.Messages, &st.Hints,
+			&st.PhotoInSeries); err != nil {
+		return st, ptr(classifyQueryErr(err))
+	}
+
+	mtime, hasMtime := s.latestWriteTime()
+	if hasMtime {
+		st.LastCommitAt = mtime.UTC().Format(time.RFC3339)
+	}
+	st.Collecting = running > 0 || (hasMtime && time.Since(mtime) < collectingWindow)
+	st.OK = true
+	return st, nil
+}
+
+// latestWriteTime 取库文件与 -wal 里较新的修改时间。
+//
+// WAL 模式下主库文件的 mtime 可能长时间不动（数据都在 -wal 里），只看主文件会把
+// 「正在写的库」误判成静止，因此两个都看。
+func (s *ResourcesService) latestWriteTime() (time.Time, bool) {
+	var latest time.Time
+	ok := false
+	for _, p := range []string{s.IndexPath(), s.IndexPath() + "-wal"} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		if !ok || fi.ModTime().After(latest) {
+			latest = fi.ModTime()
+			ok = true
+		}
+	}
+	return latest, ok
+}
+
+// encodePhotoCursor 图片列表的游标。
+//
+// 图片的主键是 TEXT（r.id），剧集是自增整数，两者的 keyset 语义不同，所以游标格式
+// 也必须分开（"p|last_seen_at|resource_id"），避免把剧集游标误用到图片列表上。
+func encodePhotoCursor(lastSeenAt, resourceID string) string {
+	raw := "p|" + lastSeenAt + "|" + resourceID
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+// photoCursor 是图片列表的 keyset 位置。
+type photoCursor struct {
+	lastSeenAt string
+	resourceID string
+}
+
+func decodePhotoCursor(cursor string) (*photoCursor, *ErrorPayload) {
+	cursor = strings.TrimSpace(cursor)
+	if cursor == "" {
+		return nil, nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return nil, ptr(Failuref(apperr.CodeInvalidArgument, "cursor 不是合法的分页游标"))
+	}
+	parts := strings.SplitN(string(raw), "|", 3)
+	if len(parts) != 3 || parts[0] != "p" {
+		return nil, ptr(Failuref(apperr.CodeInvalidArgument, "cursor 不是图片列表的游标"))
+	}
+	return &photoCursor{lastSeenAt: parts[1], resourceID: parts[2]}, nil
+}
+
+// classifyQueryErr 把查询阶段的错误统一翻译成前端能懂的码。
+func classifyQueryErr(err error) ErrorPayload {
+	if isBusyErr(err) {
+		return Failuref(CodeIndexBusy, "索引库正被占用，稍后重试（"+err.Error()+"）")
+	}
+	return Failuref(CodeIndexFailed, "读索引库失败："+err.Error())
+}

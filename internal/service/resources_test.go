@@ -1,0 +1,627 @@
+package service
+
+// 资源发现查询服务（D2）的测试。
+//
+// 全部用 t.TempDir() 建临时 v4 库：不依赖网络、不碰 %APPDATA%、不连 Telegram。
+// 库由 searchindex.Open 真实迁移出来（不是手写 DDL 的假库），写入走
+// store.UpsertResource 这条真实路径，所以 series 行是归一化 + 归类算出来的，
+// 不是测试自己编的。
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pczx/telegram-downloader/internal/searchindex"
+)
+
+// 测试用的固定时间（用来做 keyset 排序的确定值）。
+var (
+	testNow   = "2026-12-31T10:00:00Z"
+	testMid   = "2026-12-31T11:00:00Z"
+	testLater = "2026-12-31T12:00:00Z"
+)
+
+type fixture struct {
+	dir    string
+	path   string
+	series map[string]int64 // norm_title -> series id
+	resIDs map[string]string
+}
+
+// newFixture 建一个 v4 库，插 3 部剧 6 条资源 + 1 张图片 + 1 条线索。
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "search_index.db")
+
+	st, err := searchindex.Open(path)
+	if err != nil {
+		t.Fatalf("建 v4 临时库失败: %v", err)
+	}
+	ctx := context.Background()
+	if _, _, err := st.UpsertSource(ctx, searchindex.SourceChannel{
+		ID:           "src1",
+		Kind:         searchindex.SourceJoined,
+		Ref:          "t.me/duanjuA",
+		ChatID:       -1001,
+		Username:     "duanjuA",
+		Title:        "短剧频道A",
+		ChatKind:     "channel",
+		AccessStatus: searchindex.AccessReadable,
+	}); err != nil {
+		t.Fatalf("写来源失败: %v", err)
+	}
+
+	seeds := []struct {
+		title  string
+		name   string
+		season int
+		ep     int
+		doc    int64
+		msg    int
+		kind   string
+		mime   string
+		status searchindex.DownloadStatus
+	}{
+		// 中文名 + 末尾数字 → 真实集号（filename）
+		{"疯狂的办公室", "疯狂的办公室8.mp4", 0, 8, 8001, 101, "video", "video/mp4", searchindex.DlDownloaded},
+		{"疯狂的办公室", "疯狂的办公室9.mp4", 0, 9, 8002, 102, "video", "video/mp4", searchindex.DlDownloading},
+		// 拉丁名不带中文：按 D1 规则不切末尾数字，所以文件名不能带数字，
+		// 否则会各自成一部剧（crazyoffice1 / crazyoffice2）。这里用同名两条，
+		// 集号走 sequence_guess —— 顺带覆盖「推测号」这条路径。
+		{"Crazy Office", "Crazy Office.mp4", 0, 0, 8003, 201, "video", "video/mp4", searchindex.DlNone},
+		{"Crazy Office", "Crazy Office.mp4", 0, 0, 8004, 202, "video", "video/mp4", searchindex.DlQueued},
+		{"韵母攻略第二季", "韵母攻略第二季3.mp4", 2, 3, 8005, 301, "video", "video/mp4", searchindex.DlNone},
+		{"韵母攻略第二季", "韵母攻略第二季4.mp4", 2, 4, 8006, 302, "video", "video/mp4", searchindex.DlNone},
+		{"办公室写真", "办公室写真.jpg", 0, 0, 9001, 401, "photo", "image/jpeg", searchindex.DlNone},
+	}
+
+	f := &fixture{dir: dir, path: path, series: map[string]int64{}, resIDs: map[string]string{}}
+	for _, s := range seeds {
+		name := s.name
+		res, err := st.UpsertResource(ctx, searchindex.Resource{
+			ContentKey:     searchindex.ContentKeyDoc(s.doc),
+			DocumentID:     s.doc,
+			Title:          s.title,
+			NormTitle:      searchindex.NormalizeTitle(s.title),
+			Season:         s.season,
+			Episode:        s.ep,
+			Kind:           s.kind,
+			Size:           1000,
+			Mime:           s.mime,
+			DownloadStatus: s.status,
+		}, []searchindex.ResourceSource{{
+			SourceID:   "src1",
+			ChatID:     -1001,
+			MessageID:  s.msg,
+			DocumentID: s.doc,
+			Size:       1000,
+			Name:       name,
+			SeenAt:     testNow,
+		}})
+		if err != nil {
+			t.Fatalf("写资源 %s 失败: %v", name, err)
+		}
+		f.resIDs[name] = res.ResourceID
+	}
+
+	if err := st.SaveCrawlState(ctx, searchindex.CrawlState{
+		SourceID: "src1", Phase: "idle", Scanned: 7, Parsed: 7, Resources: 7,
+		StartedAt: testNow, UpdatedAt: testNow,
+	}); err != nil {
+		t.Fatalf("写采集状态失败: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("关闭临时库失败: %v", err)
+	}
+
+	// series 的 id 与 last_seen_at 在资源写入时是「现在」，为了让排序可断言，
+	// 这里回填确定的时间（只改时间列，不改剧集归属）。
+	f.exec(t, `UPDATE series SET first_seen_at = ?, last_seen_at = ? WHERE norm_title = ?`,
+		testNow, testLater, "疯狂的办公室")
+	f.exec(t, `UPDATE series SET first_seen_at = ?, last_seen_at = ? WHERE norm_title = ?`,
+		testNow, testMid, "crazyoffice")
+	f.exec(t, `UPDATE series SET first_seen_at = ?, last_seen_at = ? WHERE norm_title = ?`,
+		testNow, testNow, "韵母攻略第二季")
+
+	for _, norm := range []string{"疯狂的办公室", "crazyoffice", "韵母攻略第二季"} {
+		var id int64
+		f.queryOne(t, &id, `SELECT id FROM series WHERE norm_title = ?`, norm)
+		f.series[norm] = id
+	}
+	return f
+}
+
+// exec 用一条独立的可写连接执行 SQL（只给测试改造数据用）。
+func (f *fixture) exec(t *testing.T, q string, args ...any) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(f.path))
+	if err != nil {
+		t.Fatalf("开写连接失败: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(q, args...); err != nil {
+		t.Fatalf("执行 SQL 失败 (%s): %v", q, err)
+	}
+}
+
+func (f *fixture) queryOne(t *testing.T, dest any, q string, args ...any) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(f.path)+"?mode=ro")
+	if err != nil {
+		t.Fatalf("开只读连接失败: %v", err)
+	}
+	defer db.Close()
+	if err := db.QueryRow(q, args...).Scan(dest); err != nil {
+		t.Fatalf("查询失败 (%s): %v", q, err)
+	}
+}
+
+// service 返回指向该临时库的服务实例（busy_timeout 调小，测试不必等 5 秒）。
+func (f *fixture) service(t *testing.T) *ResourcesService {
+	t.Helper()
+	svc := NewResourcesService(f.dir)
+	svc.busyTimeoutMS = 300
+	t.Cleanup(func() { _ = svc.Close() })
+	return svc
+}
+
+// TestResourcesSchemaVersionConstantMatchesLibrary 守住 indexSchemaVersion 与
+// searchindex 真实版本号不漂移：库升级而服务没跟，这里必挂。
+func TestResourcesSchemaVersionConstantMatchesLibrary(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "search_index.db")
+	st, err := searchindex.Open(path)
+	if err != nil {
+		t.Fatalf("建库失败: %v", err)
+	}
+	defer st.Close()
+	ver, err := searchindex.SchemaVersion(context.Background(), st.DB())
+	if err != nil {
+		t.Fatalf("读版本失败: %v", err)
+	}
+	if ver != indexSchemaVersion {
+		t.Fatalf("indexSchemaVersion=%d 与库版本 %d 不一致", indexSchemaVersion, ver)
+	}
+}
+
+// TestResourcesListSeriesKeysetPaging 验证 keyset 分页翻两页不漏不重。
+func TestResourcesListSeriesKeysetPaging(t *testing.T) {
+	f := newFixture(t)
+	svc := f.service(t)
+
+	first, fail := svc.ListSeries(SeriesFilter{Limit: 2})
+	if fail != nil {
+		t.Fatalf("第一页失败: %+v", fail)
+	}
+	if len(first.Items) != 2 {
+		t.Fatalf("第一页应有 2 条，实际 %d", len(first.Items))
+	}
+	if first.NextCursor == "" {
+		t.Fatal("第一页应给出 nextCursor")
+	}
+	if first.TotalHint != 3 {
+		t.Fatalf("totalHint 应为 3，实际 %d", first.TotalHint)
+	}
+	if first.Items[0].NormTitle != "疯狂的办公室" || first.Items[1].NormTitle != "crazyoffice" {
+		t.Fatalf("recent 排序不对: %s, %s", first.Items[0].NormTitle, first.Items[1].NormTitle)
+	}
+
+	second, fail := svc.ListSeries(SeriesFilter{Limit: 2, Cursor: first.NextCursor})
+	if fail != nil {
+		t.Fatalf("第二页失败: %+v", fail)
+	}
+	if len(second.Items) != 1 {
+		t.Fatalf("第二页应有 1 条，实际 %d", len(second.Items))
+	}
+	if second.NextCursor != "" {
+		t.Fatalf("第二页不该再给游标，实际 %q", second.NextCursor)
+	}
+	if second.Items[0].NormTitle != "韵母攻略第二季" {
+		t.Fatalf("第二页内容不对: %s", second.Items[0].NormTitle)
+	}
+
+	seen := map[int64]int{}
+	for _, it := range append(first.Items, second.Items...) {
+		seen[it.ID]++
+	}
+	if len(seen) != 3 {
+		t.Fatalf("两页合计应有 3 部不同的剧，实际 %d", len(seen))
+	}
+	for id, n := range seen {
+		if n != 1 {
+			t.Fatalf("剧 %d 在两页里重复出现 %d 次", id, n)
+		}
+	}
+}
+
+// TestResourcesListSeriesQueryInSQL 验证 q 在 SQL 里过滤（中文与大小写）。
+func TestResourcesListSeriesQueryInSQL(t *testing.T) {
+	f := newFixture(t)
+	svc := f.service(t)
+
+	cases := []struct {
+		q    string
+		want int
+		note string
+	}{
+		{"疯狂", 1, "中文子串"},
+		{"crazy", 1, "小写查大写标题"},
+		{"CRAZY", 1, "大写查大写标题"},
+		{"CrAzY", 1, "混合大小写"},
+		{"no-such-thing", 0, "查不到"},
+	}
+	for _, c := range cases {
+		page, fail := svc.ListSeries(SeriesFilter{Q: c.q, Limit: 10})
+		if fail != nil {
+			t.Fatalf("q=%q 失败: %+v", c.q, fail)
+		}
+		if len(page.Items) != c.want {
+			t.Fatalf("q=%q（%s）应命中 %d 条，实际 %d", c.q, c.note, c.want, len(page.Items))
+		}
+		if int(page.TotalHint) != c.want {
+			// totalHint 若走的是内存过滤，这里会和 items 一起错；两边同时对上才算 SQL 过滤生效。
+			t.Fatalf("q=%q 的 totalHint 应为 %d，实际 %d", c.q, c.want, page.TotalHint)
+		}
+	}
+
+	// 过滤必须在 SQL 里：把 limit 设成 1 但 q 命中 1 条以外的库也翻不出第二条。
+	if page, fail := svc.ListSeries(SeriesFilter{Q: "疯狂", Limit: 1}); fail != nil || len(page.Items) != 1 {
+		t.Fatalf("Limit=1 时 q 过滤结果不对: fail=%+v items=%d", fail, len(page.Items))
+	}
+}
+
+// TestResourcesGetSeriesOrderAndGuessed 验证按 (release_batch_id, episode_number) 排序，
+// guessed 原样返回，且推测号在不同批次会重号、排序不能串。
+func TestResourcesGetSeriesOrderAndGuessed(t *testing.T) {
+	f := newFixture(t)
+	// 给「疯狂的办公室」造第二条批次：一条无集号资源（推测号）落在 gb:B 段。
+	if _, err := sql.Open("sqlite", "file:"+filepath.ToSlash(f.path)); err != nil {
+		t.Fatalf("开连接失败: %v", err)
+	}
+	f.exec(t, `INSERT INTO discovered_resources
+        (id, content_key, title, norm_title, season, episode, kind, size, mime, document_id,
+         parse_status, resource_status, download_status, first_seen_at, last_seen_at)
+        VALUES ('r-extra', 'doc:8999', '疯狂的办公室', '疯狂的办公室', 0, 0, 'video', 1000,
+                'video/mp4', 8999, 'parsed', 'discovered', 'none', ?, ?)`, testNow, testNow)
+	f.exec(t, `INSERT INTO resource_sources (resource_id, source_id, chat_id, message_id,
+                document_id, size, name, seen_at, alive)
+        VALUES ('r-extra', 'src1', -1001, 150, 8999, 1000, '疯狂的办公室 花絮.mp4', ?, 1)`, testNow)
+
+	seriesID := f.series["疯狂的办公室"]
+	f.exec(t, `INSERT INTO series_resources
+        (series_id, resource_id, episode_number, episode_source, guessed, confidence, release_batch_id)
+        VALUES (?, 'r-extra', 1, 'sequence_guess', 1, 0.3, 'gb:B')`, seriesID)
+	f.exec(t, `UPDATE series_resources SET release_batch_id = 'gb:A'
+                WHERE series_id = ? AND episode_number IN (8,9)`, seriesID)
+	f.exec(t, `UPDATE series SET resource_count = 3, episode_count = 2 WHERE id = ?`, seriesID)
+
+	svc := f.service(t)
+	detail, fail := svc.GetSeries(seriesID)
+	if fail != nil {
+		t.Fatalf("取详情失败: %+v", fail)
+	}
+	if len(detail.Episodes) != 3 {
+		t.Fatalf("应有 3 条集资源，实际 %d", len(detail.Episodes))
+	}
+	got := make([]string, 0, 3)
+	for _, ep := range detail.Episodes {
+		got = append(got, ep.ReleaseBatchID+"/"+itoa(ep.Episode)+"/"+boolText(ep.Guessed))
+	}
+	want := []string{"gb:A/8/false", "gb:A/9/false", "gb:B/1/true"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("排序不对：第 %d 条 = %s，期望 %s（全部：%v）", i, got[i], want[i], got)
+		}
+	}
+	if detail.Series.GuessedCount != 1 {
+		t.Fatalf("guessedCount 应为 1，实际 %d", detail.Series.GuessedCount)
+	}
+	if detail.Episodes[2].EpisodeSource != "sequence_guess" {
+		t.Fatalf("推测行的 episodeSource 应原样返回，实际 %q", detail.Episodes[2].EpisodeSource)
+	}
+
+	// 图片绝不出现在剧集详情里：把图片硬挂进 series 也必须被过滤掉。
+	photoID := f.resIDs["办公室写真.jpg"]
+	f.exec(t, `INSERT INTO series_resources (series_id, resource_id, episode_number,
+                episode_source, guessed, confidence, release_batch_id)
+        VALUES (?, ?, 0, '', 0, 0, '')`, seriesID, photoID)
+	detail, fail = svc.GetSeries(seriesID)
+	if fail != nil {
+		t.Fatalf("取详情失败: %+v", fail)
+	}
+	for _, ep := range detail.Episodes {
+		if ep.Kind == "photo" {
+			t.Fatalf("剧集详情里出现了图片：%s", ep.Name)
+		}
+	}
+}
+
+// TestResourcesLocalStateAndInLibrary 验证四态映射，且 InLibrary 与已下载分开。
+func TestResourcesLocalStateAndInLibrary(t *testing.T) {
+	f := newFixture(t)
+	svc := f.service(t)
+	detail, fail := svc.GetSeries(f.series["疯狂的办公室"])
+	if fail != nil {
+		t.Fatalf("取详情失败: %+v", fail)
+	}
+	states := map[int]string{}
+	for _, ep := range detail.Episodes {
+		states[ep.Episode] = ep.LocalState
+		if ep.InLibrary {
+			t.Fatalf("第 %d 集 InLibrary 应为 false（片库关联未建立）", ep.Episode)
+		}
+	}
+	if states[8] != "downloaded" || states[9] != "downloading" {
+		t.Fatalf("localState 映射不对: %v", states)
+	}
+}
+
+// TestResourcesIndexMissingCreatesNoFile 验证库不存在时返回 INDEX_MISSING，
+// 且目录仍然为空（绝不创建任何文件）。
+func TestResourcesIndexMissingCreatesNoFile(t *testing.T) {
+	dir := t.TempDir()
+	svc := NewResourcesService(dir)
+	defer svc.Close()
+
+	_, fail := svc.ListSeries(SeriesFilter{})
+	if fail == nil || fail.Code != string(CodeIndexMissing) {
+		t.Fatalf("应返回 INDEX_MISSING，实际 %+v", fail)
+	}
+	if _, fail = svc.IndexStatus(); fail == nil || fail.Code != string(CodeIndexMissing) {
+		t.Fatalf("IndexStatus 也应返回 INDEX_MISSING，实际 %+v", fail)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("读目录失败: %v", err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("只读打开不应创建文件，实际多出: %v", names)
+	}
+}
+
+// TestResourcesIndexBusy 验证库被写锁独占时返回 INDEX_BUSY，而不是空列表。
+//
+// 注意：需求里举的例子是「第二个连接 BEGIN IMMEDIATE」。实测（本机 modernc/sqlite）
+// WAL 模式下 IMMEDIATE 只挡写、不挡读，读会正常返回旧快照——那样写出来的测试是假的。
+// 所以要真正复现「读被挡住」，必须把库切到 rollback journal（journal_mode=DELETE，
+// 采集库默认不是这个模式，但用户在别的工具里打开同一文件时会遇到）并拿 BEGIN EXCLUSIVE。
+func TestResourcesIndexBusy(t *testing.T) {
+	f := newFixture(t)
+	svc := f.service(t)
+
+	// 切到 rollback journal：EXCLUSIVE 锁才会真的挡住读者。
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(f.path))
+	if err != nil {
+		t.Fatalf("开写连接失败: %v", err)
+	}
+	defer db.Close()
+	var mode string
+	if err := db.QueryRow(`PRAGMA journal_mode=DELETE`).Scan(&mode); err != nil {
+		t.Fatalf("切 journal_mode 失败: %v", err)
+	}
+	if strings.ToLower(mode) != "delete" {
+		t.Fatalf("journal_mode 未切换成功: %s", mode)
+	}
+
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("取连接失败: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(context.Background(), `BEGIN EXCLUSIVE`); err != nil {
+		t.Fatalf("加独占锁失败: %v", err)
+	}
+	defer func() { _, _ = conn.ExecContext(context.Background(), `ROLLBACK`) }()
+
+	_, fail := svc.ListSeries(SeriesFilter{})
+	if fail == nil || fail.Code != string(CodeIndexBusy) {
+		t.Fatalf("应返回 INDEX_BUSY，实际 %+v", fail)
+	}
+}
+
+// TestResourcesIndexNeedsMigration 验证 v3 库返回 INDEX_NEEDS_MIGRATION，
+// 且服务不会顺手把它迁移掉。
+func TestResourcesIndexNeedsMigration(t *testing.T) {
+	f := newFixture(t)
+
+	// 把 v4 库降回 v3：删 v4 的表与版本行（等价于「用户还没跑 D1 迁移」的库）。
+	f.exec(t, `DROP TABLE series_resources`)
+	f.exec(t, `DROP TABLE series`)
+	f.exec(t, `DELETE FROM schema_migrations WHERE version = 4`)
+
+	svc := f.service(t)
+	_, fail := svc.ListSeries(SeriesFilter{})
+	if fail == nil || fail.Code != string(CodeIndexNeedsMigration) {
+		t.Fatalf("应返回 INDEX_NEEDS_MIGRATION，实际 %+v", fail)
+	}
+	if !strings.Contains(fail.Message, "3") || !strings.Contains(fail.Message, "4") {
+		t.Fatalf("错误文案应说明版本 3 → 4，实际 %q", fail.Message)
+	}
+
+	// 没有被自动迁移：版本仍是 3，series 表仍然不存在。
+	var ver int
+	f.queryOne(t, &ver, `SELECT COALESCE(MAX(version),0) FROM schema_migrations`)
+	if ver != 3 {
+		t.Fatalf("服务不应自动迁移，实际版本 %d", ver)
+	}
+	var n int
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(f.path)+"?mode=ro")
+	if err != nil {
+		t.Fatalf("开只读连接失败: %v", err)
+	}
+	defer db.Close()
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='series'`).Scan(&n); err != nil {
+		t.Fatalf("查表失败: %v", err)
+	}
+	if n != 0 {
+		t.Fatal("服务不应重建 series 表")
+	}
+}
+
+// TestResourcesIndexStatus 验证状态条数字与 collecting 判定。
+func TestResourcesIndexStatus(t *testing.T) {
+	f := newFixture(t)
+	svc := f.service(t)
+
+	st, fail := svc.IndexStatus()
+	if fail != nil {
+		t.Fatalf("取状态失败: %+v", fail)
+	}
+	if !st.OK || st.ErrorCode != "" {
+		t.Fatalf("状态应正常: %+v", st)
+	}
+	if st.SchemaVersion != indexSchemaVersion {
+		t.Fatalf("schemaVersion 应为 %d，实际 %d", indexSchemaVersion, st.SchemaVersion)
+	}
+	if st.Resources != 7 || st.Series != 3 || st.SeriesRes != 6 {
+		t.Fatalf("计数不对: resources=%d series=%d seriesResources=%d", st.Resources, st.Series, st.SeriesRes)
+	}
+	if st.PhotoInSeries != 0 {
+		t.Fatalf("photoInSeries 应为 0，实际 %d", st.PhotoInSeries)
+	}
+	if st.Hints != 0 || st.Messages != 0 {
+		t.Fatalf("messages/hints 应为 0，实际 %d/%d", st.Messages, st.Hints)
+	}
+	if st.CrawlPhase != "idle" {
+		t.Fatalf("crawlPhase 应为 idle，实际 %q", st.CrawlPhase)
+	}
+	// 刚写完的库：文件 mtime 在 120 秒内，按规则算「正在采集」。
+	if !st.Collecting {
+		t.Fatal("刚写过的库应判定为 collecting")
+	}
+	if st.LastCommitAt == "" {
+		t.Fatal("lastCommitAt 不应为空")
+	}
+
+	// 采集中的源：phase=running → collecting，即使文件 mtime 是很久以前。
+	old := time.Now().Add(-time.Hour)
+	for _, p := range []string{f.path, f.path + "-wal"} {
+		if _, err := os.Stat(p); err == nil {
+			if err := os.Chtimes(p, old, old); err != nil {
+				t.Fatalf("改 mtime 失败: %v", err)
+			}
+		}
+	}
+	st, fail = svc.IndexStatus()
+	if fail != nil {
+		t.Fatalf("取状态失败: %+v", fail)
+	}
+	if st.Collecting {
+		t.Fatal("文件 mtime 超过 120 秒且没有 running 的源时不应判定为 collecting")
+	}
+
+	f.exec(t, `UPDATE crawl_state SET phase = 'running' WHERE source_id = 'src1'`)
+	st, fail = svc.IndexStatus()
+	if fail != nil {
+		t.Fatalf("取状态失败: %+v", fail)
+	}
+	if !st.Collecting || st.CrawlPhase != "running" {
+		t.Fatalf("phase=running 时应判定 collecting/running，实际 collecting=%v phase=%q",
+			st.Collecting, st.CrawlPhase)
+	}
+}
+
+// TestResourcesListPhotosAndHints 验证图片 tab 与线索 tab 的数据形状与翻页。
+func TestResourcesListPhotosAndHints(t *testing.T) {
+	f := newFixture(t)
+	f.exec(t, `INSERT INTO listing_hints (source_id, message_id, text, links_json, names_json, created_at)
+        VALUES ('src1', 900, '本周清单：新剧三部', '["https://t.me/duanjuA/101"]', '["疯狂的办公室"]', ?)`,
+		testLater)
+	f.exec(t, `INSERT INTO listing_hints (source_id, message_id, text, links_json, names_json, created_at)
+        VALUES ('src1', 901, '清单：旧剧', '[]', '[]', ?)`, testNow)
+
+	svc := f.service(t)
+	photos, fail := svc.ListPhotos(PhotoFilter{Limit: 10})
+	if fail != nil {
+		t.Fatalf("取图片失败: %+v", fail)
+	}
+	if len(photos.Items) != 1 || photos.Items[0].Name != "办公室写真" {
+		t.Fatalf("图片列表不对: %+v", photos.Items)
+	}
+	if photos.TotalHint != 1 {
+		t.Fatalf("图片 totalHint 应为 1，实际 %d", photos.TotalHint)
+	}
+
+	hints, fail := svc.ListHints(HintFilter{Limit: 1})
+	if fail != nil {
+		t.Fatalf("取线索失败: %+v", fail)
+	}
+	if len(hints.Items) != 1 || hints.NextCursor == "" {
+		t.Fatalf("第一页线索不对: %+v", hints)
+	}
+	if hints.Items[0].SourceTitle != "短剧频道A" {
+		t.Fatalf("线索应带来源频道名，实际 %q", hints.Items[0].SourceTitle)
+	}
+	if hints.Items[0].SourceLabel != "短剧频道A" {
+		t.Fatalf("SourceLabel 应优先用频道名，实际 %q", hints.Items[0].SourceLabel)
+	}
+	if len(hints.Items[0].Links) != 1 {
+		t.Fatalf("线索 links 应解析成数组，实际 %v", hints.Items[0].Links)
+	}
+
+	page2, fail := svc.ListHints(HintFilter{Limit: 1, Cursor: hints.NextCursor})
+	if fail != nil {
+		t.Fatalf("线索第二页失败: %+v", fail)
+	}
+	if len(page2.Items) != 1 || page2.Items[0].MessageID != 901 {
+		t.Fatalf("线索第二页不对: %+v", page2.Items)
+	}
+	if page2.NextCursor != "" {
+		t.Fatalf("线索末尾不该再给游标，实际 %q", page2.NextCursor)
+	}
+
+	filtered, fail := svc.ListHints(HintFilter{Q: "新剧", Limit: 10})
+	if fail != nil {
+		t.Fatalf("线索过滤失败: %+v", fail)
+	}
+	if len(filtered.Items) != 1 || filtered.TotalHint != 1 {
+		t.Fatalf("线索 q 过滤不对: items=%d total=%d", len(filtered.Items), filtered.TotalHint)
+	}
+}
+
+// TestResourcesCursorSortMismatch 验证切换排序却复用旧游标会被明确拒绝。
+func TestResourcesCursorSortMismatch(t *testing.T) {
+	f := newFixture(t)
+	svc := f.service(t)
+	page, fail := svc.ListSeries(SeriesFilter{Limit: 1})
+	if fail != nil {
+		t.Fatalf("第一页失败: %+v", fail)
+	}
+	if _, fail = svc.ListSeries(SeriesFilter{Limit: 1, Sort: "count", Cursor: page.NextCursor}); fail == nil ||
+		fail.Code != "invalid_argument" {
+		t.Fatalf("换排序复用旧游标应被拒，实际 %+v", fail)
+	}
+}
+
+func boolText(v bool) string {
+	if v {
+		return "true"
+	}
+	return "false"
+}
+
+// TestHintSourceLabelFallback 验证来源名兜底顺序 title → username → sourceId。
+//
+// 真库（d1probe 副本）里 source_channels.title 与 username 全是空串，
+// 只认 title 会让线索页整列空白，所以这条兜底是被真实数据逼出来的。
+func TestHintSourceLabelFallback(t *testing.T) {
+	cases := []struct{ title, handle, id, want string }{
+		{"短剧频道A", "duanjuA", "src1", "短剧频道A"},
+		{"", "duanjuA", "src1", "duanjuA"},
+		{"", "", "search:durov", "search:durov"},
+	}
+	for _, c := range cases {
+		if got := hintSourceLabel(c.title, c.handle, c.id); got != c.want {
+			t.Fatalf("hintSourceLabel(%q,%q,%q)=%q，期望 %q", c.title, c.handle, c.id, got, c.want)
+		}
+	}
+}

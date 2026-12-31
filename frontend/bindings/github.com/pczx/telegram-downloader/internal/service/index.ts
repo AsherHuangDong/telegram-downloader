@@ -12,6 +12,7 @@ import * as IndexService from "./indexservice.js";
 import * as LocalApiService from "./localapiservice.js";
 import * as LoginService from "./loginservice.js";
 import * as PlayerService from "./playerservice.js";
+import * as ResourcesService from "./resourcesservice.js";
 import * as RulesService from "./rulesservice.js";
 import * as SendService from "./sendservice.js";
 import * as ServeService from "./serveservice.js";
@@ -29,6 +30,7 @@ export {
     LocalApiService,
     LoginService,
     PlayerService,
+    ResourcesService,
     RulesService,
     SendService,
     ServeService,
@@ -44,13 +46,25 @@ export type {
     DownloadPayload,
     ErrorPayload,
     ExportResult,
+    HintFilter,
+    HintItem,
+    HintPage,
     IndexPage,
+    IndexStatus,
     IndexSyncResult,
     JSONInspect,
     LinkPreview,
     LocalAPIHook,
     MessageExportRequest,
+    PhotoFilter,
+    PhotoItem,
+    PhotoPage,
     RuleRun,
+    SeriesDetail,
+    SeriesEpisode,
+    SeriesFilter,
+    SeriesItem,
+    SeriesPage,
     ServeRequest,
     TargetPreview,
     Variant,

@@ -27,6 +27,10 @@ export function Avatar(chatID: number): $CancellablePromise<[string, $models.Err
 
 /**
  * ListChats 分页返回会话列表。
+ * 
+ * 首屏那一次（无关键词、第一页）会顺手记一笔启动阶段：发布回归要证明「会话列表真的
+ * 出来了」而不是窗口空了 8 秒。失败也记，且把错误码写进去——首屏报错条被清空这类
+ * 问题，光看界面是看不出来的。
  */
 export function ListChats(offset: number, limit: number, search: string): $CancellablePromise<[telegram$0.Chat[] | null, $models.ErrorPayload | null]> {
     return $Call.ByID(2003085739, offset, limit, search);

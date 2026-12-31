@@ -134,6 +134,11 @@ func main() { // 集中加载配置，启动即校验，失败快速退出。
 		return settingsService.Get().DownloadDir
 	})
 
+	// 资源发现页（D2）：只读查询 search_index.db。这里只传数据目录，
+	// 真正打开发生在第一次查询时——启动阶段绝不碰（更不能创建）那个库。
+	resourcesService := service.NewResourcesService(cfg.DataDir)
+	defer func() { _ = resourcesService.Close() }()
+
 	app := application.New(application.Options{
 		Name:        "telegram-downloader",
 		Description: "Telegram 文件下载管理器",
@@ -153,6 +158,7 @@ func main() { // 集中加载配置，启动即校验，失败快速退出。
 			application.NewService(playerService),
 			application.NewService(rulesService),
 			application.NewService(govService),
+			application.NewService(resourcesService),
 			application.NewService(localAPIService),
 		},
 		Assets: application.AssetOptions{
