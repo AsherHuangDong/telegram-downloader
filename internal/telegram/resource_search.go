@@ -6,9 +6,14 @@ package telegram
 // 两条腿（用户诉求原文：「已加入频道的搜索和搜索频道的搜索统一的资源，也就是要
 // 进行实际的搜索，而且搜索频道还可以翻页」）：
 //
-//	channels 腿：messages.searchGlobal(broadcasts_only) 按官方 rate/peer/id 游标翻页，
+//	channels 腿：messages.searchGlobal(broadcasts_only=true) 按官方 rate/peer/id 游标翻页，
 //	             一次能跨频道收集「搜到的新频道」+ 这些频道里命中的消息；
-//	joined   腿：翻会话列表拿到全部已加入频道，逐个 messages.search 按 offset_id 翻页。
+//	joined   腿：messages.searchGlobal **不带** broadcasts_only，把频道 + 超级群 + 普通群
+//	             一起搜（私聊命中丢弃），同样是官方游标翻页。
+//
+// 两条腿都是「一次请求一页」，请求数 = 页数。早期 joined 腿是逐个已加入频道
+// messages.search（请求数 = 频道数 × 页数，53 个频道真机 87 秒），2026-12-31 改成
+// searchGlobal 全量后同一场景降到秒级；逐频道的深挖能力保留在 -per-channel。
 //
 // 两条腿写进**同一套 source/资源**：频道按 chat_id 归并（search_channel 撞上已加入的
 // 同一个频道会被 UpsertSource 就地升级成 joined_channel），资源按 DocumentID 归并。
@@ -30,9 +35,10 @@ import (
 const (
 	// SearchScopeChannels 只搜「频道」（messages.searchGlobal，可翻页）。
 	SearchScopeChannels = "channels"
-	// SearchScopeJoined 只搜已加入的会话/频道（messages.search 逐频道翻页）。
+	// SearchScopeJoined 搜「频道 + 群组」全域（messages.searchGlobal 不带 broadcasts_only）。
+	// 名字沿用 joined 是为了兼容既有 CLI 调用方；语义见文件头注释。
 	SearchScopeJoined = "joined"
-	// SearchScopeAll 两条腿都跑，结果并入同一份资源。
+	// SearchScopeAll 与 joined 同一条全域腿（全域已是频道的超集），保留取值兼容旧脚本。
 	SearchScopeAll = "all"
 )
 
@@ -46,9 +52,14 @@ type ResourceSearchOptions struct {
 	Pages int
 	// Limit 是单页条数，默认 100、上限 100。
 	Limit int
-	// MaxChats 是 joined 腿最多问多少个会话，默认 200。
+	// MaxChats 是逐频道深度模式最多问多少个会话，默认 200。
 	MaxChats int
-	// Cursor 是 channels 腿的续翻游标，零值表示从最新开始。
+	// PerChannel 打开「逐个已加入频道 messages.search」的深度模式。
+	//
+	// 默认关闭：它的请求数 = 频道数 × 页数，比 searchGlobal 慢一到两个数量级。
+	// 只在明确要把某个频道挖干净时打开（CLI -per-channel）。
+	PerChannel bool
+	// Cursor 是上一页的续翻游标，零值表示从最新开始（两条腿共用同一套游标）。
 	Cursor SearchCursor
 }
 
@@ -161,15 +172,16 @@ func (c *Client) ResourceSearch(ctx context.Context, st *searchindex.Store,
 		hasMoreOf[ch.ChatID] = chunk.HasMore
 	}
 
-	// ① 先翻会话列表：知道哪些频道「已加入」，供 kind 判定与 joined 腿复用。
+	// ① 需要「已加入」名单时先翻会话列表：给 kind 判定用，逐频道深度模式还要遍历它。
 	var joined []SearchedChannel
-	if opts.Scope == SearchScopeJoined || opts.Scope == SearchScopeAll {
+	needJoinedList := opts.Scope != SearchScopeChannels || opts.PerChannel
+	if needJoinedList {
 		var jerr error
 		joined, jerr = fetcher.JoinedChannels(ctx, opts.MaxChats)
 		if jerr != nil {
 			logf("读会话列表失败：%v", jerr)
-			// 会话列表读不到时 all 退化成 channels 腿；joined 单独用时才算整体失败。
-			if opts.Scope == SearchScopeJoined {
+			// 会话列表读不到时不影响搜索本身（searchGlobal 不依赖它），继续跑。
+			if opts.PerChannel {
 				return out, fmt.Errorf("读取已加入的会话失败: %w", jerr)
 			}
 		}
@@ -181,15 +193,30 @@ func (c *Client) ResourceSearch(ctx context.Context, st *searchindex.Store,
 		}
 	}
 
-	// ② channels 腿：真搜索 + 官方游标翻页。
-	if opts.Scope == SearchScopeChannels || opts.Scope == SearchScopeAll {
-		next, more := runChannelSearch(ctx, fetcher, opts.Query, opts.Cursor, opts.Pages, opts.Limit, addChunk, logf)
-		out.NextCursor = FormatSearchCursor(next)
-		out.HasMore = more
+	// ② 真搜索这一腿：一次 searchGlobal 覆盖一页，页数决定总请求数。
+	//
+	// channels = 只搜「频道」（broadcasts_only=true）；
+	// joined/all = 不带 broadcasts_only，频道 + 超级群 + 普通群一起搜（私聊命中自动丢弃）。
+	//
+	// 为什么 joined 不再逐个频道 messages.search：那是「一频道一请求」，
+	// 53 个频道 × 2 页 = 106 次串行 RPC，真机 87 秒；searchGlobal 固定 2 次请求。
+	var next SearchCursor
+	var more bool
+	if opts.Scope == SearchScopeChannels {
+		next, more = runChannelSearch(ctx, fetcher, opts.Query, opts.Cursor, opts.Pages, opts.Limit,
+			addChunk, logf, true)
+	} else {
+		next, more = runChannelSearch(ctx, fetcher, opts.Query, opts.Cursor, opts.Pages, opts.Limit,
+			addChunk, logf, false)
 	}
+	out.NextCursor = FormatSearchCursor(next)
+	out.HasMore = more
 
-	// ③ joined 腿：对每个已加入频道逐个搜（channels 腿已搜到的频道不再重复问）。
-	if opts.Scope == SearchScopeJoined || opts.Scope == SearchScopeAll {
+	// ③ 逐频道深度模式（-per-channel）：对每个已加入频道单独 messages.search 翻页。
+	//
+	// 默认不开：它比 searchGlobal 慢一到两个数量级（请求数 = 频道数 × 页数），
+	// 只适合「我就要把某个频道里的全部命中挖干净」这种明确场景。
+	if opts.PerChannel {
 		for _, ch := range joined {
 			if pagesOf[ch.ChatID] > 0 {
 				continue
@@ -261,6 +288,12 @@ func (c *Client) ResourceSearch(ctx context.Context, st *searchindex.Store,
 			Pages:    pagesOf[chatID],
 			HasMore:  hasMoreOf[chatID],
 		}
+		if !opts.PerChannel {
+			// 聚合模式（searchGlobal）下整批结果横跨多个频道，「这个频道还有下一页」
+			// 没有定义：非末条频道永远是 true，标出来只会误导。整体翻页看
+			// result.HasMore / NextCursor。
+			item.HasMore = false
+		}
 		res, werr := crawler.IngestSearchPage(ctx, sourceID, entries)
 		if werr != nil {
 			item.Error = werr.Error()
@@ -281,19 +314,27 @@ func (c *Client) ResourceSearch(ctx context.Context, st *searchindex.Store,
 	return out, nil
 }
 
-// runChannelSearch 跑 channels 腿，返回下一页游标与是否还有更多。
+// runChannelSearch 跑 searchGlobal 这一腿，返回下一页游标与是否还有更多。
 //
 // cursor 是上一次结果的续翻游标，零值表示从最新开始；翻页上限由 pages 控制。
+// broadcastsOnly 决定搜「只频道」还是「频道 + 群组 + 私聊」。
 func runChannelSearch(ctx context.Context, fetcher *SearchFetcher, query string, cursor SearchCursor,
-	pages, limit int, add func(SearchedChannel, SearchChunk), logf func(string, ...any)) (SearchCursor, bool) {
+	pages, limit int, add func(SearchedChannel, SearchChunk), logf func(string, ...any),
+	broadcastsOnly bool) (SearchCursor, bool) {
 
 	cur := cursor
 	var next SearchCursor
 	more := false
 	for p := 0; p < pages; p++ {
-		chunk, err := fetcher.GlobalPage(ctx, query, cur, limit)
+		var chunk SearchChunk
+		var err error
+		if broadcastsOnly {
+			chunk, err = fetcher.GlobalPage(ctx, query, cur, limit)
+		} else {
+			chunk, err = fetcher.GlobalPageAll(ctx, query, cur, limit)
+		}
 		if err != nil {
-			logf("频道搜索第 %d 页失败：%v", p+1, err)
+			logf("搜索第 %d 页失败：%v", p+1, err)
 			return next, more
 		}
 		if len(chunk.Entries) == 0 {

@@ -824,10 +824,11 @@ func main() {
 	// Phase E 真搜索（-action search）。名字都带 search- 前缀或在 help 里点明用途，
 	// 避免与上面原有的 -limit / -global 语义混淆。
 	searchQuery := flag.String("query", "", "资源模式 -action search：搜索关键词")
-	scope := flag.String("scope", "all", "资源模式 -action search：channels=只搜频道（可翻页）/ joined=只搜已加入频道 / all=两者合并")
-	pages := flag.Int("pages", 2, "资源模式 -action search：每条腿翻几页（每页最多 -limit 条）")
-	maxChats := flag.Int("max-chats", 200, "资源模式 -action search：joined 腿最多扫多少个已加入频道")
-	searchCursor := flag.String("cursor", "", "资源模式 -action search：channels 腿续翻游标（上一次输出的 nextCursor 原样带回）")
+	scope := flag.String("scope", "all", "资源模式 -action search：channels=只搜频道（可翻页）/ joined=频道+群组全域（快）/ all=同 joined")
+	pages := flag.Int("pages", 2, "资源模式 -action search：翻几页（每页最多 -limit 条）")
+	maxChats := flag.Int("max-chats", 200, "资源模式 -action search：-per-channel 深度模式最多扫多少个已加入频道")
+	searchCursor := flag.String("cursor", "", "资源模式 -action search：续翻游标（上一次输出的 nextCursor 原样带回）")
+	perChannel := flag.Bool("per-channel", false, "资源模式 -action search：逐个已加入频道 messages.search（慢，深挖用）")
 	flag.Parse()
 	directMode = *direct
 	staleAfterSeconds = *stale
@@ -850,6 +851,7 @@ func main() {
 			pages:      *pages,
 			maxChats:   *maxChats,
 			cursor:     *searchCursor,
+			perChannel: *perChannel,
 		}))
 	}
 

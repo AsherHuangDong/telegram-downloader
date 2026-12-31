@@ -112,6 +112,8 @@ type resFlags struct {
 	pages    int
 	maxChats int
 	cursor   string
+	// perChannel 打开「逐个已加入频道 messages.search」的深度模式（慢，显式开）。
+	perChannel bool
 }
 
 // sourceOut 是 -action sources 的一行。

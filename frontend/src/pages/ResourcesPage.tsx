@@ -356,9 +356,14 @@ export function ResourcesPage({
     const [onlineBusy, setOnlineBusy] = useState(false);
     const [onlineQuery, setOnlineQuery] = useState("");
     const [onlineCursor, setOnlineCursor] = useState("");
-    // 搜索范围：channels 只走频道搜索（一次 RPC 一页，秒级）；
-    // all 额外逐个翻已加入的会话（覆盖群组，但 50+ 会话要一分钟以上）。
+    // 搜索范围：
+    //  - channels 只搜频道（messages.searchGlobal + broadcasts_only），一次请求一页；
+    //  - all 搜频道 + 超级群/群组（searchGlobal 不带 broadcasts_only），同样一次请求一页。
+    //    两条腿都是网页版「频道 / 全部」两个 tab 背后的接口，翻页用同一套官方游标。
     const [onlineScope, setOnlineScope] = useState<"channels" | "all">("channels");
+    // 产出当前游标时用的范围：游标与范围严格绑定，切了范围老游标就不能再用
+    // （broadcasts_only 变了，同一游标在另一条搜索里会跳到别的位置甚至空页）。
+    const [onlineScopeAt, setOnlineScopeAt] = useState<"channels" | "all">("channels");
     // 库数据变了（在线搜索写完）就 +1，让三个列表换 resetKey 重新拉第一页。
     const [dataVersion, setDataVersion] = useState(0);
 
@@ -464,6 +469,7 @@ export function ResourcesPage({
                 }
                 setNotice(bits.join(" · "));
                 setOnlineQuery(q);
+                setOnlineScopeAt(onlineScope);
                 // 只有「还有下一页」才留着游标：到底了就把按钮还原成「在线搜索」，
                 // 否则会一直显示「继续翻页」并让用户以为还能翻（点了也是空页）。
                 setOnlineCursor(rep.hasMore ? (rep.nextCursor ?? "") : "");
@@ -774,8 +780,13 @@ export function ResourcesPage({
     };
 
     const sources = status?.crawlStates ?? [];
-    // 同一个关键词、且上一次还有下一页 → 按钮变成「继续翻页」，用上次的游标续搜。
-    const canContinueOnline = onlineCursor !== "" && onlineQuery === keyword.trim();
+    // 同一个关键词、同一个范围、且上一次还有下一页 → 按钮变成「继续翻页」。
+    // 范围必须一起对上：游标是 searchGlobal 的 (rate|peer|id)，broadcasts_only
+    // 变了之后同一条游标指向的是另一套结果，硬续翻会直接空页。
+    const canContinueOnline =
+        onlineCursor !== "" &&
+        onlineQuery === keyword.trim() &&
+        onlineScopeAt === onlineScope;
     // 多源 phase 不一致时逐条列出非 idle 的源（只显示一个聚合值等于骗人）。
     const activeSources = sources.filter((s) => s.phase !== "idle" && s.phase !== "done");
 
@@ -972,8 +983,8 @@ export function ResourcesPage({
                             </button>
                         )}
                     </div>
-                    {/* 在线搜索：把关键词真发到 Telegram（频道搜索按官方游标翻页 +
-                        已加入频道搜索），结果并入同一份资源。上面的输入框只在已有索引里过滤，
+                    {/* 在线搜索：把关键词真发到 Telegram（searchGlobal 按官方游标翻页），
+                        结果并入同一份资源。上面的输入框只在已有索引里过滤，
                         新内容得靠这个按钮去拿。 */}
                     <select
                         className="input res-online-scope"
@@ -984,8 +995,8 @@ export function ResourcesPage({
                         disabled={onlineBusy}
                         title={
                             onlineScope === "channels"
-                                ? "频道搜索：一次请求翻一页，秒级返回（已加入频道的内容也在其中）"
-                                : "含已加入会话：连群组一起逐个搜，覆盖更全但可能要一分钟以上"
+                                ? "频道搜索：只搜广播频道，一次请求翻一页，秒级返回"
+                                : "含已加入会话：频道 + 群组一起搜，同样一次请求翻一页，秒级返回"
                         }
                     >
                         <option value="channels">频道搜索</option>
@@ -1004,7 +1015,7 @@ export function ResourcesPage({
                                   ? "接着上一次搜索结果往下翻一页"
                                   : onlineScope === "channels"
                                     ? "真的去 Telegram 搜频道（可翻页），结果并入这份资源"
-                                    : "真的去 Telegram 搜：频道搜索 + 已加入会话，结果并入这份资源"
+                                    : "真的去 Telegram 搜频道 + 群组（可翻页），结果并入这份资源"
                         }
                     >
                         {onlineBusy

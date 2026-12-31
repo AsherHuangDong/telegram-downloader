@@ -57,12 +57,13 @@ type searchOut struct {
 // runSearch 执行一次真搜索。
 func runSearch(ctx context.Context, f resFlags) int {
 	opts := telegram.ResourceSearchOptions{
-		Query:    strings.TrimSpace(f.query),
-		Scope:    f.scope,
-		Pages:    f.pages,
-		Limit:    f.limit,
-		MaxChats: f.maxChats,
-		Cursor:   telegram.ParseSearchCursor(f.cursor),
+		Query:      strings.TrimSpace(f.query),
+		Scope:      f.scope,
+		Pages:      f.pages,
+		Limit:      f.limit,
+		MaxChats:   f.maxChats,
+		PerChannel: f.perChannel,
+		Cursor:     telegram.ParseSearchCursor(f.cursor),
 	}.Normalize()
 	if err := opts.Validate(); err != nil {
 		fmt.Fprintln(os.Stderr, "[tgsearch]", err)
@@ -131,7 +132,7 @@ func runSearch(ctx context.Context, f resFlags) int {
 	fmt.Fprintf(os.Stderr, "[tgsearch] 搜索「%s」：%d 个频道 / %d 条消息 / 新增资源 %d / 线索 %d / %d ms\n",
 		out.Query, len(out.Channels), out.Scanned, out.Resources, out.Hints, out.ElapsedMs)
 	if out.NextCursor != "" {
-		fmt.Fprintf(os.Stderr, "[tgsearch] 还有下一页（channels 腿），续翻：-cursor '%s'\n", out.NextCursor)
+		fmt.Fprintf(os.Stderr, "[tgsearch] 还有下一页，续翻：-cursor '%s'\n", out.NextCursor)
 	}
 	return exitOK
 }

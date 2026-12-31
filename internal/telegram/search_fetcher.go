@@ -84,6 +84,27 @@ func NewSearchFetcher(client *Client) *SearchFetcher {
 func (f *SearchFetcher) GlobalPage(ctx context.Context, keyword string,
 	cur SearchCursor, limit int) (SearchChunk, error) {
 
+	return f.globalPage(ctx, keyword, cur, limit, true)
+}
+
+// GlobalPageAll 搜「全部会话」这一腿：messages.searchGlobal **不带** broadcasts_only。
+//
+// 为什么用它代替「逐个已加入频道 messages.search」（2026-12-31 实测的教训）：
+// 逐频道是一频道一请求，53 个频道 × 2 页 = 106 次串行 RPC，真机 87 秒；
+// searchGlobal 一次请求就能返回跨频道命中的消息，页数固定，秒级。
+//
+// 覆盖面：频道 + 超级群 + 普通群 + 私聊（私聊命中只当翻页锚点，不作为资源来源，
+// 见 globalPage 里 chatID < 0 的过滤）。所以它天然是「频道搜索」的超集。
+func (f *SearchFetcher) GlobalPageAll(ctx context.Context, keyword string,
+	cur SearchCursor, limit int) (SearchChunk, error) {
+
+	return f.globalPage(ctx, keyword, cur, limit, false)
+}
+
+// globalPage 是两条 searchGlobal 腿的共同实现，只有 broadcasts_only 一位差别。
+func (f *SearchFetcher) globalPage(ctx context.Context, keyword string,
+	cur SearchCursor, limit int, broadcastsOnly bool) (SearchChunk, error) {
+
 	var out SearchChunk
 	if f == nil || f.client == nil {
 		return out, fmt.Errorf("%w: 搜索器未初始化", searchindex.ErrChannelInvalid)
@@ -109,15 +130,20 @@ func (f *SearchFetcher) GlobalPage(ctx context.Context, keyword string,
 		}
 	}
 
-	res, err := f.client.API().MessagesSearchGlobal(ctx, &tg.MessagesSearchGlobalRequest{
-		BroadcastsOnly: true,
-		Q:              keyword,
-		Filter:         &tg.InputMessagesFilterEmpty{},
-		OffsetRate:     cur.Rate,
-		OffsetPeer:     offsetPeer,
-		OffsetID:       cur.OffsetID,
-		Limit:          limit,
-	})
+	req := &tg.MessagesSearchGlobalRequest{
+		Q:          keyword,
+		Filter:     &tg.InputMessagesFilterEmpty{},
+		OffsetRate: cur.Rate,
+		OffsetPeer: offsetPeer,
+		OffsetID:   cur.OffsetID,
+		Limit:      limit,
+	}
+	if broadcastsOnly {
+		// gotd 的 SetFlags 会按字段值设 flag 位；显式赋值才发 1<<1。
+		req.BroadcastsOnly = true
+	}
+
+	res, err := f.client.API().MessagesSearchGlobal(ctx, req)
 	if err != nil {
 		return out, mapFetchError(err)
 	}
@@ -146,6 +172,7 @@ func (f *SearchFetcher) GlobalPage(ctx context.Context, keyword string,
 			// MessageService / MessageEmpty 不是内容消息。
 			continue
 		}
+		// 游标一律用原始返回的最后一条（含私聊），否则下一页会错位。
 		lastID = msg.ID
 		lastDate = msg.Date
 		lastPeerID = inputPeerID(msg.PeerID)
@@ -153,6 +180,12 @@ func (f *SearchFetcher) GlobalPage(ctx context.Context, keyword string,
 
 		entry := pageEntryOf(msg)
 		entry.ChatID = PeerFullID(msg.PeerID)
+		// 只留频道/超级群（PeerChannel）。私聊（PeerUser）与普通群（PeerChat）不是
+		// 资源来源：前者没有可下载的频道会话，后者走的是另一套 peer id 体系，
+		// t.me/c 链接与预览通道都对不上。它们只当翻页锚点，不进 entries。
+		if _, ok := msg.PeerID.(*tg.PeerChannel); !ok {
+			continue
+		}
 		out.Entries = append(out.Entries, entry)
 	}
 
