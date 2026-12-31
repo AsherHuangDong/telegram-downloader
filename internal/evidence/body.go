@@ -146,6 +146,26 @@ func (c *checker) page(m map[string]any, path string, strict bool, header Meta) 
 		c.adf(path+".hasMore", "声称还有下一页，但命中条数已达 total %d", total)
 	}
 
+	// pages / nextCursor 是多页合并（旧模式 -pages / -cursor，2026-12-31）才有的字段：
+	// 直连与只读接口的快照正文没有它们，所以是**可选**；一旦出现就验类型与自洽，
+	// 免得「写到 hasMore=true 却没给游标」这种半截结果被当成功。
+	if pages, ok := c.intField(m, path, "pages", false); ok && pages < 1 {
+		c.adf(path+".pages", "至少为 1（实际 %d）", pages)
+	}
+	if next, ok := c.stringField(m, path, "nextCursor", false); ok {
+		if hasHasMore {
+			switch {
+			case hasMore && next == "":
+				c.adf(path+".nextCursor", "hasMore 为 true 却没给下一页游标")
+			case !hasMore && next != "":
+				c.adf(path+".nextCursor", "hasMore 为 false 却给了游标 %q（调用方会以为还能翻）", next)
+			}
+		}
+		if next != "" && strings.Count(next, "|") != 3 {
+			c.adf(path+".nextCursor", "游标应为四段 rate|peerId|peerKind|offsetId（实际 %q）", next)
+		}
+	}
+
 	// meta 块：与头区交叉对齐。
 	if rawMeta, has := m["meta"]; !has {
 		if strict {

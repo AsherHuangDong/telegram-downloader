@@ -567,84 +567,23 @@ func run(chatRef, query, kind, cursor string, pages, limit, seconds int, outPath
 
 	// 翻页：一次 SearchMessages 只负责凑够 -limit 条命中，想要更多就带着游标接着往下翻。
 	// 追更那种「先看第一页，认不出再往下」的用法靠它，不必每次都把全量翻完。
-	maxPages := pages
-	if maxPages <= 0 {
-		maxPages = 1
-	}
-	if maxPages > 10 {
-		maxPages = 10
-	}
+	// 合并逻辑（去重、软失败、游标推进）在 searchpages.go，测试不触网。
 	q := telegram.SearchQuery{ChatID: chatID, Query: query, Kind: kind, Limit: limit}
-	cur := telegram.ParseSearchCursor(cursor)
-	if global {
-		q.OffsetRate, q.OffsetPeerID, q.OffsetPeerKind, q.OffsetID = cur.Rate, cur.PeerID, cur.PeerKind, cur.OffsetID
+	if cur, warn := parseCursorForOldMode(cursor, global, chatID); warn != "" {
+		fmt.Fprintf(os.Stderr, "[tgsearch] %s\n", warn)
 	} else {
-		q.OffsetID = cur.OffsetID
+		q.OffsetRate, q.OffsetPeerID, q.OffsetPeerKind, q.OffsetID =
+			cur.OffsetRate, cur.OffsetPeerID, cur.OffsetPeerKind, cur.OffsetID
 	}
-
-	hits := make([]outHit, 0, limit)
-	seen := make(map[string]bool, limit)
-	scanned, total, more, done := 0, 0, false, 0
-	nextCursor := ""
-	for p := 0; p < maxPages; p++ {
-		page, serr := client.SearchMessages(ctx, q)
-		if serr != nil {
-			if p == 0 {
-				return meta.fail(statusUnknown, fmt.Errorf("搜索失败: %w", serr))
-			}
-			// 后面几页失败不该让整次搜索失败：已经拿到的命中照常返回。
-			fmt.Fprintf(os.Stderr, "[tgsearch] 第 %d 页失败（已拿到 %d 条，先返回）：%v\n", p+1, len(hits), serr)
-			break
-		}
-		done++
-		scanned += page.Scanned
-		if page.Total > total {
-			total = page.Total
-		}
-		more = page.HasMore
-		for _, h := range page.Hits {
-			// 跨页边界上服务端可能重复返回同一条，按「会话 + 消息 ID」去重。
-			key := fmt.Sprintf("%d|%d", h.ChatID, h.Message.ID)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			album := make([]outMedia, 0, len(h.Album))
-			for _, m := range h.Album {
-				album = append(album, mediaOf(m))
-			}
-			if len(album) == 0 {
-				album = append(album, mediaOf(h.Message))
-			}
-			hits = append(hits, outHit{
-				ID:           h.Message.ID,
-				Text:         h.Message.Text,
-				Date:         h.Message.Date,
-				Grouped:      h.Message.GroupedID,
-				Album:        album,
-				ChatID:       h.ChatID,
-				ChatTitle:    h.ChatName,
-				ChatUsername: h.ChatUsername,
-				ChatKind:     h.ChatKind,
-			})
-		}
-
-		if global {
-			nextCursor = telegram.FormatSearchCursor(telegram.SearchCursor{
-				Rate: page.NextRate, PeerID: page.NextPeerID, PeerKind: page.NextPeerKind, OffsetID: page.NextOffsetID,
-			})
-			q.OffsetRate, q.OffsetPeerID, q.OffsetPeerKind, q.OffsetID =
-				page.NextRate, page.NextPeerID, page.NextPeerKind, page.NextOffsetID
-			if !page.HasMore || (page.NextPeerID == 0 && page.NextOffsetID == 0) {
-				break
-			}
-		} else {
-			nextCursor = fmt.Sprintf("0|%d|chat|%d", chatID, page.OldestID)
-			if !page.HasMore || page.OldestID == 0 {
-				break
-			}
-			q.OffsetID = page.OldestID
-		}
+	res, serr := searchPages(q, global, pages, func(qq telegram.SearchQuery) (telegram.SearchPage, error) {
+		return client.SearchMessages(ctx, qq)
+	})
+	if serr != nil {
+		return meta.fail(statusUnknown, serr)
+	}
+	if res.softErr != nil {
+		// 后面几页失败不该让整次搜索失败：已经拿到的命中照常返回。
+		fmt.Fprintf(os.Stderr, "[tgsearch] 第 %d 页失败（已拿到 %d 条，先返回）：%v\n", res.pages+1, len(res.hits), res.softErr)
 	}
 	judgeStale(&meta, staleAfterSeconds)
 
@@ -653,13 +592,14 @@ func run(chatRef, query, kind, cursor string, pages, limit, seconds int, outPath
 		"chatTitle": chatTitle,
 		"query":     query,
 		"kind":      kind,
-		"total":     total,
-		"scanned":   scanned,
-		"hasMore":   more,
-		"pages":     done,
-		// nextCursor 原样传给下一次 -cursor 就能接着往下翻（全局是 rate|peer|kind|id）。
-		"nextCursor": nextCursor,
-		"hits":       hits,
+		"total":     res.total,
+		"scanned":   res.scanned,
+		"hasMore":   res.more,
+		"pages":     res.pages,
+		// nextCursor 原样传给下一次 -cursor 就能接着往下翻（全局是 rate|peer|kind|id，
+		// 会话内是 0|chatId|chat|offsetId）；空串表示到底了。
+		"nextCursor": res.next,
+		"hits":       res.hits,
 		"meta":       meta,
 	}
 	body, err := json.MarshalIndent(payload, "", "  ")
@@ -673,7 +613,7 @@ func run(chatRef, query, kind, cursor string, pages, limit, seconds int, outPath
 	if err := writeResult(body, outPath, meta); err != nil {
 		return meta.fail(statusUnknown, fmt.Errorf("写结果失败: %w", err))
 	}
-	fmt.Printf("[tgsearch] %s | 命中 %d 条（%d 页）| %s | -> %s\n", chatTitle, len(hits), done, meta.Status, outPath)
+	fmt.Printf("[tgsearch] %s | 命中 %d 条（%d 页）| %s | -> %s\n", chatTitle, len(res.hits), res.pages, meta.Status, outPath)
 	return nil
 }
 

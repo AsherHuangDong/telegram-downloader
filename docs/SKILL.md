@@ -138,9 +138,33 @@ go test ./internal/download/ ./internal/store/ ./internal/telegram/ ./internal/l
 | `-jobs` | 批量并发 1–5（进程内并发；**不要**并起多个进程抢 bbolt） |
 | `-direct` | `auto`（默认）/ `on` / `off` |
 | `-global` | 不指定会话：在账号能访问的全部会话里搜（`messages.searchGlobal`）。`-chat` 留空或给 `0` 也等价于此 |
+| `-pages` | 翻几页：旧模式默认 1，`-mode resources -action search` 默认 2，上限 10。`>1` 或带 `-cursor` 时不走直连，整条走本地会话库（下载器开着→只读快照） |
+| `-cursor` | 续翻游标，抄上次输出的 `nextCursor`。四段 `rate\|peerId\|peerKind\|offsetId`（全局）或 `0\|chatId\|chat\|offsetId`（会话内），同一个 flag 两模式共用 |
 | `-stale-after` | 会话库最后写入距今超过 N 秒就标 `DATA_STALE`；`0`（默认）不判定。过期不阻断结果，只写在 `meta.status` 里 |
 
 限制：批量模式服务端单次最多 50 条（tgsearch 会自动分片拼接）；结果里 `kind` 原样回填，`media` 是本地筛（服务端只有 photo/document 过滤器）；下载器没开接口时自动回落快照，每次多约 1 秒。**全局搜索**（`-global` / 空 `-chat`）时顶层 `chatId=0`、`chatTitle=全部会话`，`hits[]` 每条都带 `chatId/chatTitle/chatUsername/chatKind`，调用方按会话分桶自己挑；实测全局配 `-kind document` 服务器不给结果（`scanned=0`），跨会话搜一律用默认 `all` 或 `media`。
+
+## 旧模式翻页（2026-12-31）
+
+旧模式（`-global` / `-chat` 单条搜索）的 `-out` 正文多两个字段，**旧字段一个没动**：
+`pages`（这次实际翻了几页）、`nextCursor`（下一页游标，空串 = 到底了）。
+
+```powershell
+# 首批：翻 2 页
+bin\tgsearch.exe -global -q "双生" -kind media -limit 100 -pages 2 -out a.json
+# 续翻：游标抄上一份结果的 nextCursor
+bin\tgsearch.exe -global -q "双生" -kind media -limit 100 -cursor '1798314621|3472522363|channel|3835748' -out b.json
+```
+
+- **只有 `pages<=1 && cursor==""` 才走直连**：下载器进程内的只读接口没有翻页游标，`-pages>1` 或带 `-cursor` 一律走本地会话库（下载器开着就只读快照，`meta.status` 落 `PARTIAL_SUCCESS`，每条请求比直连多约 1 秒）。不带新 flag 时行为与改动前一致：直连、一页。
+- **游标是四段**：全局 `rate|peerId|peerKind|offsetId`（`telegram.FormatSearchCursor`）；会话内 `0|chatId|chat|offsetId`。解析走 `telegram.ParseSearchCursor`，坏串/拿全局游标当会话内游标用都**不报错**，只写 stderr 告警并从最新开始——追更脚本宁可多拿一页，也别因为游标脏而整条失败。
+- **跨页按「会话 + 消息 ID」去重**（`cmd/tgsearch/searchpages.go`）：服务端在页边界会重复吐同一条，实测两批之间只重叠 1 条。
+- **第 1 页失败 → 整单失败；第 2 页起失败 → 只写 stderr、已拿到的照常返回**（`pagedSearch.softErr`）。追更那种「先看第一页，认不出再往下」的用法不能被后续页拖死。
+- **`hasMore` 与 `nextCursor` 自洽**：到底了 `nextCursor` 一定给空串；服务端说还有却没给游标（peer/offset 全 0、oldestId=0）时按「翻不下去了」处理，`hasMore` 置 false 并把游标清空——留着 true 会让调用方拿同一个空游标反复空转。
+- **正文校验里这两个字段是可选**（`internal/evidence/body.go`）：直连路径的正文没有它们，定必填会把所有直连快照判成 `VALIDATION_FAILED`；一旦出现就验类型（`pages` 整数 ≥1、`nextCursor` 字符串）与 `hasMore` 的一致性。
+- **`-out` 是「证据包装」三段**：`# tgsearch-evidence v1` 头 / meta 一段 / payload 一段。调用方**不要** `json.load` 整个文件（会整段解析失败、被当成空结果），跳过 `#` 行后从 payload 那段解析（OMIYRA 侧是 `_tg_read_out()`，别再改回裸 `read_json`）。
+- 实测（`PARTIAL_SUCCESS`，下载器开着走只读快照）：`-global -q 双生 -kind media -limit 100 -pages 2` → 39 条 / scanned 2400 / total 11529 / `nextCursor=1798314621|3472522363|channel|3835748`；带该游标再跑一页 → 50 条，与上批仅重叠 1 条。
+- 单测全在本机假 fetch 上跑（不触网）：`cmd/tgsearch/searchpages_test.go`（去重、软失败、首败、游标往返与拒收、无游标停）、`internal/evidence/body_pages_test.go`（类型与自洽）。
 
 ## 读取元信息与状态码（Session Read Stability v1，2026-12-30）
 
@@ -170,7 +194,7 @@ go test ./internal/download/ ./internal/store/ ./internal/telegram/ ./internal/l
 
 - **状态码只在一处定义**：字符串字面量只在 `internal/evidence/status.go`；`cmd/tgsearch` 用 `evidence.Status*` 别名，`cmd/schemacheck` 调 `StatusCodes()/ReadModes()/MetaRequiredFields()`。**不要再从 markdown 表格里正则抽枚举**——抽不到会静默变成空集合，自查程序照样打印「通过」。
 - **文档表格由代码生成**：改定义后 `go run ./cmd/schemacheck -print-tables` 重新生成表格；`go run ./cmd/schemacheck -check-docs` 逐格比对（不一致 rc=1）。文档改了但没同步代码，会当场失败而不是悄悄失效。
-- **正文要深校验，不只是「JSON 合法」**：`internal/evidence/body.go` 的 `ValidateBody` 逐项验——`chatId/chatTitle/query/kind/total/scanned/hasMore/hits/meta` 的类型与必填、每条 hit 的 `id/text/date/groupedId/album`、album 里每条媒体的类型；整数字段写成字符串或小数一律判错。
+- **正文要深校验，不只是「JSON 合法」**：`internal/evidence/body.go` 的 `ValidateBody` 逐项验——`chatId/chatTitle/query/kind/total/scanned/hasMore/hits/meta` 的类型与必填、每条 hit 的 `id/text/date/groupedId/album`、album 里每条媒体的类型；整数字段写成字符串或小数一律判错。多页合并的 `pages`/`nextCursor` 是**可选**字段（直连正文没有），出现则验类型与 `hasMore` 自洽，见「旧模式翻页」一节。
 - **头区与正文交叉对齐**：正文 `meta.status` 必须等于头区 `status`；成功态 `errorCode` 必须为 `null`，非成功态必须与 `status` 同值。两处不一致判 `VALIDATION_FAILED`，不许「头区写失败、正文写成功」被当成功。
 - **计数口径用 eff 而不是 len(hits)**：相册展开会补出成员（Phase55 的正当行为），先扣掉 `albumExtra = Σ(len(album)-1)`，再判 `total>0 ⇒ eff≤total`、`len(hits)>0 ⇒ scanned>0`、`hasMore ⇒ total==0 或 eff<total`。直接比 `len(hits)` 会把正常相册整组判成矛盾。
 - 深校验不过一律 `VALIDATION_FAILED`，`ReadSnapshot` 绝不会返回 `SUCCESS`。
