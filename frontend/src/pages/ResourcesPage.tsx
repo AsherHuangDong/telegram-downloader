@@ -9,7 +9,7 @@
 //
 // 页面结构：状态条 / 二级 tab（剧集·图片·线索）/ 列表区；点剧名在同页切到详情。
 import {useCallback, useEffect, useMemo, useRef, useState} from "react";
-import {player, resources} from "../api";
+import {dialogs, player, resources} from "../api";
 import type {
     HintItem,
     IndexStatus,
@@ -209,6 +209,29 @@ function usePagedList<T>(
 /** PhotoThumb 是图片网格里的一格：滚到附近才取缩略图，不拉原图。 */
 const photoThumbCache = new Map<string, string>();
 
+// 缩略图并发闸门：一屏几十格同时向 Telegram 要图，会打出一串
+// 「取缩略图超时」，界面就变成一排「点开加载」。这里限成 3 路，
+// 让每一格都有机会成功，慢了也不会一起失败。
+const THUMB_CONCURRENCY = 3;
+let thumbRunning = 0;
+const thumbWaiters: Array<() => void> = [];
+
+async function withThumbSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (thumbRunning >= THUMB_CONCURRENCY) {
+        await new Promise<void>((resolve) => thumbWaiters.push(resolve));
+    }
+    thumbRunning++;
+    try {
+        return await fn();
+    } finally {
+        thumbRunning--;
+        const next = thumbWaiters.shift();
+        if (next) {
+            next();
+        }
+    }
+}
+
 function PhotoThumb({item}: {item: PhotoItem}) {
     const holder = useRef<HTMLDivElement | null>(null);
     const [visible, setVisible] = useState(false);
@@ -247,7 +270,7 @@ function PhotoThumb({item}: {item: PhotoItem}) {
         let alive = true;
         void (async () => {
             try {
-                const url = await player.thumb(item.chatId, item.messageId, 320);
+                const url = await withThumbSlot(() => player.thumb(item.chatId, item.messageId, 320));
                 if (!alive) {
                     return;
                 }
@@ -264,12 +287,41 @@ function PhotoThumb({item}: {item: PhotoItem}) {
         };
     }, [visible, src, failed, item.resourceId, item.chatId, item.messageId]);
 
+    const noSource = item.chatId === 0 || item.messageId === 0;
+
     return (
-        <div className="res-photo-thumb" ref={holder}>
+        <div
+            className={failed || noSource ? "res-photo-thumb is-failed" : "res-photo-thumb"}
+            ref={holder}
+            title={
+                noSource
+                    ? "这条资源没有登记来源消息，取不到缩略图"
+                    : failed
+                      ? "缩略图需要先取得频道访问权限：点开这一格会自动准备，随后就能看原图"
+                      : undefined
+            }
+        >
             {src ? (
-                <img src={src} alt="" loading="lazy" draggable={false} />
+                <img
+                    src={src}
+                    alt=""
+                    loading="lazy"
+                    draggable={false}
+                    onError={() => {
+                        // 后端给的是媒体服务地址；取不到（多半是频道还没预热）就当失败处理，
+                        // 否则浏览器会留一个破图图标，比占位提示更难看也更没信息。
+                        photoThumbCache.delete(item.resourceId);
+                        setSrc("");
+                        setFailed(true);
+                    }}
+                />
             ) : (
-                <span className="res-photo-icon">{failed ? "⚠" : "🖼"}</span>
+                <span className="res-photo-placeholder">
+                    <span className="res-photo-icon">{failed ? "🔒" : noSource ? "∅" : "🖼"}</span>
+                    <span className="res-photo-tip">
+                        {failed ? "点开加载" : noSource ? "无来源" : ""}
+                    </span>
+                </span>
             )}
         </div>
     );
@@ -313,6 +365,10 @@ export function ResourcesPage({
     const [viewerIndex, setViewerIndex] = useState(-1);
     // 展开的线索卡片（key = sourceId:messageId）。
     const [openHints, setOpenHints] = useState<Record<string, boolean>>({});
+    // 已完成频道预热：同一个频道本次会话内不再重复找后端（点第二集不该再等一次）。
+    const warmedChats = useRef<Set<number>>(new Set());
+    // 预热中的提示文案（几百毫秒到几百毫秒级，只在慢网/多频道时可见）。
+    const [warming, setWarming] = useState("");
 
     const listRef = useRef<HTMLDivElement | null>(null);
     // 进详情前把列表滚动位置存下来，返回时放回去（不然一回来就跳到顶部）。
@@ -511,6 +567,84 @@ export function ResourcesPage({
         []
     );
 
+    /**
+     * ensurePeers 保证这几个频道在本次会话里「访问权限已就绪」。
+     *
+     * 采集来的频道从来没在会话列表里打开过，客户端 peer 缓存里没有 access_hash，
+     * 直接播就是「无法定位会话」，直接下就是任务一建就失败（会话 ID 不能为空）。
+     * 所以在动作之前显式预热一次：同一个频道只请求一遍（warmedChats），
+     * 拿不到凭证就把原因说清并中止动作——而不是让用户看着任务建了又秒失败。
+     */
+    const ensurePeers = useCallback(
+        async (chatIds: number[], what: string): Promise<boolean> => {
+            const todo = Array.from(
+                new Set(chatIds.filter((id) => id !== 0 && !warmedChats.current.has(id)))
+            );
+            if (todo.length === 0) {
+                return true;
+            }
+            setWarming(`正在准备「${what}」的频道访问…`);
+            try {
+                const got = await resources.preparePeers(todo);
+                (got.readyIds ?? []).forEach((id) => warmedChats.current.add(id));
+                if (got.ready >= todo.length) {
+                    return true;
+                }
+                const why = got.notes?.length
+                    ? got.notes.join("；")
+                    : "索引库里没有这些频道的访问凭证";
+                setActionErr(
+                    `「${what}」打不开：${why}。先在 Telegram 里加入该频道（或在会话里打开一次），再回来重试。`
+                );
+                return false;
+            } catch (err) {
+                setActionErr(errorMessage(err));
+                return false;
+            } finally {
+                setWarming("");
+            }
+        },
+        []
+    );
+
+    /** openInViewer 先确保频道可访问，再打开浮层（否则浮层里只会是错误页）。 */
+    const openInViewer = useCallback(
+        async (index: number, chatId: number, name: string) => {
+            setActionErr("");
+            if (!(await ensurePeers([chatId], name || "媒体"))) {
+                return;
+            }
+            setViewerIndex(index);
+        },
+        [ensurePeers]
+    );
+
+    // 线索链接的「已复制」反馈（key = 链接本身）。
+    const [copiedLink, setCopiedLink] = useState("");
+
+    /** copyLink 复制文本并给 1.5 秒反馈（线索卡的正文和链接共用一套反馈）。 */
+    const copyLink = async (text: string, feedbackKey = text) => {
+        try {
+            await navigator.clipboard.writeText(text);
+            setCopiedLink(feedbackKey);
+            window.setTimeout(
+                () => setCopiedLink((cur) => (cur === feedbackKey ? "" : cur)),
+                1500
+            );
+        } catch {
+            setNotice("复制失败：系统剪贴板不可用");
+        }
+    };
+
+    /** openLink 用系统默认浏览器打开链接（应用内 webview 里 target=_blank 打不开）。 */
+    const openLink = async (link: string) => {
+        try {
+            await dialogs.openUrl(link);
+        } catch (err) {
+            setNotice(errorMessage(err));
+        }
+    };
+
     const enqueue = useCallback(
         async (items: ItemSpec[]) => {
             if (items.length === 0) {
@@ -521,6 +655,11 @@ export function ResourcesPage({
                 return;
             }
             setActionErr("");
+            // 所有下载入口（下载本集 / 批量 / 浮层里下载）都经过这里，预热只做一遍。
+            const what = items.length === 1 ? items[0].originalName : `${items.length} 个文件`;
+            if (!(await ensurePeers(items.map((i) => i.chatId), what))) {
+                return;
+            }
             try {
                 await onStartDownload(defaultDir, items);
                 setNotice(`已入队 ${items.length} 个文件`);
@@ -528,7 +667,7 @@ export function ResourcesPage({
                 setActionErr(errorMessage(err));
             }
         },
-        [defaultDir, onStartDownload]
+        [defaultDir, onStartDownload, ensurePeers]
     );
 
     const migrate = async () => {
@@ -708,6 +847,7 @@ export function ResourcesPage({
                 </div>
             )}
 
+            {warming && <div className="alert alert-info">{warming}</div>}
             {notice && <div className="alert alert-info">{notice}</div>}
             {actionErr && <ErrorAlert text={actionErr} onClose={() => setActionErr("")} />}
 
@@ -897,7 +1037,9 @@ export function ResourcesPage({
                                             className="btn btn-ghost btn-xs"
                                             disabled={!canPlay}
                                             title={canPlay ? "在浮层里播放（不用先下载）" : "库里没有这条消息的来源，无法播放"}
-                                            onClick={() => setViewerIndex(idx)}
+                                            onClick={() =>
+                                                void openInViewer(idx, ep.chatId, ep.name)
+                                            }
                                         >
                                             播放
                                         </button>
@@ -992,7 +1134,7 @@ export function ResourcesPage({
                                     <div
                                         className="res-photo"
                                         key={it.resourceId}
-                                        onClick={() => setViewerIndex(idx)}
+                                        onClick={() => void openInViewer(idx, it.chatId, it.name)}
                                         title={`${it.name} · ${formatSize(it.size)}（点开看原图）`}
                                     >
                                         <PhotoThumb item={it} />
@@ -1047,6 +1189,15 @@ export function ResourcesPage({
                                                     ? ` · ${links.length} 个链接`
                                                     : ""}
                                             </span>
+                                            {/* 没有 URL 的线索（纯 caption）也要能一键复制，
+                                                不能只靠展开后的链接区——那种线索展开后是空的。 */}
+                                            <button
+                                                className="btn btn-ghost btn-xs"
+                                                title="复制这条线索的全文"
+                                                onClick={() => void copyLink(it.text ?? "", key)}
+                                            >
+                                                {copiedLink === key ? "已复制" : "复制"}
+                                            </button>
                                             {canExpand && (
                                                 <button
                                                     className="btn btn-ghost btn-xs"
@@ -1067,12 +1218,21 @@ export function ResourcesPage({
                                         {open && links.length > 0 && (
                                             <div className="res-hint-links">
                                                 {links.map((link) => (
-                                                    <span
-                                                        className="res-hint-link"
-                                                        key={link}
-                                                        title="只读展示，不会自动打开"
-                                                    >
-                                                        {link}
+                                                    <span className="res-hint-link" key={link}>
+                                                        <button
+                                                            className="res-hint-link-text"
+                                                            title="在系统浏览器里打开"
+                                                            onClick={() => void openLink(link)}
+                                                        >
+                                                            {link}
+                                                        </button>
+                                                        <button
+                                                            className="btn btn-ghost btn-xs"
+                                                            title="复制这条链接"
+                                                            onClick={() => void copyLink(link)}
+                                                        >
+                                                            {copiedLink === link ? "已复制" : "复制"}
+                                                        </button>
                                                     </span>
                                                 ))}
                                             </div>

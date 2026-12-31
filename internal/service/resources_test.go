@@ -10,6 +10,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -863,6 +864,226 @@ func TestHintSourceLabelFallback(t *testing.T) {
 	for _, c := range cases {
 		if got := hintSourceLabel(c.title, c.handle, c.id); got != c.want {
 			t.Fatalf("hintSourceLabel(%q,%q,%q)=%q，期望 %q", c.title, c.handle, c.id, got, c.want)
+		}
+	}
+}
+
+// ---- 频道预热与 chat_id 兜底（2026-12-31 真机体验抓到的两个真缺陷） ----
+//
+// 缺陷 1（P0）：采集来的频道从来没在会话列表里打开过，peers 缓存没有 access_hash。
+// 真采集库里 resource_sources.chat_id 有 2320 行为 0，于是点「下载本集」立刻
+// 建任务并失败：「会话 ID 不能为空」。
+//
+// 缺陷 2：即便 chat_id 有值，没有 access_hash，resolvePeer 只能拿 AccessHash 0
+// 去问服务端，被拒成「无法定位会话 -100…（not_found）」。
+//
+// 修法：查询层用 source_channels.chat_id 兜底；点播放/下载前用
+// source_channels.access_hash 预热 peers 缓存。下面四条测试钉住这两条修法。
+
+// fakeImporter 记录预热调用，按需返回错误（不连 Telegram）。
+type fakeImporter struct {
+	calls    [][2]int64
+	err      error
+	warm     map[int64]bool
+	warmErr  error
+	warmArgs []int64
+}
+
+func (f *fakeImporter) ImportChannelPeer(_ context.Context, channelID, accessHash int64) error {
+	f.calls = append(f.calls, [2]int64{channelID, accessHash})
+	return f.err
+}
+
+func (f *fakeImporter) WarmChannels(_ context.Context, chatIDs []int64,
+	_ map[int64]string) (map[int64]bool, error) {
+	f.warmArgs = chatIDs
+	return f.warm, f.warmErr
+}
+
+// errFakePeer 是测试用的预热失败错误。
+var errFakePeer = errors.New("假失败：频道已失效")
+
+// TestSeriesChatIDFallsBackToSourceChannel：resource_sources.chat_id 全为 0 时，
+// GetSeries / ListPhotos 必须回落到 source_channels.chat_id，而不是把 0 交给前端。
+func TestSeriesChatIDFallsBackToSourceChannel(t *testing.T) {
+	f := newFixture(t)
+	// 复现真库形态：资源侧的 chat_id 是 0，只有来源侧有真值。
+	f.exec(t, `UPDATE resource_sources SET chat_id = 0`)
+
+	svc := f.service(t)
+	detail, fail := svc.GetSeries(f.series["疯狂的办公室"])
+	if fail != nil {
+		t.Fatalf("GetSeries 失败: %+v", fail)
+	}
+	if len(detail.Episodes) == 0 {
+		t.Fatal("没有取到剧集")
+	}
+	for _, ep := range detail.Episodes {
+		if ep.ChatID != -1001 {
+			t.Fatalf("第 %d 集的 chatId=%d，期望从 source_channels 兜底成 -1001",
+				ep.Episode, ep.ChatID)
+		}
+	}
+
+	photos, pfail := svc.ListPhotos(PhotoFilter{})
+	if pfail != nil {
+		t.Fatalf("ListPhotos 失败: %+v", pfail)
+	}
+	if len(photos.Items) == 0 {
+		t.Fatal("没有取到图片")
+	}
+	for _, it := range photos.Items {
+		if it.ChatID != -1001 {
+			t.Fatalf("图片 %s 的 chatId=%d，期望 -1001", it.Name, it.ChatID)
+		}
+	}
+}
+
+// TestPreparePeersUsesAccessHashFromIndex：库里有 access_hash 时必须原样交给
+// importer，并且同一个频道只调用一次（多个资源指向同一频道）。
+func TestPreparePeersUsesAccessHashFromIndex(t *testing.T) {
+	f := newFixture(t)
+	f.exec(t, `UPDATE source_channels SET access_hash = -5555 WHERE id = 'src1'`)
+
+	imp := &fakeImporter{}
+	svc := NewResourcesService(f.dir, imp)
+	svc.busyTimeoutMS = 300
+	t.Cleanup(func() { _ = svc.Close() })
+
+	got, fail := svc.PreparePeers([]int64{-1001, -1001, 0})
+	if fail != nil {
+		t.Fatalf("PreparePeers 失败: %+v", fail)
+	}
+	if got.Ready != 1 || got.Missing != 0 || got.Failed != 0 {
+		t.Fatalf("结果 %+v，期望 ready=1 missing=0 failed=0", got)
+	}
+	if len(imp.calls) != 1 {
+		t.Fatalf("importer 被调用 %d 次，期望 1 次（同一频道去重）", len(imp.calls))
+	}
+	if len(got.ReadyIds) != 1 || got.ReadyIds[0] != -1001 {
+		t.Fatalf("ReadyIds=%v，期望 [-1001]（前端靠它记「已就绪」）", got.ReadyIds)
+	}
+	if imp.calls[0] != [2]int64{-1001, -5555} {
+		t.Fatalf("importer 收到 %v，期望 [-1001 -5555]", imp.calls[0])
+	}
+}
+
+// TestPreparePeersWarmsWhenHashMissing：真采集库里 access_hash 实测全是 0，
+// 这时要转去 WarmChannels（当前账号对话列表 / 公开用户名），不能直接判失败；
+// warm 拿到的频道要算 ready 并带上 ReadyIds。
+func TestPreparePeersWarmsWhenHashMissing(t *testing.T) {
+	f := newFixture(t)
+	f.exec(t, `UPDATE source_channels SET access_hash = 0 WHERE id = 'src1'`)
+
+	imp := &fakeImporter{warm: map[int64]bool{-1001: true}}
+	svc := NewResourcesService(f.dir, imp)
+	svc.busyTimeoutMS = 300
+	t.Cleanup(func() { _ = svc.Close() })
+
+	got, fail := svc.PreparePeers([]int64{-1001})
+	if fail != nil {
+		t.Fatalf("PreparePeers 失败: %+v", fail)
+	}
+	if got.Ready != 1 || got.Failed != 0 {
+		t.Fatalf("结果 %+v，期望 ready=1 failed=0", got)
+	}
+	if len(imp.warmArgs) != 1 || imp.warmArgs[0] != -1001 {
+		t.Fatalf("WarmChannels 收到 %v，期望 [-1001]", imp.warmArgs)
+	}
+	if len(imp.calls) != 0 {
+		t.Fatalf("没有 hash 时不该走 ImportChannelPeer，实际 %d 次", len(imp.calls))
+	}
+	if len(got.ReadyIds) != 1 || got.ReadyIds[0] != -1001 {
+		t.Fatalf("ReadyIds=%v，期望 [-1001]", got.ReadyIds)
+	}
+}
+
+// TestPreparePeersReportsUngettableChannel：两条路都拿不到时要如实说「尚未加入」，
+// 不能假装成功（否则前端直接去播放，然后弹 not_found）。
+func TestPreparePeersReportsUngettableChannel(t *testing.T) {
+	f := newFixture(t)
+	f.exec(t, `UPDATE source_channels SET access_hash = 0 WHERE id = 'src1'`)
+
+	imp := &fakeImporter{warm: map[int64]bool{}}
+	svc := NewResourcesService(f.dir, imp)
+	svc.busyTimeoutMS = 300
+	t.Cleanup(func() { _ = svc.Close() })
+
+	got, fail := svc.PreparePeers([]int64{-1001})
+	if fail != nil {
+		t.Fatalf("PreparePeers 不该整体失败: %+v", fail)
+	}
+	if got.Failed != 1 || got.Ready != 0 {
+		t.Fatalf("结果 %+v，期望 failed=1 ready=0", got)
+	}
+	if len(got.Notes) == 0 || !strings.Contains(got.Notes[0], "尚未加入") {
+		t.Fatalf("说明里要写清「尚未加入」: %v", got.Notes)
+	}
+}
+
+// TestPreparePeersFallsBackToWarmOnImportError：库里带了 hash 但注入失败（多为
+// 频道已失效、hash 过期）时，要转 WarmChannels 再试一次，不能直接判死。
+func TestPreparePeersFallsBackToWarmOnImportError(t *testing.T) {
+	f := newFixture(t)
+	f.exec(t, `UPDATE source_channels SET access_hash = -5555 WHERE id = 'src1'`)
+
+	imp := &fakeImporter{err: errFakePeer, warm: map[int64]bool{-1001: true}}
+	svc := NewResourcesService(f.dir, imp)
+	svc.busyTimeoutMS = 300
+	t.Cleanup(func() { _ = svc.Close() })
+
+	got, fail := svc.PreparePeers([]int64{-1001})
+	if fail != nil {
+		t.Fatalf("PreparePeers 不该整体失败: %+v", fail)
+	}
+	if got.Ready != 1 || got.Failed != 0 {
+		t.Fatalf("结果 %+v，期望 ready=1 failed=0（Import 失败后由 Warm 兜住）", got)
+	}
+	if len(imp.warmArgs) != 1 || imp.warmArgs[0] != -1001 {
+		t.Fatalf("Import 失败后没转 WarmChannels：%v", imp.warmArgs)
+	}
+}
+
+// TestConcurrentStatusAndListShareConnectionPool 守住连接池不能被设成单连接。
+//
+// 真机复现（2026-12-31）：状态条开始读库内 seen_at 之后，页面加载时
+// 「状态条 + 剧集列表」两个请求并发，单连接池把它们排成串行队列，列表取连接
+// 超时，界面直接报「开启只读事务失败：context deadline exceeded」。
+// 这里就在并发下压一遍：只要连接池够用，两边都必须拿到结果。
+func TestConcurrentStatusAndListShareConnectionPool(t *testing.T) {
+	f := newFixture(t)
+	svc := f.service(t)
+
+	// 精确门禁：单连接就是病根，先把这个参数钉住，别让后人再改回 1。
+	db, fail := svc.conn()
+	if fail != nil {
+		t.Fatalf("打开只读连接失败: %+v", fail)
+	}
+	if got := db.Stats().MaxOpenConnections; got < 2 {
+		t.Fatalf("只读连接池只有 %d 个连接：状态条与列表并发时会互相等连接", got)
+	}
+
+	const workers = 8
+	errs := make(chan string, workers*2)
+	for i := 0; i < workers; i++ {
+		go func() {
+			if _, fail := svc.IndexStatus(); fail != nil {
+				errs <- "IndexStatus: " + fail.Message
+				return
+			}
+			errs <- ""
+		}()
+		go func() {
+			if _, fail := svc.ListSeries(SeriesFilter{Limit: 20}); fail != nil {
+				errs <- "ListSeries: " + fail.Message
+				return
+			}
+			errs <- ""
+		}()
+	}
+	for i := 0; i < workers*2; i++ {
+		if msg := <-errs; msg != "" {
+			t.Fatalf("并发查询失败（连接池被串行化）: %s", msg)
 		}
 	}
 }

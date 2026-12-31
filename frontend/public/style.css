@@ -3851,7 +3851,9 @@ body {
     border-radius: var(--radius-sm);
     cursor: pointer;
     display: flex;
-    flex: 1 1 auto;
+    /* 列表是 column flex 容器：这里必须是 0 0 auto。写 1 1 auto 会让每行去抢剩余高度，
+       4 部剧时行距被拉到 100px 以上、单行还垂直居中漂在屏幕中间（2026-12-31 真机实测）。 */
+    flex: 0 0 auto;
     gap: 10px;
     min-width: 0;
     padding: 8px 10px;
@@ -3995,10 +3997,28 @@ body {
     color: var(--text-dim);
     font-size: 11px;
     padding: 1px 7px;
+    /* 非当前态整体退到背景：四态同屏时「现在到底是哪个状态」要一眼看出来，
+       只加一层极淡背景（旧做法）在真机上几乎分不出。 */
+    opacity: 0.5;
+    transition: opacity 0.12s ease;
 }
 
 .res-state.is-on {
     border-color: transparent;
+    font-weight: 600;
+    opacity: 1;
+}
+
+/* 当前态前置一个实心圆点：色觉弱的人也能靠形状分出当前态。 */
+.res-state.is-on::before {
+    background: currentColor;
+    border-radius: 50%;
+    content: "";
+    display: inline-block;
+    height: 5px;
+    margin-right: 4px;
+    vertical-align: 1px;
+    width: 5px;
 }
 
 .res-state-none.is-on {
@@ -4062,9 +4082,33 @@ body {
     width: 100%;
 }
 
+/* 取不到缩略图（无来源 / 需要频道访问权限）时的占位：不要留一个纯黑块，
+   黑块在真机上看起来像「图坏了」，而要说明「点开加载」。 */
+.res-photo-thumb.is-failed {
+    background: repeating-linear-gradient(
+        135deg,
+        var(--bg-input),
+        var(--bg-input) 6px,
+        var(--bg-hover) 6px,
+        var(--bg-hover) 12px
+    );
+}
+
+.res-photo-placeholder {
+    align-items: center;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.res-photo-tip {
+    color: var(--text-dim);
+    font-size: 10px;
+}
+
 .res-photo-icon {
     color: var(--text-dim);
-    font-size: 20px;
+    font-size: 18px;
 }
 
 .res-photo-name {
@@ -4125,10 +4169,31 @@ body {
 }
 
 .res-hint-link {
+    align-items: center;
     color: var(--text-dim);
+    display: flex;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 11px;
+    gap: 6px;
     overflow-wrap: anywhere;
+}
+
+/* 链接本体做成按钮而不是 <a>：Wails webview 里 target=_blank 打不开，
+   点击要交给系统浏览器（DialogService.OpenURL）。 */
+.res-hint-link-text {
+    background: none;
+    border: 0;
+    color: var(--accent);
+    cursor: pointer;
+    flex: 1;
+    font: inherit;
+    padding: 0;
+    text-align: left;
+    word-break: break-all;
+}
+
+.res-hint-link-text:hover {
+    text-decoration: underline;
 }
 
 /* ---------- 错误态动作区 ---------- */

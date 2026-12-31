@@ -136,7 +136,11 @@ func main() { // 集中加载配置，启动即校验，失败快速退出。
 
 	// 资源发现页（D2）：只读查询 search_index.db。这里只传数据目录，
 	// 真正打开发生在第一次查询时——启动阶段绝不碰（更不能创建）那个库。
-	resourcesService := service.NewResourcesService(cfg.DataDir)
+	//
+	// 第二个参数是「按 access_hash 预热频道 peer」的实现：采集来的频道从没
+	// 在会话列表里打开过，peers 缓存没有 access_hash，直接播放/下载会被
+	// 服务端拒（「无法定位会话」）。预热在用户点播放/下载时由前端显式触发。
+	resourcesService := service.NewResourcesService(cfg.DataDir, tgClient)
 	defer func() { _ = resourcesService.Close() }()
 
 	app := application.New(application.Options{

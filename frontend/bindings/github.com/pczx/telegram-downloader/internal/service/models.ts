@@ -468,6 +468,36 @@ export interface MigrationInfo {
 }
 
 /**
+ * PeerPrep 是 PreparePeers 的结果，前端只用来决定「能不能直接播放/下载」。
+ */
+export interface PeerPrep {
+    /**
+     * Ready 是已预热（或本来就缓存着）的频道数。
+     */
+    "ready": number;
+
+    /**
+     * ReadyIds 是预热成功的频道 ID，前端按它把这几个频道记成「本次会话已就绪」。
+     */
+    "readyIds": number[] | null;
+
+    /**
+     * Missing 是索引库里找不到 access_hash 的频道数。
+     */
+    "missing": number;
+
+    /**
+     * Failed 是预热失败的频道数（多为未登录、频道已失效）。
+     */
+    "failed": number;
+
+    /**
+     * Notes 是给人看的原因，最多 3 条。
+     */
+    "notes": string[] | null;
+}
+
+/**
  * PhotoFilter 是 ListPhotos 的入参。
  */
 export interface PhotoFilter {

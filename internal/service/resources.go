@@ -80,12 +80,20 @@ type ResourcesService struct {
 	mu  sync.Mutex
 	db  *sql.DB
 	dsn string
+
+	// peer 是「按 access_hash 预热频道」的实现（telegram.Client）。
+	// 为 nil 时不预热：Play/Preview 会在 resolvePeer 处报「无法定位会话」。
+	peer peerImporter
 }
 
 // NewResourcesService 创建资源发现查询服务。dataDir 为空时按 TD_GUI_DATA_DIR →
 // %APPDATA%\TelegramDownloader 兜底解析（**只读，不 mkdir**）。
-func NewResourcesService(dataDir string) *ResourcesService {
-	return &ResourcesService{dataDir: dataDir, busyTimeoutMS: 5000}
+func NewResourcesService(dataDir string, peer ...peerImporter) *ResourcesService {
+	s := &ResourcesService{dataDir: dataDir, busyTimeoutMS: 5000}
+	if len(peer) > 0 {
+		s.peer = peer[0]
+	}
+	return s
 }
 
 // Close 关闭长驻连接；没打开过时是空操作。
@@ -139,8 +147,13 @@ func (s *ResourcesService) conn() (*sql.DB, *ErrorPayload) {
 	if err != nil {
 		return nil, ptr(classifyOpenErr(err))
 	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
+	// 只读连接池不该只有 1 个连接：状态条、列表、详情是三个独立请求，页面加载时
+	// 会并发打到服务上。单连接会把它们排成一条串行队列，一旦某个请求稍慢，
+	// 其余请求就在 sql.DB 的取连接阶段等超时，界面报
+	// 「开启只读事务失败：context deadline exceeded」（2026-12-31 真机复现）。
+	// mode=ro + query_only 是每连接生效的，多连接不会破坏只读约束。
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
 
 	ctx, cancel := context.WithTimeout(context.Background(), defaultQueryTimeout)
 	defer cancel()
@@ -546,8 +559,13 @@ SELECT s.id, s.title, s.norm_title, s.season, s.resource_count, s.episode_count,
 SELECT sr.episode_number, sr.guessed, sr.episode_source, sr.release_batch_id,
        r.id, r.title, r.size, r.mime, r.kind, r.download_status,
        COALESCE((SELECT rs.chat_id FROM resource_sources rs
-                  WHERE rs.resource_id = r.id AND rs.alive = 1
-                  ORDER BY rs.message_id ASC LIMIT 1), 0),
+                  WHERE rs.resource_id = r.id AND rs.alive = 1 AND rs.chat_id <> 0
+                  ORDER BY rs.message_id ASC LIMIT 1),
+                (SELECT sc.chat_id FROM resource_sources rs
+                   JOIN source_channels sc ON sc.id = rs.source_id
+                  WHERE rs.resource_id = r.id AND rs.alive = 1 AND sc.chat_id <> 0
+                  ORDER BY rs.message_id ASC LIMIT 1),
+                0),
        COALESCE((SELECT rs.message_id FROM resource_sources rs
                   WHERE rs.resource_id = r.id AND rs.alive = 1
                   ORDER BY rs.message_id ASC LIMIT 1), 0),
@@ -670,8 +688,13 @@ func (s *ResourcesService) ListPhotos(filter PhotoFilter) (PhotoPage, *ErrorPayl
 
 	q := `SELECT r.id, r.title, r.size, r.mime,
        COALESCE((SELECT rs.chat_id FROM resource_sources rs
-                  WHERE rs.resource_id = r.id AND rs.alive = 1
-                  ORDER BY rs.message_id ASC LIMIT 1), 0),
+                  WHERE rs.resource_id = r.id AND rs.alive = 1 AND rs.chat_id <> 0
+                  ORDER BY rs.message_id ASC LIMIT 1),
+                (SELECT sc.chat_id FROM resource_sources rs
+                   JOIN source_channels sc ON sc.id = rs.source_id
+                  WHERE rs.resource_id = r.id AND rs.alive = 1 AND sc.chat_id <> 0
+                  ORDER BY rs.message_id ASC LIMIT 1),
+                0),
        COALESCE((SELECT rs.message_id FROM resource_sources rs
                   WHERE rs.resource_id = r.id AND rs.alive = 1
                   ORDER BY rs.message_id ASC LIMIT 1), 0),
@@ -1062,7 +1085,7 @@ SELECT (SELECT COUNT(*) FROM discovered_resources),
 		return st, ptr(classifyQueryErr(err))
 	}
 
-	if mtime, ok := s.latestWriteTime(); ok {
+	if mtime, ok := s.latestWriteTime(ctx, tx); ok {
 		st.LastCommitAt = mtime.UTC().Format(time.RFC3339)
 	}
 	st.OK = true
@@ -1143,11 +1166,32 @@ type MigrationInfo struct {
 	AlreadyCurrent bool   `json:"alreadyCurrent"`
 }
 
-// latestWriteTime 取库文件与 -wal 里较新的修改时间。
+// latestWriteTime 取「这批数据是什么时候采进来的」。
 //
-// WAL 模式下主库文件的 mtime 可能长时间不动（数据都在 -wal 里），只看主文件会把
-// 「正在写的库」误判成静止，因此两个都看。
-func (s *ResourcesService) latestWriteTime() (time.Time, bool) {
+// 优先读库内时间（resource_sources.seen_at 的最近一条），只有在库里没有任何
+// 采集记录时才退回文件 mtime。原因是 mtime 跟数据无关：复制、备份、解压一个
+// 几天前的库都会让 mtime 变成"刚刚"，界面就会把旧数据显示成「刚写过」，而用户
+// 正是靠这行判断自己的采集是不是还在跑。
+//
+// 查询走调用方已经打开的只读事务（IndexStatus 的 tx）：既不额外占一个连接，
+// 也不会和时间戳来自不同快照的计数对不上。
+func (s *ResourcesService) latestWriteTime(ctx context.Context, tx *sql.Tx) (time.Time, bool) {
+	if tx != nil {
+		for _, q := range []string{
+			`SELECT COALESCE(MAX(seen_at),'') FROM resource_sources`,
+			`SELECT COALESCE(MAX(last_seen_at),'') FROM series`,
+		} {
+			var raw string
+			if err := tx.QueryRowContext(ctx, q).Scan(&raw); err != nil || raw == "" {
+				continue
+			}
+			// 库里统一存 UTC 的 RFC3339；解析失败就换下一条来源，绝不猜。
+			if t, err := time.Parse(time.RFC3339, raw); err == nil {
+				return t.UTC(), true
+			}
+		}
+	}
+
 	var latest time.Time
 	ok := false
 	for _, p := range []string{s.IndexPath(), s.IndexPath() + "-wal"} {
@@ -1200,4 +1244,130 @@ func classifyQueryErr(err error) ErrorPayload {
 		return Failuref(CodeIndexBusy, "索引库正被占用，稍后重试（"+err.Error()+"）")
 	}
 	return Failuref(CodeIndexFailed, "读索引库失败："+err.Error())
+}
+
+// peerImporter 是「让频道变成可访问」的最小接口，由 telegram.Client 实现。
+//
+// 两条路并存：
+//   - ImportChannelPeer：索引库里已有 access_hash 时直接注入（快，零网络）；
+//   - WarmChannels：真采集库的 access_hash 实测全是 0，只能靠「当前账号的对话列表
+//     + 公开用户名」把实体灌进 peer 缓存（一次 RPC）。
+//
+// 用接口而不是直接依赖 telegram 包：这里只读查询层，测试传假实现即可覆盖分支。
+type peerImporter interface {
+	ImportChannelPeer(ctx context.Context, channelID, accessHash int64) error
+	WarmChannels(ctx context.Context, chatIDs []int64, usernames map[int64]string) (map[int64]bool, error)
+}
+
+// PeerPrep 是 PreparePeers 的结果，前端只用来决定「能不能直接播放/下载」。
+type PeerPrep struct {
+	// Ready 是已预热（或本来就缓存着）的频道数。
+	Ready int `json:"ready"`
+	// ReadyIds 是预热成功的频道 ID，前端按它把这几个频道记成「本次会话已就绪」。
+	ReadyIds []int64 `json:"readyIds"`
+	// Missing 是索引库里找不到 access_hash 的频道数。
+	Missing int `json:"missing"`
+	// Failed 是预热失败的频道数（多为未登录、频道已失效）。
+	Failed int `json:"failed"`
+	// Notes 是给人看的原因，最多 3 条。
+	Notes []string `json:"notes"`
+}
+
+// preparePeerTimeout 是一次预热调用的总时限；通常只有 1~3 个频道。
+const preparePeerTimeout = 20 * time.Second
+
+// PreparePeers 为「采集来的频道」预热 peer 缓存。
+//
+// 为什么必须在前端点播放/下载之前调用：这些频道从未在会话列表里打开过，
+// peers 缓存里没有 access_hash，resolvePeer 只能拿 AccessHash 0 去问服务端，
+// 被拒后表现为「无法定位会话（not_found）」或任务一建就失败。
+//
+// 这里只读库取 (chat_id, access_hash)，交给 telegram.Client 写进 peers 缓存
+// （bbolt，与登录态同一份；写一次之后重启也有效）。
+func (s *ResourcesService) PreparePeers(chatIDs []int64) (PeerPrep, *ErrorPayload) {
+	ids := make([]int64, 0, len(chatIDs))
+	seen := make(map[int64]bool, len(chatIDs))
+	for _, id := range chatIDs {
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return PeerPrep{Notes: []string{"这条资源没有来源频道，无法直接播放或下载"}}, nil
+	}
+	if s.peer == nil {
+		return PeerPrep{}, ptr(Failuref(apperr.CodeNotLoggedIn, "尚未连接到 Telegram，无法预热频道"))
+	}
+
+	db, perr := s.conn()
+	if perr != nil {
+		return PeerPrep{}, perr
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), preparePeerTimeout)
+	defer cancel()
+
+	var out PeerPrep
+	// pending 是「库里没有 access_hash」的频道，交给 WarmChannels 用对话列表/用户名去换。
+	pending := make([]int64, 0, len(ids))
+	usernames := make(map[int64]string, len(ids))
+
+	for _, id := range ids {
+		var hash int64
+		var username string
+		err := db.QueryRowContext(ctx, `
+SELECT COALESCE(access_hash, 0), COALESCE(username, '') FROM source_channels
+ WHERE chat_id = ?
+ ORDER BY updated_at DESC LIMIT 1`, id).Scan(&hash, &username)
+		if errors.Is(err, sql.ErrNoRows) {
+			out.Missing++
+			out.Notes = appendPeerNote(out.Notes,
+				"频道 "+strconv.FormatInt(id, 10)+" 不在索引库的来源里（可能是旧采集留下的行）")
+			continue
+		}
+		if err != nil {
+			return PeerPrep{}, ptr(classifyQueryErr(err))
+		}
+		if username != "" {
+			usernames[id] = username
+		}
+		if hash != 0 {
+			if err := s.peer.ImportChannelPeer(ctx, id, hash); err == nil {
+				out.Ready++
+				out.ReadyIds = append(out.ReadyIds, id)
+				continue
+			}
+		}
+		pending = append(pending, id)
+	}
+
+	if len(pending) > 0 {
+		ready, err := s.peer.WarmChannels(ctx, pending, usernames)
+		if err != nil {
+			out.Failed += len(pending)
+			out.Notes = appendPeerNote(out.Notes, apperr.MessageOf(err))
+			return out, nil
+		}
+		for _, id := range pending {
+			if ready[id] {
+				out.Ready++
+				out.ReadyIds = append(out.ReadyIds, id)
+				continue
+			}
+			out.Failed++
+			out.Notes = appendPeerNote(out.Notes,
+				"频道 "+strconv.FormatInt(id, 10)+" 尚未加入当前账号（也没有公开用户名），打不开")
+		}
+	}
+	return out, nil
+}
+
+// appendPeerNote 最多保留 3 条说明，避免一次把一堆失败原因全砸到界面上。
+func appendPeerNote(notes []string, note string) []string {
+	if len(notes) >= 3 {
+		return notes
+	}
+	return append(notes, note)
 }

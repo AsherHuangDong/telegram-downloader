@@ -633,6 +633,16 @@ export const resources = {
     /** migrate 显式升级索引库结构（会先备份；前端必须二次确认）。 */
     migrate: async (): Promise<serviceModels.IndexStatus> =>
         unwrap(await ResourcesService.Migrate(), "升级索引失败"),
+    /**
+     * preparePeers 给「采集来的频道」预热 peer 缓存，返回哪些能播、哪些不能。
+     *
+     * 为什么播放/下载前必须先调它：这些频道从来没在会话列表里打开过，
+     * 客户端的 peer 缓存里没有 access_hash，直接播就是「无法定位会话」，
+     * 直接下载就是任务一建就失败（会话 ID 不能为空）。后端会用索引库里的
+     * access_hash 把 peer 写进缓存，写一次之后重启也有效。
+     */
+    preparePeers: async (chatIds: number[]): Promise<serviceModels.PeerPrep> =>
+        unwrap(await ResourcesService.PreparePeers(chatIds), "预热频道失败"),
 };
 
 // ---- 本地 HTTP 服务（tdl --serve） ----

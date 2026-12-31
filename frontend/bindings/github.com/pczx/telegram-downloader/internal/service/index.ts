@@ -58,6 +58,7 @@ export type {
     LocalAPIHook,
     MessageExportRequest,
     MigrationInfo,
+    PeerPrep,
     PhotoFilter,
     PhotoItem,
     PhotoPage,

@@ -304,7 +304,7 @@ func resolvePeer(ctx context.Context, manager *peers.Manager, chatID int64) (tg.
 	if p, err := manager.ResolveChatID(ctx, chatID); err == nil {
 		return p.InputPeer(), nil
 	}
-	if p, err := manager.ResolveChannelID(ctx, chatID); err == nil {
+	if p, err := resolveChannelByID(ctx, manager, chatID); err == nil {
 		return p.InputPeer(), nil
 	}
 
@@ -319,7 +319,7 @@ func resolvePeer(ctx context.Context, manager *peers.Manager, chatID int64) (tg.
 	}
 
 	channels, err := api.ChannelsGetChannels(ctx, []tg.InputChannelClass{
-		&tg.InputChannel{ChannelID: chatID, AccessHash: 0},
+		&tg.InputChannel{ChannelID: ChannelRawID(chatID), AccessHash: 0},
 	})
 	if err == nil {
 		if ch, ok := channels.(*tg.MessagesChats); ok {

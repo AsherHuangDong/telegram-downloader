@@ -698,7 +698,7 @@ func chatUsernameOf(ctx context.Context, manager *peers.Manager, chatID int64) s
 			return name
 		}
 	}
-	if channel, err := manager.ResolveChannelID(ctx, chatID); err == nil {
+	if channel, err := resolveChannelByID(ctx, manager, chatID); err == nil {
 		if name, ok := channel.Username(); ok && name != "" {
 			return name
 		}
@@ -735,7 +735,7 @@ func (c chatUsernameCache) get(ctx context.Context, manager *peers.Manager, chat
 			}
 		}
 	case "channel":
-		if ch, err := manager.ResolveChannelID(ctx, chatID); err == nil {
+		if ch, err := resolveChannelByID(ctx, manager, chatID); err == nil {
 			if n, ok := ch.Username(); ok {
 				name = n
 			}

@@ -93,3 +93,17 @@ export function ListSeries(filter: $models.SeriesFilter): $CancellablePromise<[$
 export function Migrate(): $CancellablePromise<[$models.IndexStatus, $models.ErrorPayload | null]> {
     return $Call.ByID(1595906010);
 }
+
+/**
+ * PreparePeers 为「采集来的频道」预热 peer 缓存。
+ * 
+ * 为什么必须在前端点播放/下载之前调用：这些频道从未在会话列表里打开过，
+ * peers 缓存里没有 access_hash，resolvePeer 只能拿 AccessHash 0 去问服务端，
+ * 被拒后表现为「无法定位会话（not_found）」或任务一建就失败。
+ * 
+ * 这里只读库取 (chat_id, access_hash)，交给 telegram.Client 写进 peers 缓存
+ * （bbolt，与登录态同一份；写一次之后重启也有效）。
+ */
+export function PreparePeers(chatIDs: number[] | null): $CancellablePromise<[$models.PeerPrep, $models.ErrorPayload | null]> {
+    return $Call.ByID(3824073149, chatIDs);
+}
