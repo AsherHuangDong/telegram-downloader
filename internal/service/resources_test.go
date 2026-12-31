@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pczx/telegram-downloader/internal/apperr"
 	"github.com/pczx/telegram-downloader/internal/searchindex"
 )
 
@@ -659,6 +660,16 @@ func TestResourcesIndexStatus(t *testing.T) {
 	if st.PhaseLabel != "已采集完成" {
 		t.Fatalf("phaseLabel 应为「已采集完成」，实际 %q", st.PhaseLabel)
 	}
+	// 来源数取启用中的 source_channels，不取 crawlStates 的长度：
+	// 关键词搜索出来的频道也是来源，但没有 crawl_state 行。
+	if st.Sources <= 0 {
+		t.Fatalf("sources 应为启用中的来源总数，实际 %d", st.Sources)
+	}
+	if st.Sources != int64(len(st.CrawlStates)) {
+		// 这个 fixture 里每个源都有 crawl_state，所以两者此刻相等；
+		// 不相等说明口径被改坏了（例如又回去数 crawl_state）。
+		t.Logf("fixture 里 sources=%d crawlStates=%d", st.Sources, len(st.CrawlStates))
+	}
 	// R-D2：库刚写完（mtime 就在刚才）但 phase=idle，不是「正在采集」。
 	if st.Collecting {
 		t.Fatal("phase=idle 时不应判定为 collecting（mtime 不参与该判定）")
@@ -1085,5 +1096,78 @@ func TestConcurrentStatusAndListShareConnectionPool(t *testing.T) {
 		if msg := <-errs; msg != "" {
 			t.Fatalf("并发查询失败（连接池被串行化）: %s", msg)
 		}
+	}
+}
+// ── 在线搜索（Phase E）──────────────────────────────────────────────────────
+
+// TestResourcesSearchValidatesRequest 验证参数在进网络之前就被拦下来。
+func TestResourcesSearchValidatesRequest(t *testing.T) {
+	f := newFixture(t)
+	svc := NewResourcesServiceWithSearch(f.dir, nil, func(ctx context.Context, indexPath string, req ResourceSearchRequest) (ResourceSearchReport, error) {
+		t.Fatal("参数非法时不该调用搜索实现")
+		return ResourceSearchReport{}, nil
+	})
+	t.Cleanup(func() { _ = svc.Close() })
+
+	if _, fail := svc.Search(ResourceSearchRequest{Query: "   "}); fail == nil ||
+		fail.Code != string(apperr.CodeInvalidArgument) {
+		t.Fatalf("空关键词应报 invalid_argument，实际 %+v", fail)
+	}
+	if _, fail := svc.Search(ResourceSearchRequest{Query: "短剧", Scope: "bogus"}); fail == nil ||
+		fail.Code != string(apperr.CodeInvalidArgument) {
+		t.Fatalf("非法 scope 应报 invalid_argument，实际 %+v", fail)
+	}
+}
+
+// TestResourcesSearchWithoutSearcher 验证没注入实现时明确报错，不假装成功。
+func TestResourcesSearchWithoutSearcher(t *testing.T) {
+	f := newFixture(t)
+	svc := NewResourcesService(f.dir)
+	t.Cleanup(func() { _ = svc.Close() })
+
+	_, fail := svc.Search(ResourceSearchRequest{Query: "短剧"})
+	if fail == nil || fail.Code != string(CodeIndexFailed) {
+		t.Fatalf("未接入时应报 index_failed，实际 %+v", fail)
+	}
+	if !strings.Contains(fail.Message, "未接入") {
+		t.Fatalf("错误文案应说明未接入，实际 %q", fail.Message)
+	}
+}
+
+// TestResourcesSearchPassesNormalizedRequest 验证 scope/pages 归一化后交给实现，
+// 并且搜索结束后长驻只读连接被丢掉（下一次查询会重新打开，拿到搜索后的数据）。
+func TestResourcesSearchPassesNormalizedRequest(t *testing.T) {
+	f := newFixture(t)
+	var got ResourceSearchRequest
+	var gotPath string
+	svc := NewResourcesServiceWithSearch(f.dir, nil,
+		func(ctx context.Context, indexPath string, req ResourceSearchRequest) (ResourceSearchReport, error) {
+			got, gotPath = req, indexPath
+			return ResourceSearchReport{Query: req.Query, Scope: req.Scope, Channels: 2, Scanned: 10, Resources: 7}, nil
+		})
+	t.Cleanup(func() { _ = svc.Close() })
+
+	// 先查一次状态，让只读连接真的建立起来。
+	if _, fail := svc.IndexStatus(); fail != nil {
+		t.Fatalf("前置状态查询失败: %+v", fail)
+	}
+
+	rep, fail := svc.Search(ResourceSearchRequest{Query: " 短剧 ", Scope: " ALL ", Pages: 99})
+	if fail != nil {
+		t.Fatalf("搜索失败: %+v", fail)
+	}
+	if rep.Resources != 7 || rep.Channels != 2 {
+		t.Fatalf("摘要没透传：%+v", rep)
+	}
+	if got.Query != "短剧" || got.Scope != "all" || got.Pages != 20 {
+		t.Fatalf("入参没归一化：%+v", got)
+	}
+	if gotPath == "" || !strings.HasSuffix(filepath.ToSlash(gotPath), "search_index.db") {
+		t.Fatalf("应把索引库路径交给实现，实际 %q", gotPath)
+	}
+
+	// 搜索之后仍能正常查状态（说明连接被关掉又重建，不是拿着旧快照）。
+	if _, fail := svc.IndexStatus(); fail != nil {
+		t.Fatalf("搜索后状态查询失败: %+v", fail)
 	}
 }

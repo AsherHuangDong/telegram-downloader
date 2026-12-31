@@ -107,3 +107,13 @@ export function Migrate(): $CancellablePromise<[$models.IndexStatus, $models.Err
 export function PreparePeers(chatIDs: number[] | null): $CancellablePromise<[$models.PeerPrep, $models.ErrorPayload | null]> {
     return $Call.ByID(3824073149, chatIDs);
 }
+
+/**
+ * Search 跑一次「在线搜索」：请求真发到 Telegram，结果写进索引库，返回摘要。
+ * 
+ * 搜完会关掉长驻只读连接，让下一次 status/series 查询重新打开，避免界面拿着
+ * 搜索前的快照继续显示旧数字。
+ */
+export function Search(req: $models.ResourceSearchRequest): $CancellablePromise<[$models.ResourceSearchReport, $models.ErrorPayload | null]> {
+    return $Call.ByID(2071138661, req);
+}

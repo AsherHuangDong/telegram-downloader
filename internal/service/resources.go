@@ -84,6 +84,10 @@ type ResourcesService struct {
 	// peer 是「按 access_hash 预热频道」的实现（telegram.Client）。
 	// 为 nil 时不预热：Play/Preview 会在 resolvePeer 处报「无法定位会话」。
 	peer peerImporter
+
+	// searcher 是「在线搜索」的实现（main 注入 telegram.Client 的搜索内核）。
+	// 为 nil 时 Search 明确报「未接入」，不会假装成功。
+	searcher ResourceSearchFunc
 }
 
 // NewResourcesService 创建资源发现查询服务。dataDir 为空时按 TD_GUI_DATA_DIR →
@@ -950,6 +954,12 @@ type IndexStatus struct {
 	Messages      int64  `json:"messages"`
 	Hints         int64  `json:"hints"`
 	PhotoInSeries int64  `json:"photoInSeries"`
+	// Sources 启用中的来源总数（source_channels）。
+	//
+	// 为什么不拿 CrawlStates 的长度顶替：关键词搜索出来的频道也是来源，
+	// 但它没有「扫到哪一页」这个概念，crawl_state 里没有行。用 crawl_state
+	// 计数会让状态条写着「3 来源」，而资源列表里明明有一二十个频道的剧。
+	Sources int64 `json:"sources"`
 	// Migration 只在 Migrate() 的返回值里出现（刷新状态时为 null）。
 	Migration *MigrationInfo `json:"migration"`
 }
@@ -1079,9 +1089,10 @@ SELECT (SELECT COUNT(*) FROM discovered_resources),
        (SELECT COUNT(*) FROM listing_hints),
        (SELECT COUNT(*) FROM series_resources sr
           JOIN discovered_resources r ON r.id = sr.resource_id
-         WHERE r.kind = 'photo')`).
+         WHERE r.kind = 'photo'),
+       (SELECT COUNT(*) FROM source_channels)`).
 		Scan(&st.Resources, &st.Series, &st.SeriesRes, &st.Messages, &st.Hints,
-			&st.PhotoInSeries); err != nil {
+			&st.PhotoInSeries, &st.Sources); err != nil {
 		return st, ptr(classifyQueryErr(err))
 	}
 
@@ -1371,3 +1382,113 @@ func appendPeerNote(notes []string, note string) []string {
 	}
 	return append(notes, note)
 }
+
+// ── 在线搜索（Phase E）：把「已加入频道 + 搜到的频道」搜成同一份资源 ──────────────
+
+// ResourceSearchRequest 是界面「在线搜索」的入参。
+type ResourceSearchRequest struct {
+	// Query 是关键词，必填。
+	Query string `json:"query"`
+	// Scope 取 channels（只在频道搜索里找）/ joined（只搜已加入）/ all（两者都搜），默认 all。
+	Scope string `json:"scope"`
+	// Pages 是每条腿最多翻几页（搜索频道真的翻页），默认 2、上限 20。
+	Pages int `json:"pages"`
+	// Cursor 是上一次结果里的 nextCursor，给了就从那里续翻。
+	Cursor string `json:"cursor"`
+}
+
+// ResourceSearchReport 是界面要显示的搜索摘要（落库结果另见 IndexStatus）。
+type ResourceSearchReport struct {
+	Query      string `json:"query"`
+	Scope      string `json:"scope"`
+	Pages      int    `json:"pages"`
+	Channels   int    `json:"channels"`
+	Scanned    int    `json:"scanned"`
+	Resources  int    `json:"resources"`
+	Hints      int    `json:"hints"`
+	NextCursor string `json:"nextCursor,omitempty"`
+	HasMore    bool   `json:"hasMore"`
+	ElapsedMs  int64  `json:"elapsedMs"`
+	// Throttled 表示本次一条消息都没拿到（多为频率限制），文案里会提示稍后再试。
+	Throttled bool `json:"throttled,omitempty"`
+}
+
+// ResourceSearchFunc 是真正去 Telegram 搜索并落库的实现，由 main 注入。
+//
+// 用函数而不是接口：本包不依赖 internal/telegram（查询层不该被连接层绑住），
+// 搜索要打开可写的索引库，也由注入方负责，service 只负责参数校验与错误翻译。
+type ResourceSearchFunc func(ctx context.Context, indexPath string, req ResourceSearchRequest) (ResourceSearchReport, error)
+
+// NewResourcesServiceWithSearch 是带「在线搜索」的构造入口。
+//
+// 搜索实现只能从 Go 侧注入，故意不做成导出方法：Wails 会把导出方法绑到前端，
+// 那样界面就能改掉搜索实现（传 null 直接把功能打哑）。
+func NewResourcesServiceWithSearch(dataDir string, peer peerImporter, searcher ResourceSearchFunc) *ResourcesService {
+	s := NewResourcesService(dataDir)
+	if peer != nil {
+		s.peer = peer
+	}
+	s.searcher = searcher
+	return s
+}
+
+// Search 跑一次「在线搜索」：请求真发到 Telegram，结果写进索引库，返回摘要。
+//
+// 搜完会关掉长驻只读连接，让下一次 status/series 查询重新打开，避免界面拿着
+// 搜索前的快照继续显示旧数字。
+func (s *ResourcesService) Search(req ResourceSearchRequest) (ResourceSearchReport, *ErrorPayload) {
+	req.Query = strings.TrimSpace(req.Query)
+	if req.Query == "" {
+		return ResourceSearchReport{}, ptr(Failuref(apperr.CodeInvalidArgument, "搜索关键词不能为空"))
+	}
+	scope := strings.ToLower(strings.TrimSpace(req.Scope))
+	if scope == "" {
+		scope = "all"
+	}
+	if scope != "channels" && scope != "joined" && scope != "all" {
+		return ResourceSearchReport{}, ptr(Failuref(apperr.CodeInvalidArgument, "未知搜索范围："+req.Scope))
+	}
+	if req.Pages <= 0 {
+		req.Pages = 2
+	}
+	if req.Pages > 20 {
+		req.Pages = 20
+	}
+	req.Scope = scope
+
+	s.mu.Lock()
+	fn := s.searcher
+	s.mu.Unlock()
+	if fn == nil {
+		return ResourceSearchReport{}, ptr(Failuref(CodeIndexFailed,
+			"在线搜索未接入（需要已登录的 Telegram 连接）"))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), searchTimeout)
+	defer cancel()
+
+	// 先断掉长驻只读连接：搜索要写库（必要时还会升级 schema），
+	// 让只读连接抱着旧快照既可能挡住迁移，也会在搜完之后继续显示旧数字。
+	_ = s.Close()
+
+	started := time.Now()
+	rep, err := fn(ctx, s.IndexPath(), req)
+	if err != nil {
+		if isBusyErr(err) {
+			return ResourceSearchReport{}, ptr(Failuref(CodeIndexBusy,
+				"索引库正被占用（采集可能正在跑），稍后重试"))
+		}
+		return ResourceSearchReport{}, ptr(Failuref(CodeIndexFailed, "搜索失败："+err.Error()))
+	}
+	if rep.ElapsedMs == 0 {
+		rep.ElapsedMs = time.Since(started).Milliseconds()
+	}
+
+	// 库变了：丢掉长驻只读连接，下次查询重建（否则界面可能读到搜索前的快照）。
+	_ = s.Close()
+	return rep, nil
+}
+
+// searchTimeout 是一次在线搜索的总时限：两条腿 × 每页 100 条 × 最多 20 页，
+// 真机实测「2 页 + 12 个频道」约 22 秒，给到 180s 留足慢网与翻页余量。
+const searchTimeout = 180 * time.Second

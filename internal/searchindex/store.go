@@ -855,6 +855,66 @@ SELECT source_id, phase, next_offset, scanned, parsed, resources, started_at, up
 // 备份 / 恢复 / 自检
 // ---------------------------------------------------------------------------
 
+// BackfillReport 是「历史数据补 chat_id」的结果。
+type BackfillReport struct {
+	// Resources 补上的资源来源行数。
+	Resources int64 `json:"resources"`
+	// Messages 补上的消息索引行数。
+	Messages int64 `json:"messages"`
+}
+
+// BackfillChatIDs 把「来源已经有 chat_id、资源/消息行却是 0」的历史数据补齐。
+//
+// 为什么会有这种历史数据（真实成因，不是假设）：早期采集时 ref 解析出的 chat_id
+// 没有回写进 source_channels，页事务就按 src.ChatID=0 写了 resource_sources.chat_id。
+// 这些行在资源发现页上看着正常，一旦点下载/预览就报「会话 ID 不能为空」——
+// 用户看到的是「明明列表里有、点下去就失败」。
+//
+// 只在来源自身 chat_id 已知时才回填（来源是 0 的行保持 0，那是真的解析不出来）。
+// 全程一个事务 + 一行 maintenance_log 审计。
+func (s *Store) BackfillChatIDs(ctx context.Context) (BackfillReport, error) {
+	var rep BackfillReport
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return rep, fmt.Errorf("searchindex: begin backfill: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const fix = `EXISTS (SELECT 1 FROM source_channels sc
+	        WHERE sc.id = %s.source_id AND sc.chat_id <> 0)`
+
+	res, err := tx.ExecContext(ctx, `
+UPDATE resource_sources
+   SET chat_id = (SELECT sc.chat_id FROM source_channels sc WHERE sc.id = resource_sources.source_id)
+ WHERE chat_id = 0 AND `+fmt.Sprintf(fix, "resource_sources"))
+	if err != nil {
+		return rep, fmt.Errorf("searchindex: backfill resources: %w", err)
+	}
+	rep.Resources, _ = res.RowsAffected()
+
+	msg, err := tx.ExecContext(ctx, `
+UPDATE indexed_messages
+   SET chat_id = (SELECT sc.chat_id FROM source_channels sc WHERE sc.id = indexed_messages.source_id)
+ WHERE chat_id = 0 AND `+fmt.Sprintf(fix, "indexed_messages"))
+	if err != nil {
+		return rep, fmt.Errorf("searchindex: backfill messages: %w", err)
+	}
+	rep.Messages, _ = msg.RowsAffected()
+
+	if rep.Resources > 0 || rep.Messages > 0 {
+		detail := fmt.Sprintf(`{"resources":%d,"messages":%d}`, rep.Resources, rep.Messages)
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO maintenance_log (op, target, detail_json, actor, actor_ref, task_id, at)
+VALUES ('backfill_chat_ids','resource_sources',?,'human','','',?)`, detail, nowUTC()); err != nil {
+			return rep, fmt.Errorf("searchindex: backfill audit: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return rep, fmt.Errorf("searchindex: commit backfill: %w", err)
+	}
+	return rep, nil
+}
+
 // Backup 用 VACUUM INTO 生成一致性快照（可在库打开状态下执行，不影响读写）。
 // 目标文件必须不存在（SQLite 的要求），已存在会被覆盖前先删除。
 func (s *Store) Backup(ctx context.Context, dest string) error {

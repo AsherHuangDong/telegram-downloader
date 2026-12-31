@@ -643,6 +643,15 @@ export const resources = {
      */
     preparePeers: async (chatIds: number[]): Promise<serviceModels.PeerPrep> =>
         unwrap(await ResourcesService.PreparePeers(chatIds), "预热频道失败"),
+    /**
+     * search 在线搜索：把关键词真发到 Telegram（频道搜索 + 已加入频道搜索两条腿，
+     * 频道搜索按官方游标翻页），结果写进同一份索引库。
+     *
+     * 与上面 series/photos/hints 的 q 参数不同：那些只在**已有索引**里过滤，
+     * 这个会发网络请求、拿新数据。搜完要重新拉 status 与列表才看得到新结果。
+     */
+    search: async (req: serviceModels.ResourceSearchRequest): Promise<serviceModels.ResourceSearchReport> =>
+        unwrap(await ResourcesService.Search(req), "在线搜索失败"),
 };
 
 // ---- 本地 HTTP 服务（tdl --serve） ----

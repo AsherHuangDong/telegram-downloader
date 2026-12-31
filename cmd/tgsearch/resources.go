@@ -66,6 +66,13 @@ const (
 	actReject = "reject"
 	// actSeries 是 D1 新增的只读动作：列 series（剧集条目），支持 -limit。
 	actSeries = "series"
+	// actSearch 是 Phase E 新增的「真搜索」动作：按关键词搜频道内容并落库。
+	//
+	// 与 crawl 的根本区别：crawl 是「按频道全量翻历史再本地筛」，
+	// search 是「按关键词向服务端发搜索请求、按官方游标翻页」。
+	actSearch = "search"
+	// actRepair 是数据修复动作：把历史遗留的 chat_id=0 行按来源补齐。
+	actRepair = "repair"
 )
 
 // actionHelp 是每个动作的一行帮助（-action help 直接打这段，报告与 runbook 引用同一份）。
@@ -79,6 +86,8 @@ var actionHelp = []string{
 	"probe       只读探针：-source <id> 或 -all；现场解析 peer 并读 1 条，不改库",
 	"stats       五表行数 + unknown_text 总量/近 7 日增量 + series/seriesResources/guessed + kv.db 指纹（读不到打 LOCKED）",
 	"series      列剧集（D1）：id/title/season/resourceCount/episodeCount/firstSeenAt/lastSeenAt；支持 -limit",
+	"search      真搜索（Phase E）：-query <关键词> 搜频道内容并落库；-scope channels|joined|all；-pages 翻几页；-max-chats 已加入频道最多扫几个",
+	"repair      数据修复：把「来源有 chat_id、行却是 0」的历史资源/消息补齐（幂等，可重复跑）",
 	"prune       清理被拒候选：默认 dry-run，带 -confirm 才真删并写 maintenance_log(op=prune)",
 	"help        打这段帮助",
 }
@@ -97,6 +106,12 @@ type resFlags struct {
 	timeout    int
 	// limit 只是把既有的 -limit 透传进来（-action series 用），不改 flag 本身的语义。
 	limit int
+	// Phase E 搜索参数（只有 -action search 用）。
+	query    string
+	scope    string
+	pages    int
+	maxChats int
+	cursor   string
 }
 
 // sourceOut 是 -action sources 的一行。
@@ -197,10 +212,12 @@ func runResources(f resFlags) int {
 		fmt.Println("退出码：0 成功 / 1 一般失败 / 2 kv.db 被 GUI 独占 / 3 需先加入 / 4 频道无效 / 5 无法解析")
 		return exitOK
 
-	case actSources, actCandidates, actAdd, actConfirm, actReject, actStats, actSeries, actPrune:
+	case actSources, actCandidates, actAdd, actConfirm, actReject, actStats, actSeries, actPrune, actRepair:
 		// 只读 / 只写索引库，不需要 Telegram 连接。
 	case actCrawl, actProbe:
 		return runCrawlOrProbe(ctx, f, action)
+	case actSearch:
+		return runSearch(ctx, f)
 	default:
 		fmt.Fprintf(os.Stderr, "[tgsearch] 未知 -action=%q；可用：%s\n", action, actionList())
 		return exitFail
@@ -225,6 +242,24 @@ func runResources(f resFlags) int {
 			return exitFail
 		}
 		fmt.Fprintf(os.Stderr, "[tgsearch] %d 个源 | %s\n", len(items), dbPath)
+		return exitOK
+
+	case actRepair:
+		rep, err := st.BackfillChatIDs(ctx)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "[tgsearch] 修复 chat_id 失败:", err)
+			return exitFail
+		}
+		out := map[string]any{
+			"resources": rep.Resources,
+			"messages":  rep.Messages,
+			"dbPath":    dbPath,
+		}
+		if err := emitJSON(out, f.out); err != nil {
+			fmt.Fprintln(os.Stderr, "[tgsearch] 写结果失败:", err)
+			return exitFail
+		}
+		fmt.Fprintf(os.Stderr, "[tgsearch] 补齐 chat_id：资源 %d 行 / 消息 %d 行\n", rep.Resources, rep.Messages)
 		return exitOK
 
 	case actCandidates:

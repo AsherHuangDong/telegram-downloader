@@ -81,6 +81,12 @@ var ErrChannelInvalid = errors.New("telegram: channel invalid or unresolvable")
 type PageEntry struct {
 	// MessageID 消息 ID（单调递减翻页键）。
 	MessageID int64
+	// ChatID 这条消息所在频道的标记 ID（0 表示用 source 的 chat_id）。
+	//
+	// 历史采集一页只来自一个频道，用 source 的即可；关键词搜索一页可能横跨
+	// 好几个频道，必须逐条带上真实的 chat_id，否则资源会挂到错误的频道上，
+	// 点下载/预览时定位不到消息。
+	ChatID int64
 	// Date 消息时间。
 	Date time.Time
 	// Facts 分类器输入（C2 定稿的四项事实）。
@@ -236,7 +242,7 @@ func (c *Crawler) CrawlOnce(ctx context.Context, sourceID string) (CrawlResult, 
 
 		// 下一页的 offset = 本页最末（最小）的消息 ID，即第 21 页/第 2001 条的首条上界。
 		nextOffset := entries[len(entries)-1].MessageID
-		written, werr := c.writePage(ctx, sourceID, src, entries, nextOffset)
+		written, werr := c.writePage(ctx, sourceID, src, entries, nextOffset, true)
 		if werr != nil {
 			res.Stopped = StoppedError
 			phaseErr := c.setStatePhase(context.WithoutCancel(ctx), sourceID, PhaseError, werr.Error())
@@ -282,6 +288,42 @@ func (c *Crawler) CrawlOnce(ctx context.Context, sourceID string) (CrawlResult, 
 			return res, err
 		}
 	}
+	return res, nil
+}
+
+// SearchWriteResult 是一页搜索结果落库后的统计。
+type SearchWriteResult struct {
+	Inserted  int `json:"inserted"`
+	Updated   int `json:"updated"`
+	Resources int `json:"resources"`
+	Hints     int `json:"hints"`
+}
+
+// IngestSearchPage 把「关键词搜索命中得一页消息」写进库。
+//
+// 与 CrawlOnce 的差别只有两点，都是搜索这种形态本身决定的：
+//   - 一页里的消息可能来自多个频道，所以逐条用 PageEntry.ChatID 定位频道；
+//   - 不推进历史游标（next_offset/cursor_top），理由见 writePage 的说明。
+//
+// 资源身份仍然按 DocumentID 收敛，所以同一部剧从「已加入频道」和「搜索频道」
+// 命中的同一条文件只会落成 1 行资源、多个来源 —— 这就是两条腿合成一份资源的地方。
+func (c *Crawler) IngestSearchPage(ctx context.Context, sourceID string, entries []PageEntry) (SearchWriteResult, error) {
+	var res SearchWriteResult
+	if len(entries) == 0 {
+		return res, nil
+	}
+	src, err := c.loadSource(ctx, sourceID)
+	if err != nil {
+		return res, err
+	}
+	st, err := c.writePage(ctx, sourceID, src, entries, 0, false)
+	if err != nil {
+		return res, err
+	}
+	res.Inserted = st.inserted
+	res.Updated = st.updated
+	res.Resources = st.resources
+	res.Hints = st.hints
 	return res, nil
 }
 
@@ -363,8 +405,12 @@ type pageWriteStats struct {
 
 // writePage 把一个页面整体写入，全部在**一个事务**里：
 // 消息 + 资源 + 来源证据 + 清单线索 + crawl_state(next_offset/cursor_top)。
+//
+// advance=false 表示「只把数据写进库，别动历史游标」：关键词搜索的结果跨频道、
+// 按相关性排序，它的最大 message_id 跟「这个频道扫到哪了」毫无关系，写进
+// cursor_top 会让下一次历史采集以为已经扫到很高的位置而漏掉中间的消息。
 func (c *Crawler) writePage(ctx context.Context, sourceID string, src sourceRow,
-	entries []PageEntry, nextOffset int64) (pageWriteStats, error) {
+	entries []PageEntry, nextOffset int64, advance bool) (pageWriteStats, error) {
 
 	var st pageWriteStats
 	tx, err := c.store.DB().BeginTx(ctx, nil)
@@ -388,9 +434,14 @@ func (c *Crawler) writePage(ctx context.Context, sourceID string, src sourceRow,
 
 		class := Classify(e.Facts)
 		msgID := int(e.MessageID)
+		// 逐条取 chat_id：搜索页跨频道，历史页回落到 source 的频道。
+		chatID := src.ChatID
+		if e.ChatID != 0 {
+			chatID = e.ChatID
+		}
 
 		// ① 索引行（所有类别都留档，文本类也留，便于复查与人工复核）。
-		existed, err := txUpsertMessage(ctx, tx, sourceID, src.ChatID, msgID, e, class, now)
+		existed, err := txUpsertMessage(ctx, tx, sourceID, chatID, msgID, e, class, now)
 		if err != nil {
 			return st, err
 		}
@@ -402,7 +453,7 @@ func (c *Crawler) writePage(ctx context.Context, sourceID string, src sourceRow,
 
 		// ② 资源行：只有四类媒体才产资源；文本三类永不产资源。
 		if IsResourceClass(class) {
-			resID, created, err := txUpsertResource(ctx, tx, sourceID, src.ChatID, msgID, e, class, now)
+			resID, created, err := txUpsertResource(ctx, tx, sourceID, chatID, msgID, e, class, now)
 			if err != nil {
 				return st, err
 			}
@@ -444,8 +495,11 @@ func (c *Crawler) writePage(ctx context.Context, sourceID string, src sourceRow,
 	}
 
 	// ④ crawl_state：next_offset / cursor_top 与本页数据同事务落库。
-	if err := txUpsertCrawlState(ctx, tx, sourceID, nextOffset, cursorTop, len(entries), now); err != nil {
-		return st, err
+	// 搜索页（advance=false）保留库里原有的游标，只累计消息数。
+	if advance {
+		if err := txUpsertCrawlState(ctx, tx, sourceID, nextOffset, cursorTop, len(entries), now); err != nil {
+			return st, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

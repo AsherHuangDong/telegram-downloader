@@ -62,6 +62,8 @@ export type {
     PhotoFilter,
     PhotoItem,
     PhotoPage,
+    ResourceSearchReport,
+    ResourceSearchRequest,
     RuleRun,
     SeriesDetail,
     SeriesEpisode,

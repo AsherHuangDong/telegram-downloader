@@ -161,6 +161,14 @@ Vite 开发服务器在 `http://localhost:9245`，改前端即时生效；改 Go
 
 # 看每个来源的访问结论（拿它证明结论真的落库了）
 .\bin\tgsearch.exe -mode resources -action sources -db "%TEMP%\si\index.db"
+
+# 关键词真搜索：频道搜索（可翻页）/ 已加入频道搜索 / 两者合并
+.\bin\tgsearch.exe -mode resources -action search -query "短剧" -scope channels -pages 2 -limit 50
+.\bin\tgsearch.exe -mode resources -action search -query "短剧" -scope all -pages 2 -max-chats 12
+.\bin\tgsearch.exe -mode resources -action search -query "短剧" -scope channels -cursor '1798651328|3882986033|channel|10328'
+
+# 历史遗留的 chat_id=0 回填（幂等，跑第二次输出 0/0）
+.\bin\tgsearch.exe -mode resources -action repair
 ```
 
 `-session-dir` 必须指向**含 `kv.db` 的目录**（通常是 `%APPDATA%\TelegramDownloader\session`）。指错一层不会悄悄新建空会话库，而是报 `SESSION_MISSING` 并以退出码 1 结束；库在但没有登录态报 `AUTH_REQUIRED`，两者都**不会发起任何网络请求**。
@@ -173,6 +181,8 @@ Vite 开发服务器在 `http://localhost:9245`，改前端即时生效；改 Go
 | `candidates` | 列候选频道池（全部状态） |
 | `add` / `confirm` / `reject` | 登记候选 / 晋升为来源 / 拒绝候选（邀请链接在 `add` 阶段就被拒） |
 | `stats` | 各表行数 + unknown_text 统计 + kv.db 指纹（GUI 在跑时打 `locked`） |
+| `search` | 关键词真搜索：`-scope channels`（`messages.searchGlobal(broadcasts_only)`，**唯一可翻页**的频道级搜索）/ `joined`（已加入频道逐个 `messages.search`）/ `all`（两条腿合并，同频道只问一次）；`-cursor` 传上次输出里的 `nextCursor` 续翻，`-pages` 每条腿翻几页 |
+| `repair` | 把历史遗留的 `resource_sources.chat_id = 0` / `indexed_messages.chat_id = 0` 按来源回填（只在来源 chat_id 非 0 时回填，幂等，写一行 `maintenance_log`） |
 | `prune` | 清理被拒候选：默认 dry-run，带 `-confirm` 才真删并写审计 |
 | `help` | 打动作清单 |
 
@@ -198,6 +208,7 @@ Vite 开发服务器在 `http://localhost:9245`，改前端即时生效；改 Go
   - 线索：被判定为「文本清单」的消息，正文默认显示前 6 行、链接默认收起，点「展开」才看全。
 - **详情**：集列表按「批次 + 集号」排序（跨批次重号的推测集不会串成 1,1,2,2）；行内可「播放」（复用片库那套边下边播浮层，不用先下载）或「下载本集」；底部一键入队没下载的集。文件状态四态（未下载 / 排队中 / 下载中 / 已下载）与「已在片库」是两件事，分开显示。集号是推测出来的会打「推测」角标，**不计入「共 N 集」，也不参与缺集判断**。
 - **库版本旧**：页面会给「升级索引」按钮（GUI **不会**自动迁移）。升级前自动备份成 `search_index.pre-v4.<时间戳>.db`，在一个写事务里完成；采集进行中抢不到写锁会提示稍后重试，库不会被写坏。
+- **在线搜索**：搜索框右边的范围下拉 + 按钮会真的发 Telegram 请求（不是拿已采数据再过滤）。下拉「频道搜索」走 `messages.searchGlobal`，一页一个请求，实测 5 秒内返回；「含已加入会话」再逐个会话补搜群组，覆盖更全但 50+ 会话要一分钟以上。还有下一页时按钮变成「继续翻页」（带官方游标），到底了自动变回「在线搜索」并提示「已到最后一页」。结果写进同一份索引库，与命令行的 `-action search` 是同一个内核；同一关键词重复搜「新增资源 0」是幂等的结果，不是搜索失败。
 - **库还是空的**：页面给一条可复制的采集命令，跑完点「刷新状态」即可。
 
 `search_index.db` 与 `session\kv.db` 是两份独立的库，采集不写登录态；采集进程要读 `kv.db`，客户端开着时 `tgsearch` 会走只读快照，不必特意退出。

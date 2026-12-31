@@ -352,6 +352,15 @@ export function ResourcesPage({
     const [statusBusy, setStatusBusy] = useState(false);
     const [migrating, setMigrating] = useState(false);
     const [notice, setNotice] = useState("");
+    // 在线搜索（真发 Telegram 请求）的状态与续翻游标。
+    const [onlineBusy, setOnlineBusy] = useState(false);
+    const [onlineQuery, setOnlineQuery] = useState("");
+    const [onlineCursor, setOnlineCursor] = useState("");
+    // 搜索范围：channels 只走频道搜索（一次 RPC 一页，秒级）；
+    // all 额外逐个翻已加入的会话（覆盖群组，但 50+ 会话要一分钟以上）。
+    const [onlineScope, setOnlineScope] = useState<"channels" | "all">("channels");
+    // 库数据变了（在线搜索写完）就 +1，让三个列表换 resetKey 重新拉第一页。
+    const [dataVersion, setDataVersion] = useState(0);
 
     const [tab, setTab] = useState<TabKey>("series");
     const [keyword, setKeyword] = useState("");
@@ -419,6 +428,56 @@ export function ResourcesPage({
         void loadStatus();
     }, [loadStatus]);
 
+    /**
+     * runOnlineSearch 是真搜索：把关键词发到 Telegram（频道搜索 + 已加入频道两条腿，
+     * 频道搜索按官方游标翻页），结果写进同一份索引库，然后刷新状态条与列表。
+     *
+     * cursor 为空 = 从最新开始；非空 = 接着上一次往下翻（同一个关键词）。
+     */
+    const runOnlineSearch = useCallback(
+        async (cursor: string) => {
+            const q = keyword.trim();
+            if (q === "" || onlineBusy) {
+                return;
+            }
+            setOnlineBusy(true);
+            setNotice("");
+            try {
+                const rep = await resources.search({
+                    query: q,
+                    scope: onlineScope,
+                    pages: 2,
+                    cursor,
+                });
+                const bits = [
+                    `搜索「${rep.query}」：${rep.channels} 个频道 / ${rep.scanned} 条消息 / 新增资源 ${rep.resources}`,
+                ];
+                if (rep.hints > 0) {
+                    bits.push(`线索 ${rep.hints}`);
+                }
+                if (rep.throttled) {
+                    bits.push("这次一条都没拿到（可能被限流或关键词太窄），稍后再试");
+                } else if (rep.hasMore) {
+                    bits.push("还有下一页，点「继续翻页」接着搜");
+                } else if (cursor !== "") {
+                    bits.push("已到最后一页");
+                }
+                setNotice(bits.join(" · "));
+                setOnlineQuery(q);
+                // 只有「还有下一页」才留着游标：到底了就把按钮还原成「在线搜索」，
+                // 否则会一直显示「继续翻页」并让用户以为还能翻（点了也是空页）。
+                setOnlineCursor(rep.hasMore ? (rep.nextCursor ?? "") : "");
+                setDataVersion((v) => v + 1);
+                void loadStatus();
+            } catch (err) {
+                setNotice(errorMessage(err));
+            } finally {
+                setOnlineBusy(false);
+            }
+        },
+        [keyword, onlineBusy, onlineScope, loadStatus]
+    );
+
     const statusCode = statusErr ? errorParts(statusErr).code : "";
 
     // ---- 三个列表 ----
@@ -465,7 +524,8 @@ export function ResourcesPage({
     );
 
     // tab 不在当前页时用空 resetKey，避免三个 tab 一进页面就各自打一遍库。
-    const seriesKey = tab === "series" ? `${debounced}|${sort}` : "";
+    // dataVersion 进 key：在线搜索写完库之后 +1，列表自动回第一页显示新结果。
+    const seriesKey = tab === "series" ? `${debounced}|${sort}|v${dataVersion}` : "";
     const series = usePagedList<SeriesItem>(
         seriesKey,
         PAGE,
@@ -473,13 +533,13 @@ export function ResourcesPage({
         (it) => String(it.id)
     );
     const photos = usePagedList<PhotoItem>(
-        tab === "photos" ? debounced : "",
+        tab === "photos" ? `${debounced}|v${dataVersion}` : "",
         PAGE,
         photosLoad,
         (it) => it.resourceId
     );
     const hints = usePagedList<HintItem>(
-        tab === "hints" ? debounced : "",
+        tab === "hints" ? `${debounced}|v${dataVersion}` : "",
         PAGE,
         hintsLoad,
         (it) => `${it.sourceId}:${it.messageId}`
@@ -714,6 +774,8 @@ export function ResourcesPage({
     };
 
     const sources = status?.crawlStates ?? [];
+    // 同一个关键词、且上一次还有下一页 → 按钮变成「继续翻页」，用上次的游标续搜。
+    const canContinueOnline = onlineCursor !== "" && onlineQuery === keyword.trim();
     // 多源 phase 不一致时逐条列出非 idle 的源（只显示一个聚合值等于骗人）。
     const activeSources = sources.filter((s) => s.phase !== "idle" && s.phase !== "done");
 
@@ -825,7 +887,10 @@ export function ResourcesPage({
                     <b>{status?.series ?? 0}</b> 剧集
                 </span>
                 <span className="res-stat">
-                    <b>{sources.length}</b> 来源
+                    {/* 来源数取「启用中的来源总数」，不取 crawlStates.length：
+                        关键词搜索出来的频道也是来源，但它没有「扫到哪页」的游标，
+                        crawl_state 里没有行，用长度会少算一大截。 */}
+                    <b>{status?.sources ?? sources.length}</b> 来源
                 </span>
                 <span className="res-stat res-stat-dim">
                     上次写入{" "}
@@ -907,6 +972,47 @@ export function ResourcesPage({
                             </button>
                         )}
                     </div>
+                    {/* 在线搜索：把关键词真发到 Telegram（频道搜索按官方游标翻页 +
+                        已加入频道搜索），结果并入同一份资源。上面的输入框只在已有索引里过滤，
+                        新内容得靠这个按钮去拿。 */}
+                    <select
+                        className="input res-online-scope"
+                        value={onlineScope}
+                        onChange={(e) =>
+                            setOnlineScope(e.target.value === "all" ? "all" : "channels")
+                        }
+                        disabled={onlineBusy}
+                        title={
+                            onlineScope === "channels"
+                                ? "频道搜索：一次请求翻一页，秒级返回（已加入频道的内容也在其中）"
+                                : "含已加入会话：连群组一起逐个搜，覆盖更全但可能要一分钟以上"
+                        }
+                    >
+                        <option value="channels">频道搜索</option>
+                        <option value="all">含已加入会话</option>
+                    </select>
+                    <button
+                        className="btn btn-primary btn-sm res-online"
+                        disabled={keyword.trim() === "" || onlineBusy}
+                        onClick={() =>
+                            void runOnlineSearch(canContinueOnline ? onlineCursor : "")
+                        }
+                        title={
+                            keyword.trim() === ""
+                                ? "先输入关键词"
+                                : canContinueOnline
+                                  ? "接着上一次搜索结果往下翻一页"
+                                  : onlineScope === "channels"
+                                    ? "真的去 Telegram 搜频道（可翻页），结果并入这份资源"
+                                    : "真的去 Telegram 搜：频道搜索 + 已加入会话，结果并入这份资源"
+                        }
+                    >
+                        {onlineBusy
+                            ? "搜索中…"
+                            : canContinueOnline
+                              ? "继续翻页"
+                              : "在线搜索"}
+                    </button>
                     {tab === "series" && (
                         <div className="res-sorts">
                             {SORTS.map((s) => (

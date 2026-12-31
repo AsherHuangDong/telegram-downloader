@@ -3763,6 +3763,15 @@ body {
     gap: 8px;
 }
 
+/* 在线搜索的范围选择：固定窄宽，别把「剧集/图片/线索」那排 tab 挤散。 */
+.res-online-scope {
+    flex: 0 0 auto;
+    font-size: 12px;
+    height: 28px;
+    padding: 0 6px;
+    width: 124px;
+}
+
 .res-tab {
     background: transparent;
     border: 1px solid transparent;

@@ -287,6 +287,15 @@ export interface IndexStatus {
     "photoInSeries": number;
 
     /**
+     * Sources 启用中的来源总数（source_channels）。
+     * 
+     * 为什么不拿 CrawlStates 的长度顶替：关键词搜索出来的频道也是来源，
+     * 但它没有「扫到哪一页」这个概念，crawl_state 里没有行。用 crawl_state
+     * 计数会让状态条写着「3 来源」，而资源列表里明明有一二十个频道的剧。
+     */
+    "sources": number;
+
+    /**
      * Migration 只在 Migrate() 的返回值里出现（刷新状态时为 null）。
      */
     "migration": MigrationInfo | null;
@@ -534,6 +543,52 @@ export interface PhotoPage {
     "nextCursor": string;
     "totalHint": number;
     "status": string;
+}
+
+/**
+ * ResourceSearchReport 是界面要显示的搜索摘要（落库结果另见 IndexStatus）。
+ */
+export interface ResourceSearchReport {
+    "query": string;
+    "scope": string;
+    "pages": number;
+    "channels": number;
+    "scanned": number;
+    "resources": number;
+    "hints": number;
+    "nextCursor"?: string;
+    "hasMore": boolean;
+    "elapsedMs": number;
+
+    /**
+     * Throttled 表示本次一条消息都没拿到（多为频率限制），文案里会提示稍后再试。
+     */
+    "throttled"?: boolean;
+}
+
+/**
+ * ResourceSearchRequest 是界面「在线搜索」的入参。
+ */
+export interface ResourceSearchRequest {
+    /**
+     * Query 是关键词，必填。
+     */
+    "query": string;
+
+    /**
+     * Scope 取 channels（只在频道搜索里找）/ joined（只搜已加入）/ all（两者都搜），默认 all。
+     */
+    "scope": string;
+
+    /**
+     * Pages 是每条腿最多翻几页（搜索频道真的翻页），默认 2、上限 20。
+     */
+    "pages": number;
+
+    /**
+     * Cursor 是上一次结果里的 nextCursor，给了就从那里续翻。
+     */
+    "cursor": string;
 }
 
 /**

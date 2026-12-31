@@ -140,7 +140,10 @@ func main() { // 集中加载配置，启动即校验，失败快速退出。
 	// 第二个参数是「按 access_hash 预热频道 peer」的实现：采集来的频道从没
 	// 在会话列表里打开过，peers 缓存没有 access_hash，直接播放/下载会被
 	// 服务端拒（「无法定位会话」）。预热在用户点播放/下载时由前端显式触发。
-	resourcesService := service.NewResourcesService(cfg.DataDir, tgClient)
+	// 在线搜索：界面里的关键词真发到 Telegram（频道搜索 + 已加入搜索两条腿，
+	// 频道搜索按官方游标翻页），结果写进同一份索引库。没登录时调用会报错回来。
+	resourcesService := service.NewResourcesServiceWithSearch(
+		cfg.DataDir, tgClient, newResourceSearcher(tgClient))
 	defer func() { _ = resourcesService.Close() }()
 
 	app := application.New(application.Options{

@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/gotd/td/telegram/peers"
+	"github.com/gotd/td/tg"
 )
 
 // channelFullIDBase 是 Bot API 风格的频道全 ID 偏移量：全 ID = -(裸 ID + 1e12)。
@@ -53,4 +54,22 @@ func resolveChannelByID(ctx context.Context, manager *peers.Manager, id int64) (
 		return manager.ResolveChannelID(ctx, raw)
 	}
 	return ch, err
+}
+
+// PeerFullID 把搜索结果里的 PeerID 折成本项目流通的「会话 ID」形态。
+//
+// 规则与库内一致：频道用 -100… 全 ID，普通群用 -群号，用户用裸 ID。
+// 搜索结果的 PeerID 是裸 ID，直接拿去写 sqlite 会跟会话列表里的全 ID 对不上，
+// 表现成同一部剧的资源一半挂在 A 频道、一半挂在 B 频道。
+func PeerFullID(p tg.PeerClass) int64 {
+	switch v := p.(type) {
+	case *tg.PeerChannel:
+		return ChannelFullID(v.ChannelID)
+	case *tg.PeerChat:
+		return -v.ChatID
+	case *tg.PeerUser:
+		return v.UserID
+	default:
+		return 0
+	}
 }
