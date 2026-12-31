@@ -90,12 +90,17 @@ func videoPE(id int64, name string) PageEntry {
 }
 
 // newSource 建一个源，返回 source_id。
+//
+// 注意 Ref 必须按 chatID 区分：UpsertSource 在 chat_id 查不到时会退化成按 (kind, ref)
+// 找已有行，ref 全为空会让两个不同源的建库调用命中同一行（连 crawl_state 也会共用）。
 func newSource(t *testing.T, s *Store, chatID int64) string {
 	t.Helper()
 	id, created, err := s.UpsertSource(context.Background(), SourceChannel{
-		Kind:   SourceJoined,
-		ChatID: chatID,
-		Title:  "测试源",
+		Kind:    SourceJoined,
+		Ref:     "test:joined:" + itoa(int(chatID)),
+		ChatID:  chatID,
+		Title:   "测试源",
+		Enabled: true,
 	})
 	if err != nil {
 		t.Fatalf("UpsertSource: %v", err)
@@ -652,16 +657,18 @@ func TestT17CursorReconcileUsesIndexTable(t *testing.T) {
 	}
 }
 
-// TestT17PermissionSoftDeletesWithoutDroppingRows 验证：频道失效 → access_status 落地 +
-// alive=0 软删 + op=soft_delete 审计，且行数不减（不变式 I3）。
-func TestT17PermissionSoftDeletesWithoutDroppingRows(t *testing.T) {
+// TestT17PermissionBranchDiffersByRecoverability 验证 R3-2：
+//   - ErrChannelPrivate（join_required，可恢复）→ 只落状态，**不软删**
+//   - ErrChannelInvalid（频道确实没了）→ 允许软删，但要留 soft_delete 审计、不删行
+func TestT17PermissionBranchDiffersByRecoverability(t *testing.T) {
 	cases := []struct {
-		name   string
-		err    error
-		status AccessStatus
+		name       string
+		err        error
+		status     AccessStatus
+		softDelete bool // 是否应该软删证据
 	}{
-		{"private", ErrChannelPrivate, AccessJoinRequired},
-		{"invalid", ErrChannelInvalid, AccessInvalid},
+		{"private_join_required_keeps_evidence", ErrChannelPrivate, AccessJoinRequired, false},
+		{"invalid_soft_deletes_with_audit", ErrChannelInvalid, AccessInvalid, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -681,7 +688,6 @@ func TestT17PermissionSoftDeletesWithoutDroppingRows(t *testing.T) {
 				t.Fatalf("首轮证据行 = %d, 期望 2", before)
 			}
 
-			// 再采时频道读不到。
 			bad := &fakeFetcher{err: tc.err}
 			res, err := NewCrawler(s, bad, newClock()).CrawlOnce(ctx, src)
 			if err == nil {
@@ -700,16 +706,30 @@ func TestT17PermissionSoftDeletesWithoutDroppingRows(t *testing.T) {
 				t.Errorf("access_status = %q, 期望 %q", status, tc.status)
 			}
 
+			// 行数任何时候都不减（不变式 I3）。
 			if got := count(t, s, `SELECT COUNT(*) FROM resource_sources WHERE source_id = ?`, src); got != before {
-				t.Errorf("证据行数 = %d, 期望仍 %d（只标 alive=0，不删行）", got, before)
+				t.Errorf("证据行数 = %d, 期望仍 %d（永不删行）", got, before)
 			}
-			if got := count(t, s, `SELECT COUNT(*) FROM resource_sources WHERE source_id = ? AND alive = 1`, src); got != 0 {
-				t.Errorf("alive=1 的证据行 = %d, 期望 0", got)
-			}
-			if got := count(t, s,
+			alive := count(t, s,
+				`SELECT COUNT(*) FROM resource_sources WHERE source_id = ? AND alive = 1`, src)
+			logs := count(t, s,
 				`SELECT COUNT(*) FROM maintenance_log WHERE op = 'soft_delete' AND target = ? AND actor = 'system'`,
-				src); got != 1 {
-				t.Errorf("soft_delete 审计行 = %d, 期望 1", got)
+				src)
+
+			if tc.softDelete {
+				if alive != 0 {
+					t.Errorf("alive=1 = %d, 期望 0（invalid 要软删）", alive)
+				}
+				if logs != 1 {
+					t.Errorf("soft_delete 审计 = %d, 期望 1", logs)
+				}
+			} else {
+				if alive != before {
+					t.Errorf("alive=1 = %d, 期望 %d（join_required 不得软删，用户加回来还能读）", alive, before)
+				}
+				if logs != 0 {
+					t.Errorf("soft_delete 审计 = %d, 期望 0（可恢复状态不判死）", logs)
+				}
 			}
 		})
 	}
@@ -785,6 +805,277 @@ func TestT17ForceProbeKeepsRetryCount(t *testing.T) {
 		`SELECT COUNT(*) FROM maintenance_log WHERE op = 'probe_force' AND target = ? AND actor = 'human'`,
 		src); got != 1 {
 		t.Errorf("probe_force 审计行 = %d, 期望 1（actor=human）", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// R3-1 资源身份：doc content_key 优先，跨源合并成「1 资源 N 来源」
+// ---------------------------------------------------------------------------
+
+// docPE 造一条带真实文档元信息的视频消息。
+func docPE(id, documentID, size int64, name, mime string) PageEntry {
+	return PageEntry{
+		MessageID:  id,
+		Date:       time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC),
+		Facts:      MsgFacts{HasMedia: true, MediaKind: "video", FileName: name},
+		DocumentID: documentID,
+		Size:       size,
+		Mime:       mime,
+	}
+}
+
+// TestR3SameDocumentFromTwoSourcesMergesToOneResource 验证跨源合并：
+// 同一个 DocumentID 从两个源各采一遍 → 1 行资源、source_count=2、2 行证据、第二次 Resources=0。
+func TestR3SameDocumentFromTwoSourcesMergesToOneResource(t *testing.T) {
+	s, _ := openTemp(t)
+	ctx := context.Background()
+	srcA := newSource(t, s, 7101)
+	srcB := newSource(t, s, 7102)
+
+	const docID, size = 555, 1048576
+	const mime = "video/mp4"
+	const name = "修仙-01.mp4"
+
+	// 源 A
+	ffA := &fakeFetcher{pages: pageMap(map[int64][]PageEntry{
+		0: {docPE(910, docID, size, name, mime)},
+	})}
+	rA, err := NewCrawler(s, ffA, newClock()).CrawlOnce(ctx, srcA)
+	if err != nil {
+		t.Fatalf("源A: %v", err)
+	}
+	if rA.Resources != 1 {
+		t.Fatalf("源A Resources = %d, 期望 1", rA.Resources)
+	}
+
+	// 源 B：同一个文件（转发不改变 DocumentID，但消息 ID 与源都不同）
+	ffB := &fakeFetcher{pages: pageMap(map[int64][]PageEntry{
+		0: {docPE(120, docID, size, name, mime)},
+	})}
+	rB, err := NewCrawler(s, ffB, newClock()).CrawlOnce(ctx, srcB)
+	if err != nil {
+		t.Fatalf("源B: %v", err)
+	}
+	if rB.Resources != 0 {
+		t.Errorf("源B Resources = %d, 期望 0（并到源A那行，不新建）", rB.Resources)
+	}
+	if rB.Inserted != 1 {
+		t.Errorf("源B Inserted = %d, 期望 1（消息行各自留档）", rB.Inserted)
+	}
+
+	if got := count(t, s, `SELECT COUNT(*) FROM discovered_resources`); got != 1 {
+		t.Errorf("discovered_resources = %d, 期望 1（同一文件只成一行）", got)
+	}
+	if got := count(t, s, `SELECT COUNT(*) FROM resource_sources`); got != 2 {
+		t.Errorf("resource_sources = %d, 期望 2（两个源各一条证据）", got)
+	}
+
+	var id, ckey string
+	var gotDoc, gotSize, srcCount int64
+	var gotMime string
+	if err := s.DB().QueryRowContext(ctx, `
+SELECT id, content_key, document_id, size, mime, source_count FROM discovered_resources`).
+		Scan(&id, &ckey, &gotDoc, &gotSize, &gotMime, &srcCount); err != nil {
+		t.Fatalf("读资源行: %v", err)
+	}
+	if ckey != ContentKeyDoc(docID) {
+		t.Errorf("content_key = %q, 期望 %q", ckey, ContentKeyDoc(docID))
+	}
+	if id != "doc:"+sha1Hex(ContentKeyDoc(docID)) {
+		t.Errorf("id = %q, 期望 doc:sha1(contentKey)", id)
+	}
+	if id != "doc:"+sha1Hex(ckey) {
+		t.Errorf("id 与 content_key 不一致：id=%q ckey=%q", id, ckey)
+	}
+	// 三条列必须写真实值（R3-1 第 3 条）。
+	if gotDoc != docID {
+		t.Errorf("document_id = %d, 期望 %d（真实值）", gotDoc, docID)
+	}
+	if gotSize != size {
+		t.Errorf("size = %d, 期望 %d（真实值）", gotSize, size)
+	}
+	if gotMime != mime {
+		t.Errorf("mime = %q, 期望 %q（真实值）", gotMime, mime)
+	}
+	if srcCount != 2 {
+		t.Errorf("source_count = %d, 期望 2", srcCount)
+	}
+
+	// 消息行的 content_key 也必须写 doc:…（守住「content_key<>'' ⇒ 有证据行」）。
+	if got := count(t, s,
+		`SELECT COUNT(*) FROM indexed_messages WHERE content_key = ?`, ContentKeyDoc(docID)); got != 2 {
+		t.Errorf("带 content_key 的消息行 = %d, 期望 2", got)
+	}
+	if got := count(t, s, `
+SELECT COUNT(*) FROM indexed_messages m
+ WHERE m.content_key <> ''
+   AND NOT EXISTS (SELECT 1 FROM resource_sources r
+                    WHERE r.source_id = m.source_id AND r.message_id = m.message_id)`); got != 0 {
+		t.Errorf("有 %d 条消息写了 content_key 却没有证据行（违反不变式）", got)
+	}
+}
+
+// TestR3DistinctDocumentsStayApart 验证两个不同 DocumentID 是两行资源。
+func TestR3DistinctDocumentsStayApart(t *testing.T) {
+	s, _ := openTemp(t)
+	src := newSource(t, s, 7103)
+	ctx := context.Background()
+
+	ff := &fakeFetcher{pages: pageMap(map[int64][]PageEntry{
+		0: {docPE(920, 601, 1024, "a-01.mp4", "video/mp4"),
+			docPE(919, 602, 2048, "a-02.mp4", "video/mp4")},
+	})}
+	res, err := NewCrawler(s, ff, newClock()).CrawlOnce(ctx, src)
+	if err != nil {
+		t.Fatalf("CrawlOnce: %v", err)
+	}
+	if res.Resources != 2 {
+		t.Errorf("Resources = %d, 期望 2", res.Resources)
+	}
+	if got := count(t, s, `SELECT COUNT(*) FROM discovered_resources`); got != 2 {
+		t.Errorf("discovered_resources = %d, 期望 2", got)
+	}
+	if got := count(t, s, `SELECT COUNT(*) FROM discovered_resources WHERE content_key <> ''`); got != 2 {
+		t.Errorf("带 content_key 的资源 = %d, 期望 2（全是 doc:）", got)
+	}
+}
+
+// TestR3NoDocumentFallsBackToNmFingerprint 验证 DocumentID=0 仍按 nm 指纹各成一行、content_key 为空。
+func TestR3NoDocumentFallsBackToNmFingerprint(t *testing.T) {
+	s, _ := openTemp(t)
+	src := newSource(t, s, 7104)
+	ctx := context.Background()
+
+	// 同一个标题、同一个大小，但两条不同消息 → 必须两行（宁多行，不吞行）。
+	ff := &fakeFetcher{pages: pageMap(map[int64][]PageEntry{
+		0: {videoPE(930, "无名.mp4"), videoPE(929, "无名.mp4")},
+	})}
+	res, err := NewCrawler(s, ff, newClock()).CrawlOnce(ctx, src)
+	if err != nil {
+		t.Fatalf("CrawlOnce: %v", err)
+	}
+	if res.Resources != 2 {
+		t.Errorf("Resources = %d, 期望 2", res.Resources)
+	}
+	if got := count(t, s, `SELECT COUNT(*) FROM discovered_resources WHERE content_key = ''`); got != 2 {
+		t.Errorf("content_key='' 的资源 = %d, 期望 2", got)
+	}
+	if got := count(t, s, `SELECT COUNT(*) FROM discovered_resources WHERE id LIKE 'nm:%'`); got != 2 {
+		t.Errorf("nm: 前缀资源 = %d, 期望 2", got)
+	}
+	if got := count(t, s, `SELECT COUNT(*) FROM resource_sources`); got != 2 {
+		t.Errorf("resource_sources = %d, 期望 2", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// R3-3 文本三类的 JOIN 重建 + listing_hints 注入失败回滚
+// ---------------------------------------------------------------------------
+
+// textClassQuery 是 R3-3 A 方案定的重建查询（与 parseStatusOf 注释里那条一致）。
+const textClassQuery = `
+SELECT CASE WHEN h.message_id IS NOT NULL THEN 'text_listing'
+            WHEN m.parse_status = 'pending' THEN 'unknown_text'
+            WHEN m.parse_status = 'skipped' THEN 'text_note'
+            ELSE m.parse_status END AS class, COUNT(*)
+  FROM indexed_messages m
+  LEFT JOIN listing_hints h
+         ON h.source_id = m.source_id AND h.message_id = m.message_id
+ WHERE m.source_id = ?
+ GROUP BY class`
+
+// TestR3TextClassRebuildFromJoin 验证三类文本能靠 LEFT JOIN 重建，各 1 条且不产资源。
+func TestR3TextClassRebuildFromJoin(t *testing.T) {
+	s, _ := openTemp(t)
+	src := newSource(t, s, 7105)
+	ctx := context.Background()
+
+	page := []PageEntry{
+		pe(941, MsgFacts{Text: "第1集.mp4\n第2集.mkv"}),   // text_listing
+		pe(940, MsgFacts{Text: "下载 t.me/abc/9 里的东西"}), // unknown_text
+		pe(939, MsgFacts{Text: "大家好，今天不更新。"}),         // text_note
+	}
+	ff := &fakeFetcher{pages: pageMap(map[int64][]PageEntry{0: page})}
+	res, err := NewCrawler(s, ff, newClock()).CrawlOnce(ctx, src)
+	if err != nil {
+		t.Fatalf("CrawlOnce: %v", err)
+	}
+	if res.Inserted != 3 || res.Resources != 0 || res.Hints != 1 {
+		t.Fatalf("Inserted=%d Resources=%d Hints=%d, 期望 3/0/1", res.Inserted, res.Resources, res.Hints)
+	}
+	if got := count(t, s, `SELECT COUNT(*) FROM discovered_resources`); got != 0 {
+		t.Errorf("discovered_resources = %d, 期望 0（文本三类永不产资源）", got)
+	}
+
+	rows, err := s.DB().QueryContext(ctx, textClassQuery, src)
+	if err != nil {
+		t.Fatalf("重建查询: %v", err)
+	}
+	defer rows.Close()
+	got := map[string]int{}
+	for rows.Next() {
+		var class string
+		var n int
+		if err := rows.Scan(&class, &n); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got[class] = n
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+	want := map[string]int{"text_listing": 1, "unknown_text": 1, "text_note": 1}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("JOIN 重建结果 = %v, 期望 %v", got, want)
+	}
+	if got := count(t, s, `SELECT COUNT(*) FROM listing_hints WHERE source_id = ?`, src); got != 1 {
+		t.Errorf("listing_hints = %d, 期望 1", got)
+	}
+}
+
+// TestR3ListingHintFailureRollsBackWholePage 验证原子性：listing_hints 写不进去时整页回滚
+// （消息行不留、资源行不留、crawl_state.next_offset 不动）。
+func TestR3ListingHintFailureRollsBackWholePage(t *testing.T) {
+	s, _ := openTemp(t)
+	src := newSource(t, s, 7106)
+	ctx := context.Background()
+
+	// 把 listing_hints 改名，模拟「线索写入失败」这一环。
+	if _, err := s.DB().ExecContext(ctx,
+		`ALTER TABLE listing_hints RENAME TO listing_hints_off`); err != nil {
+		t.Fatalf("制造注入失败: %v", err)
+	}
+
+	// 一页里先放一条能正常写资源的视频，再放一条要写线索的清单：
+	// 若没有整页事务，视频那三写会残留。
+	page := []PageEntry{
+		docPE(950, 777, 4096, "k-01.mp4", "video/mp4"),
+		pe(949, MsgFacts{Text: "第1集.mp4\n第2集.mkv"}, "https://t.me/abc/7"),
+	}
+	ff := &fakeFetcher{pages: pageMap(map[int64][]PageEntry{0: page})}
+	res, err := NewCrawler(s, ff, newClock()).CrawlOnce(ctx, src)
+	if err == nil {
+		t.Fatalf("期望注入失败返回 error，实际 nil（Stopped=%q）", res.Stopped)
+	}
+	if res.Stopped != StoppedError {
+		t.Errorf("Stopped = %q, 期望 %q", res.Stopped, StoppedError)
+	}
+
+	if got := count(t, s, `SELECT COUNT(*) FROM indexed_messages WHERE source_id = ?`, src); got != 0 {
+		t.Errorf("indexed_messages = %d, 期望 0（整页回滚，消息行也不留）", got)
+	}
+	if got := count(t, s, `SELECT COUNT(*) FROM discovered_resources`); got != 0 {
+		t.Errorf("discovered_resources = %d, 期望 0（同页视频资源也回滚）", got)
+	}
+	if got := count(t, s, `SELECT COUNT(*) FROM resource_sources`); got != 0 {
+		t.Errorf("resource_sources = %d, 期望 0", got)
+	}
+	cs, ok, err2 := s.LoadCrawlState(ctx, src)
+	if err2 != nil || !ok {
+		t.Fatalf("LoadCrawlState: %v ok=%v", err2, ok)
+	}
+	if cs.NextOffset != 0 {
+		t.Errorf("crawl_state.next_offset = %d, 期望 0（未推进）", cs.NextOffset)
 	}
 }
 

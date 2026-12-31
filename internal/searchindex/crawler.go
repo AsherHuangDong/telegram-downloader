@@ -75,6 +75,16 @@ type PageEntry struct {
 	Facts MsgFacts
 	// Links 正文里抽出来的链接（写 listing_hints 用）。
 	Links []string
+	// DocumentID 媒体文档 ID（C4 的 live fetcher 填；0 表示拿不到）。
+	//
+	// 它是**内容身份**的唯一可信来源：Telegram 转发不改变 DocumentID，
+	// 所以同一条文件从两个源采到必须收敛成 1 行资源（1 资源 N 来源）。
+	// 拿不到它时只能退回 nm 指纹（不合并），见 txUpsertResource 的说明。
+	DocumentID int64
+	// Size 媒体字节数（0 表示未知）。
+	Size int64
+	// Mime 媒体 MIME（空表示未知）。
+	Mime string
 }
 
 // PageFetcher 取一页消息。offsetID 是「上界（不含）」，返回 MessageID < offsetID 的消息，
@@ -254,13 +264,17 @@ func (c *Crawler) stopOnFetchError(ctx context.Context, sourceID string, src sou
 		return res, err
 
 	case errors.Is(err, ErrChannelPrivate):
+		// R3-2：join_required 是**可恢复**状态（用户去 GUI 加入后重探就能读），
+		// 所以只记状态、不软删该源的证据行。软删会让资源从可用列表里直接消失，
+		// 等用户加回来还得靠重扫重建，代价远大于留一行「源当前不可读」。
 		res.Stopped = StoppedPermission
 		_ = c.setAccessStatus(ctx, sourceID, AccessJoinRequired)
-		_ = c.softDeleteSource(ctx, sourceID, "join_required")
 		_ = c.setStatePhase(ctx, sourceID, "error", err.Error())
 		return res, err
 
 	case errors.Is(err, ErrChannelInvalid):
+		// 频道确实没了（CHANNEL_INVALID / 已解散 / 链接无法解析）→ 允许软删证据，
+		// 但只标 alive=0、不删行（不变式 I3），并留 soft_delete 审计。
 		res.Stopped = StoppedPermission
 		_ = c.setAccessStatus(ctx, sourceID, AccessInvalid)
 		_ = c.softDeleteSource(ctx, sourceID, "invalid")
@@ -408,35 +422,65 @@ func txUpsertMessage(ctx context.Context, tx *sql.Tx, sourceID string, chatID in
 		date = c1Time(now)
 	}
 
+	// 内容身份：只有「会进资源表的四类媒体」且拿到 DocumentID 才写 doc:<id>。
+	// 文本三类与 webpage 恒为空 —— 守住不变式「content_key <> '' ⇒ 该内容必有 resource_sources 行」，
+	// 因为同一事务里 IsResourceClass 为真才会去写资源行。
+	contentKey := contentKeyOf(class, e)
+
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO indexed_messages
     (source_id, chat_id, message_id, date, kind, document_id, size, mime, name, caption,
      grouped_id, duration, width, height, fwd_chat_id, fwd_name, fwd_msg_id, edit_date,
      deleted, parse_status, content_key, indexed_at)
-VALUES (?,?,?,?,?,0,0,'',? ,? ,0,0,0,0,0,'',0,0,0,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,0,0,0,0,0,'',0,0,0,?,?,?)
 ON CONFLICT(source_id, message_id) DO UPDATE SET
     chat_id = excluded.chat_id, date = excluded.date, kind = excluded.kind,
+    document_id = excluded.document_id, size = excluded.size, mime = excluded.mime,
     name = excluded.name, caption = excluded.caption,
     parse_status = excluded.parse_status, content_key = excluded.content_key,
     indexed_at = excluded.indexed_at`,
-		sourceID, chatID, msgID, date.Unix(), kind, name, caption,
-		string(parseStatusOf(class)), "", now,
+		sourceID, chatID, msgID, date.Unix(), kind, e.DocumentID, e.Size, e.Mime, name, caption,
+		string(parseStatusOf(class)), contentKey, now,
 	); err != nil {
 		return false, fmt.Errorf("searchindex: upsert message %s/%d: %w", sourceID, msgID, err)
 	}
 	return existed, nil
 }
 
-// parseStatusOf 把分类映射到 indexed_messages.parse_status。
+// contentKeyOf 返回一条消息的内容身份：只有资源类媒体且 DocumentID > 0 才给 doc:<id>。
+func contentKeyOf(class MsgClass, e PageEntry) string {
+	if !IsResourceClass(class) || e.DocumentID <= 0 {
+		return ""
+	}
+	return ContentKeyDoc(e.DocumentID)
+}
+
+// parseStatusOf 把分类映射到 indexed_messages.parse_status（R3-3 定稿，A 方案）。
 //
-// 【已知偏差，必须在 C4 之前裁决】C3 迭代单要求 unknown_text → needs_review、
-// text_note → skipped_listing；但 v2 schema 的 CHECK 只允许 pending/parsed/skipped/failed
-// （C1 已冻结，改它需要 v3 迁移）。因此这里落到**最近的合法值**，并把原意写进注释：
-//   - unknown_text → pending（原意 needs_review：待人工复核）
-//   - text_note    → skipped（原意 skipped_listing：确认不是清单，跳过）
-//   - text_listing → skipped（线索已进 listing_hints，消息本身不再当资源解析）
+// 完整映射表：
 //
-// 等 v3 迁移把枚举补上后，只需改这个函数，其余代码不动。
+//	video / audio / document / photo → parsed
+//	unknown_text                     → pending  （原意 needs_review：待人工复核）
+//	text_listing                     → skipped  （原意 skipped_listing：线索在 listing_hints）
+//	text_note                        → skipped  （原意 skipped_listing：确认不是清单）
+//	webpage                          → skipped  （非资源，不解析）
+//
+// 【为什么不直接用 r3 §3.2 的 needs_review / skipped_listing】v2 的 CHECK 只允许
+// pending/parsed/skipped/failed，而 v2 已冻结（改枚举要 v3 迁移，带兼容风险）。
+// 外部评审确认走 A 方案：不动 schema、不加迁移，用一条查表把三类文本重建出来：
+//
+//	SELECT m.message_id,
+//	       CASE WHEN h.message_id IS NOT NULL THEN 'text_listing'
+//	            WHEN m.parse_status = 'pending' THEN 'unknown_text'
+//	            WHEN m.parse_status = 'skipped' THEN 'text_note'
+//	       END AS class
+//	  FROM indexed_messages m
+//	  LEFT JOIN listing_hints h
+//	         ON h.source_id = m.source_id AND h.message_id = m.message_id;
+//
+// 判据：listing 存在=text_listing；不存在且 pending=unknown_text；不存在且 skipped=text_note。
+// 该查询的真实输出由 crawler_test.go 的 TestR3TextClassRebuildFromJoin 钉住（三类各 1 条）。
+// 将来若做 v3 把枚举补全，只需改本函数 + 上面 JOIN 里的 CASE，其余代码不动。
 func parseStatusOf(class MsgClass) ParseStatus {
 	switch class {
 	case ClassVideo, ClassAudio, ClassDocument, ClassPhoto:
@@ -451,7 +495,16 @@ func parseStatusOf(class MsgClass) ParseStatus {
 // txUpsertResource 写资源行 + 来源证据，返回「是否新建」。
 //
 // 身份规则与 Store.UpsertResource 一致（同一套键函数），但必须在本页事务里执行，
-// 所以这里自带 SQL 副本；一致性由 crawler_test 的「与 Store 路径 id 相同」用例守住。
+// 所以这里自带 SQL 副本；一致性由 crawler_test 的「与 Store 路径同 id」用例守住。
+//
+// 两条路（R3-1）：
+//  1. **强身份**（DocumentID > 0）：content_key = doc:<id>。先按 content_key 查已有行，
+//     查到就直接复用它的 id、只追加 resource_sources 并重算 source_count ——
+//     这就是「同一文件跨两个源只成 1 行资源」。**不能**依赖 INSERT ... ON CONFLICT(id)，
+//     因为 ux_resource_content 是另一条唯一约束，插第二条会直接报 UNIQUE 冲突。
+//  2. **弱身份**（DocumentID <= 0）：content_key 留空，id 走 nm 指纹。指纹里刻意拼了
+//     source_id + message_id + document_id：没有内容身份时只能保证「同一条来源消息重复写幂等」，
+//     绝不把不同消息误合并成同一资源（宁多行，不吞行）。
 func txUpsertResource(ctx context.Context, tx *sql.Tx, sourceID string, chatID int64, msgID int,
 	e PageEntry, class MsgClass, now string) (bool, error) {
 
@@ -463,26 +516,41 @@ func txUpsertResource(ctx context.Context, tx *sql.Tx, sourceID string, chatID i
 		title = fmt.Sprintf("msg-%d", msgID)
 	}
 	norm := NormalizeTitle(title)
-	// 本项目在 C3 只拿得到说明/文件名，没有 documentID/size/mime（PageEntry 规格如此），
-	// 因此 content_key 恒为空 = 「内容身份未知」，走 nm 指纹（不合并、不误吞）。
-	contentKey := ""
-	suspectKey := SuspectKey(title, 0, "")
+	suspectKey := SuspectKey(title, e.Size, e.Mime)
+	contentKey := contentKeyOf(class, e)
 
-	fp := strings.Join([]string{
-		"nm", suspectKey, "", "", "", "",
-		sourceID, fmt.Sprint(msgID), "0",
-	}, "|")
-	resourceID := "nm:" + sha1Hex(fp)
+	var resourceID string
+	var existed bool
 
-	var one int
-	existed := true
-	switch err := tx.QueryRowContext(ctx,
-		`SELECT 1 FROM discovered_resources WHERE id = ?`, resourceID).Scan(&one); {
-	case err == nil:
-	case errors.Is(err, sql.ErrNoRows):
-		existed = false
-	default:
-		return false, fmt.Errorf("searchindex: probe resource: %w", err)
+	if contentKey != "" {
+		switch err := tx.QueryRowContext(ctx,
+			`SELECT id FROM discovered_resources WHERE content_key = ? LIMIT 1`,
+			contentKey).Scan(&resourceID); {
+		case err == nil:
+			existed = true // 跨源命中：复用这一行
+		case errors.Is(err, sql.ErrNoRows):
+			resourceID = "doc:" + sha1Hex(contentKey)
+			existed = false
+		default:
+			return false, fmt.Errorf("searchindex: probe resource by content key: %w", err)
+		}
+	} else {
+		fp := strings.Join([]string{
+			"nm", suspectKey, "", "", "", "",
+			sourceID, fmt.Sprint(msgID), fmt.Sprint(e.DocumentID),
+		}, "|")
+		resourceID = "nm:" + sha1Hex(fp)
+
+		var one int
+		switch err := tx.QueryRowContext(ctx,
+			`SELECT 1 FROM discovered_resources WHERE id = ?`, resourceID).Scan(&one); {
+		case err == nil:
+			existed = true
+		case errors.Is(err, sql.ErrNoRows):
+			existed = false
+		default:
+			return false, fmt.Errorf("searchindex: probe resource: %w", err)
+		}
 	}
 
 	if _, err := tx.ExecContext(ctx, `
@@ -490,13 +558,20 @@ INSERT INTO discovered_resources
     (id, content_key, suspect_key, episode_key, title, norm_title, season, episode,
      quality, codec, subtitle, kind, size, mime, document_id, source_count,
      parse_status, resource_status, download_status, first_seen_at, last_seen_at)
-VALUES (?,?,'','',?,?,0,0,'','','',?,0,'',0,1,?,'discovered','none',?,?)
+VALUES (?,?,?,'',?,?,0,0,'','','',?,?,?,?,1,?,'discovered','none',?,?)
 ON CONFLICT(id) DO UPDATE SET
+    content_key = CASE WHEN excluded.content_key <> '' THEN excluded.content_key ELSE discovered_resources.content_key END,
+    suspect_key = CASE WHEN excluded.suspect_key <> '' THEN excluded.suspect_key ELSE discovered_resources.suspect_key END,
     title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE discovered_resources.title END,
+    norm_title = CASE WHEN excluded.norm_title <> '' THEN excluded.norm_title ELSE discovered_resources.norm_title END,
     kind = CASE WHEN excluded.kind <> '' THEN excluded.kind ELSE discovered_resources.kind END,
+    size = CASE WHEN excluded.size > 0 THEN excluded.size ELSE discovered_resources.size END,
+    mime = CASE WHEN excluded.mime <> '' THEN excluded.mime ELSE discovered_resources.mime END,
+    document_id = CASE WHEN excluded.document_id > 0 THEN excluded.document_id ELSE discovered_resources.document_id END,
     last_seen_at = excluded.last_seen_at`,
-		resourceID, contentKey, title, norm, strings.ToLower(strings.TrimSpace(e.Facts.MediaKind)),
-		string(ParseOK), now, now,
+		resourceID, contentKey, suspectKey, title, norm,
+		strings.ToLower(strings.TrimSpace(e.Facts.MediaKind)),
+		e.Size, e.Mime, e.DocumentID, string(ParseOK), now, now,
 	); err != nil {
 		return false, fmt.Errorf("searchindex: upsert resource: %w", err)
 	}
@@ -504,14 +579,17 @@ ON CONFLICT(id) DO UPDATE SET
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO resource_sources
     (resource_id, source_id, chat_id, message_id, document_id, size, name, caption, link, seen_at, alive)
-VALUES (?,?,?,?,0,0,?,?,'',?,1)
+VALUES (?,?,?,?,?,?,?,?,'',?,1)
 ON CONFLICT(resource_id, source_id, message_id) DO UPDATE SET
     chat_id = CASE WHEN excluded.chat_id <> 0 THEN excluded.chat_id ELSE resource_sources.chat_id END,
+    document_id = CASE WHEN excluded.document_id > 0 THEN excluded.document_id ELSE resource_sources.document_id END,
+    size = CASE WHEN excluded.size > 0 THEN excluded.size ELSE resource_sources.size END,
     name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE resource_sources.name END,
     caption = CASE WHEN excluded.caption <> '' THEN excluded.caption ELSE resource_sources.caption END,
     alive = 1,
     seen_at = excluded.seen_at`,
-		resourceID, sourceID, chatID, msgID, e.Facts.FileName, e.Facts.Text, now,
+		resourceID, sourceID, chatID, msgID, e.DocumentID, e.Size,
+		e.Facts.FileName, e.Facts.Text, now,
 	); err != nil {
 		return false, fmt.Errorf("searchindex: upsert resource source: %w", err)
 	}
