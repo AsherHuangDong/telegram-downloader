@@ -45,6 +45,9 @@ const (
 const (
 	CandRefKindUsername  = "username"
 	CandRefKindPrivateID = "private_id"
+	// CandRefKindInvite 只出现在「被拒」的输出里：邀请链接本期不收库，
+	// 但要能明确告诉用户「你给的是邀请链接」而不是「用户名写错了」。
+	CandRefKindInvite = "invite"
 )
 
 // Candidate 是候选频道池里的一行。
@@ -78,8 +81,34 @@ func CandidateID(ref string) string {
 	return "cand:" + hex.EncodeToString(sum[:8])
 }
 
+// InviteRefHint 是「邀请链接本期不支持」的统一提示（CLI 与 store 共用一份，避免两处漂移）。
+const InviteRefHint = "邀请链接本期不支持：请先在 GUI 里加入该频道，再用 username 或带消息号的私有链接登记"
+
+// IsInviteRef 识别邀请链接形态：t.me/+hash、t.me/joinchat/hash（对协议、www、大小写、尾斜杠都不敏感）。
+//
+// 刻意不在 searchindex 里 import internal/telegram：依赖方向是 telegram → searchindex，不能反。
+func IsInviteRef(ref string) bool {
+	s := strings.ToLower(strings.TrimSpace(ref))
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	s = strings.TrimPrefix(s, "www.")
+	s = strings.TrimSuffix(s, "/")
+	for _, prefix := range []string{
+		"t.me/joinchat/", "t.me/+",
+		"telegram.me/joinchat/", "telegram.me/+",
+		"telegram.dog/joinchat/", "telegram.dog/+",
+	} {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // AddCandidate 登记一个候选频道。
 //
+// 邀请链接（t.me/+hash、t.me/joinchat/hash）一律拒：本期没有自动加入流程，
+// 收进来只会在采集时变成 join_required，等于把「链接形态不支持」伪装成「权限问题」。
 // 返回 created=false 表示这个 ref 之前就在池里（本次只更新 note / ref_kind，不动探活结论），
 // 这样 CLI 重复 add 是幂等的，不会把「已经探明 join_required」冲回 pending。
 func (s *Store) AddCandidate(ctx context.Context, ref, refKind, note, submittedBy string) (Candidate, bool, error) {
@@ -90,6 +119,10 @@ func (s *Store) AddCandidate(ctx context.Context, ref, refKind, note, submittedB
 	}
 	if refKind != "" && refKind != CandRefKindUsername && refKind != CandRefKindPrivateID {
 		return out, false, fmt.Errorf("%w: refKind=%q", ErrInvalid, refKind)
+	}
+	if IsInviteRef(ref) {
+		// 邀请链接本期不支持（r3 决策 2）：这里挡死，保证不会落 candidate_channels。
+		return out, false, fmt.Errorf("%w: %s", ErrInvalid, InviteRefHint)
 	}
 	if submittedBy == "" {
 		submittedBy = "user"
@@ -176,6 +209,10 @@ func (s *Store) ConfirmCandidate(ctx context.Context, ref, actorRef string) (str
 	}
 	if cand.AccessStatus == CandStatusInvalid {
 		return "", false, fmt.Errorf("%w: 候选 %q 已被判为 invalid（拒绝或频道不存在），不能晋升", ErrInvalid, ref)
+	}
+	if IsInviteRef(cand.Ref) {
+		// 邀请链接不晋升；即便池里已有这样的行（老数据），confirm 也必须拒。
+		return "", false, fmt.Errorf("%w: %s", ErrInvalid, InviteRefHint)
 	}
 
 	src := SourceChannel{

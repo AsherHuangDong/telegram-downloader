@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/gotd/td/telegram/peers"
@@ -64,6 +65,61 @@ type AcquiredPeer struct {
 	Title string
 	// PeerKind 是 channel / chat / user 之一。
 	PeerKind string
+	// MarkedChatID 是 Telegram 的「标记 ID」（频道为 -100xxxx），落 source_channels.chat_id 用。
+	// 与原始 channel id 的区别：原始 id 用于解析（ResolveChannelID），标记 id 用于跨工具对齐口径。
+	MarkedChatID int64
+}
+
+// MarkedChatID 把原始会话 ID 换算成标记 ID：频道/超级群 → -(1000000000000+raw)，
+// 其它（普通群、用户）保持原值不动。raw<=0 返回 0（表示未知，调用方不要覆盖库里的值）。
+func MarkedChatID(raw int64) int64 {
+	if raw <= 0 {
+		return 0
+	}
+	return -1000000000000 - raw
+}
+
+// IsInviteRef 判断一条 ref 是不是邀请链接（t.me/+hash、t.me/joinchat/hash）。
+//
+// 邀请链接本期不做自动加入（见 r3 决策 2），CLI 在 add/confirm 阶段就要拒掉，
+// 而不是收成 username 再在采集时才发现要加入。
+func IsInviteRef(raw string) bool {
+	_, kind, ok := NormalizeTextLink(raw)
+	return ok && kind == LinkKindInvite
+}
+
+// privateChatParts 解析私有链接的两种形态：t.me/c/<chatID> 与 t.me/c/<chatID>/<msgID>。
+//
+// 为什么不直接用 ParseChatLink：link.go 里私有链接必须带消息号（对「预览单条消息」是对的），
+// 但采集/探针只需要会话本身，`t.me/c/<chatID>` 这种没消息号的形态同样合法，必须支持。
+func privateChatParts(norm string) (chatID int64, msgID int, ok bool) {
+	s := strings.ToLower(strings.TrimSpace(norm))
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	s = strings.TrimPrefix(s, "www.")
+	if i := strings.IndexAny(s, "?"); i >= 0 {
+		s = s[:i]
+	}
+	s = strings.TrimSuffix(s, "/")
+	if !strings.HasPrefix(s, "t.me/c/") {
+		return 0, 0, false
+	}
+	segs := strings.Split(strings.TrimPrefix(s, "t.me/c/"), "/")
+	if len(segs) == 0 || len(segs) > 2 {
+		return 0, 0, false
+	}
+	id, err := strconv.ParseInt(segs[0], 10, 64)
+	if err != nil || id <= 0 {
+		return 0, 0, false
+	}
+	if len(segs) == 2 {
+		m, err := strconv.Atoi(segs[1])
+		if err != nil || m <= 0 {
+			return 0, 0, false
+		}
+		msgID = m
+	}
+	return id, msgID, true
 }
 
 // PeerAcquirer 是「链接 → peer」的入口。
@@ -123,7 +179,12 @@ func (a *PeerAcquirer) Acquire(ctx context.Context, raw string) (AcquiredPeer, e
 
 	link, err := ParseChatLink(norm)
 	if err != nil {
-		return out, fmt.Errorf("%w: %v", ErrPeerInvalid, err)
+		if cid, mid, okPrivate := privateChatParts(norm); okPrivate {
+			// 私有链接缺消息号也接受（采集只要会话）。
+			link = MessageLink{Raw: norm, InternalID: cid, MessageID: mid}
+		} else {
+			return out, fmt.Errorf("%w: %v", ErrPeerInvalid, err)
+		}
 	}
 	out.Link = link
 	out.Username = link.Username
@@ -159,6 +220,7 @@ func (a *PeerAcquirer) Acquire(ctx context.Context, raw string) (AcquiredPeer, e
 	if got.ChatID == 0 {
 		got.ChatID = link.InternalID
 	}
+	got.MarkedChatID = MarkedChatID(got.ChatID)
 	return got, nil
 }
 
@@ -176,6 +238,9 @@ func fillAcquired(out AcquiredPeer, peer peers.Peer) AcquiredPeer {
 		out.Username = un
 	}
 	out.PeerKind = peerKindOf(out.InputPeer)
+	if out.PeerKind == "channel" {
+		out.MarkedChatID = MarkedChatID(out.ChatID)
+	}
 	return out
 }
 

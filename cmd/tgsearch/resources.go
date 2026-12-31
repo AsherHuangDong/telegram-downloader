@@ -231,6 +231,11 @@ func runResources(f resFlags) int {
 			fmt.Fprintln(os.Stderr, "[tgsearch] -action add 需要 -ref")
 			return exitFail
 		}
+		// R5-2：邀请链接在这一步就拒，绝不收成 username 再等 crawl 报 join_required
+		// （那样会先建一个假源，等于把「形态不支持」伪装成「权限问题」）。
+		if searchindex.IsInviteRef(ref) {
+			return rejectInviteRef(ref, f, "add")
+		}
 		cand, created, err := st.AddCandidate(ctx, ref, candidateRefKind(ref), f.note, "user")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "[tgsearch] 登记候选失败:", err)
@@ -278,6 +283,10 @@ func runResources(f resFlags) int {
 		if ref == "" {
 			fmt.Fprintln(os.Stderr, "[tgsearch] -action confirm 需要 -ref")
 			return exitFail
+		}
+		// R5-2：confirm 同样拒（万一池里有老的邀请链接行，也绝不晋升成源）。
+		if searchindex.IsInviteRef(ref) {
+			return rejectInviteRef(ref, f, "confirm")
 		}
 		srcID, created, err := st.ConfirmCandidate(ctx, ref, osUser())
 		if err != nil {
@@ -461,7 +470,7 @@ func runCrawlOrProbe(ctx context.Context, f resFlags, action string) int {
 	fetcher := telegram.NewHistoryFetcher(client, peers)
 
 	if action == actProbe {
-		return runProbe(connCtx, f, ids, peers, fetcher)
+		return runProbe(connCtx, f, ids, peers, fetcher, st)
 	}
 
 	crawler := searchindex.NewCrawler(st, fetcher, nil)
@@ -470,10 +479,13 @@ func runCrawlOrProbe(ctx context.Context, f resFlags, action string) int {
 	outs := make([]crawlOut, 0, len(ids))
 	code := exitOK
 	for _, id := range ids {
-		// 采集前先现场解析 peer：失败就不进内核，直接把类型结论写进结果。
-		if _, _, perr := peers.InputPeer(connCtx, id); perr != nil {
-			out := crawlOut{SourceID: id}
+		peers.Forget(id)
+		// 采集前先现场解析 peer：失败就不进内核，但**结论照样落库**（R5-1：只打印不持久化是硬伤）。
+		_, got, perr := peers.InputPeer(connCtx, id)
+		out := crawlOut{SourceID: id}
+		if perr != nil {
 			applyPeerFailure(&out, perr)
+			persistAndReadBack(connCtx, st, id, verdictOf(perr), 0, &out.AccessStatus, &out.LastErrorKind)
 			outs = append(outs, out)
 			if code == exitOK {
 				code = exitCodeForErr(perr)
@@ -482,23 +494,22 @@ func runCrawlOrProbe(ctx context.Context, f resFlags, action string) int {
 		}
 
 		res, cerr := crawler.CrawlOnce(connCtx, id)
-		out := crawlOut{
-			SourceID:   id,
-			Pages:      res.Pages,
-			Messages:   res.Messages,
-			Inserted:   res.Inserted,
-			Updated:    res.Updated,
-			Resources:  res.Resources,
-			Hints:      res.Hints,
-			Stopped:    res.Stopped,
-			NextOffset: res.NextOffset,
-		}
+		out.Pages = res.Pages
+		out.Messages = res.Messages
+		out.Inserted = res.Inserted
+		out.Updated = res.Updated
+		out.Resources = res.Resources
+		out.Hints = res.Hints
+		out.Stopped = res.Stopped
+		out.NextOffset = res.NextOffset
 		if cerr != nil {
 			applyPeerFailure(&out, cerr)
 			if code == exitOK {
 				code = exitCodeForErr(cerr)
 			}
 		}
+		// resolve 阶段失败与 fetch 阶段失败走**同一个**持久化函数（不再两套）。
+		persistAndReadBack(connCtx, st, id, verdictOf(cerr), got.MarkedChatID, &out.AccessStatus, &out.LastErrorKind)
 		outs = append(outs, out)
 	}
 
@@ -529,11 +540,12 @@ type probeOut struct {
 	Error         string `json:"error,omitempty"`
 }
 
-// runProbe 逐个源做「现场解析 + 读一条」的只读探针。
+// runProbe 逐个源做「现场解析 + 读一条」的探针。
 //
-// 刻意不写库：access_status 由随后的 crawl 落（R3-2 的可恢复/不可恢复两分支在采集内核里）。
+// R5-1 起 probe **也落库**：probe 是用户加入频道后重新确认权限的手段，
+// 如果它不把 readable 写回去，join_required 的源就永远 enabled=0、永远没人去重探。
 func runProbe(ctx context.Context, f resFlags, ids []string, peers *telegram.SourcePeers,
-	fetcher *telegram.HistoryFetcher) int {
+	fetcher *telegram.HistoryFetcher, st *searchindex.Store) int {
 
 	outs := make([]probeOut, 0, len(ids))
 	code := exitOK
@@ -543,6 +555,7 @@ func runProbe(ctx context.Context, f resFlags, ids []string, peers *telegram.Sou
 		_, got, perr := peers.InputPeer(ctx, id)
 		if perr != nil {
 			applyProbeFailure(&out, perr)
+			persistAndReadBack(ctx, st, id, verdictOf(perr), 0, &out.AccessStatus, &out.LastErrorKind)
 			if code == exitOK {
 				code = exitCodeForErr(perr)
 			}
@@ -550,7 +563,7 @@ func runProbe(ctx context.Context, f resFlags, ids []string, peers *telegram.Sou
 			continue
 		}
 		out.PeerKind = got.PeerKind
-		out.ChatID = got.ChatID
+		out.ChatID = got.MarkedChatID
 		out.Title = got.Title
 
 		entries, ferr := fetcher.FetchPage(ctx, id, 0, 1)
@@ -559,11 +572,10 @@ func runProbe(ctx context.Context, f resFlags, ids []string, peers *telegram.Sou
 			if code == exitOK {
 				code = exitCodeForErr(ferr)
 			}
-			outs = append(outs, out)
-			continue
+		} else {
+			out.Messages = len(entries)
 		}
-		out.AccessStatus = string(searchindex.AccessReadable)
-		out.Messages = len(entries)
+		persistAndReadBack(ctx, st, id, verdictOf(ferr), got.MarkedChatID, &out.AccessStatus, &out.LastErrorKind)
 		outs = append(outs, out)
 	}
 
@@ -687,7 +699,142 @@ func taskID() string {
 	return fmt.Sprintf("tgsearch-crawl:%s:%d:%d", host, os.Getpid(), time.Now().UnixNano())
 }
 
+// accessVerdict 是「这一轮结束后要落库的最终访问结论」，probe 与 crawl 共用同一份。
+//
+// Status 为空串表示**不要改 access_status**（flood / 网络抖动这类瞬时错误不该污染权限结论）。
+type accessVerdict struct {
+	Status      searchindex.AccessStatus
+	ErrorKind   string
+	Recoverable bool // join_required：可恢复（人去 GUI 加入即可），落库时 enabled=0
+}
+
+// verdictOf 把一次采集/探针的错误映射成最终结论（CLI 输出的 accessStatus 也从这份结论读回）。
+//
+// 关键：unresolvable（链接合法但解析不到会话）与 invalid（链接本身不合格 / 频道确实没了）
+// 必须分开——前者重试有意义，后者重试无意义。
+func verdictOf(err error) accessVerdict {
+	switch {
+	case err == nil:
+		return accessVerdict{Status: searchindex.AccessReadable}
+	case errors.Is(err, searchindex.ErrChannelPrivate):
+		return accessVerdict{Status: searchindex.AccessJoinRequired, ErrorKind: "channel_private", Recoverable: true}
+	case telegram.IsPeerJoinRequired(err):
+		// 邀请链接（t.me/+hash、joinchat）是**链接形态不支持**，不是权限问题（R5-2）：
+		// 落 invalid，不能落 join_required —— 否则用户会以为「去 GUI 加入一下就好了」。
+		return accessVerdict{Status: searchindex.AccessInvalid, ErrorKind: "invite_link"}
+	case errors.Is(err, searchindex.ErrChannelInvalid):
+		return accessVerdict{Status: searchindex.AccessInvalid, ErrorKind: "channel_invalid"}
+	case telegram.IsPeerUnresolvable(err):
+		// 说明：v2 的 access_status CHECK 只有 unknown/readable/join_required/private/invalid，
+		// 没有 unresolvable 这个值（schema 冻结，不许加 v3）。所以状态落 unknown（**不是 invalid**，
+		// 避免把「解析不到」当成「频道没了」），真正的分类在 last_error_kind=unresolvable 上。
+		return accessVerdict{Status: searchindex.AccessUnknown, ErrorKind: "unresolvable"}
+	case telegram.IsPeerInvalid(err):
+		return accessVerdict{Status: searchindex.AccessInvalid, ErrorKind: "peer_invalid"}
+	default:
+		var flood *searchindex.ErrFloodWait
+		if errors.As(err, &flood) {
+			return accessVerdict{ErrorKind: "flood"}
+		}
+		return accessVerdict{ErrorKind: "network"}
+	}
+}
+
+// readSource 按 id 读一行的最终状态（与 -action sources 的字段完全一致）。
+func readSource(ctx context.Context, st *searchindex.Store, id string) (sourceOut, error) {
+	var s sourceOut
+	var enabled int
+	err := st.DB().QueryRowContext(ctx, `
+SELECT id, kind, ref, title, access_status, enabled, retry_count, next_retry_at, last_error_kind
+  FROM source_channels WHERE id = ?`, id).
+		Scan(&s.ID, &s.Kind, &s.Ref, &s.Title, &s.AccessStatus, &enabled,
+			&s.RetryCount, &s.NextRetryAt, &s.LastErrorKind)
+	if err != nil {
+		return s, err
+	}
+	s.Enabled = enabled != 0
+	return s, nil
+}
+
+// persistAccess 是**唯一的访问结论落库点**（probe 与 crawl、resolve 阶段与 fetch 阶段都走这里）。
+//
+// 规则（对应 r3 R4/R5 判据）：
+//   - readable：清空 last_error_kind/last_error_at，retry_count=0，next_retry_at=”，enabled=1；
+//   - join_required：access_status=join_required、enabled=0；不动 retry_count（加入是人工动作，不该被退避计数）；
+//   - invalid / unresolvable：retry_count=上一轮+1，next_retry_at 按 C3 的 RetryBackoff（1h/6h/24h/72h，
+//     第 4 次之后为空 = 停止自动重探）；
+//   - flood / network：只记 last_error_kind/at，不动 access_status、不动 enabled、不动 retry_count。
+//
+// chatID>0 时顺便把 chat_id 写成标记 ID（-100xxxx），保证与 GUI 侧口径一致。
+func persistAccess(ctx context.Context, st *searchindex.Store, sourceID string, v accessVerdict, chatID int64) (sourceOut, error) {
+	cur, err := readSource(ctx, st, sourceID)
+	if err != nil {
+		return cur, fmt.Errorf("读源当前状态失败: %w", err)
+	}
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339)
+
+	status := string(v.Status)
+	retry := cur.RetryCount
+	enabled := 0
+	if cur.Enabled {
+		enabled = 1
+	}
+	lastKind := v.ErrorKind
+	lastAt := nowStr
+	nextRetry := cur.NextRetryAt
+
+	switch {
+	case v.Status == searchindex.AccessReadable:
+		retry, enabled = 0, 1
+		lastKind, lastAt, nextRetry = "", "", ""
+	case status == "":
+		// 瞬时错误（flood / network）：不改状态、不改 enabled、不改退避，只记 last_error_kind/at。
+	case v.Recoverable:
+		enabled = 0
+		nextRetry = ""
+	default:
+		retry = cur.RetryCount + 1
+		nextRetry = searchindex.NextRetryAt(now, retry)
+	}
+
+	if _, err := st.DB().ExecContext(ctx, `
+UPDATE source_channels SET
+    access_status   = CASE WHEN ? <> '' THEN ? ELSE access_status END,
+    enabled         = ?,
+    retry_count     = ?,
+    next_retry_at   = ?,
+    last_error_kind = ?,
+    last_error_at   = ?,
+    chat_id         = CASE WHEN ? <> 0 THEN ? ELSE chat_id END,
+    updated_at      = ?
+ WHERE id = ?`,
+		status, status, enabled, retry, nextRetry, lastKind, lastAt,
+		chatID, chatID, nowStr, sourceID); err != nil {
+		return cur, fmt.Errorf("写访问结论失败: %w", err)
+	}
+	return readSource(ctx, st, sourceID)
+}
+
+// persistAndReadBack 落库，然后把**库里的最终值**填回输出。
+//
+// 为什么要读回：输出用内存值的话，写库失败（或压根没写）也看不出来，
+// 上一轮 R5 的硬伤就是这样「JSON 里对、库里全是 unknown」。
+func persistAndReadBack(ctx context.Context, st *searchindex.Store, id string, v accessVerdict,
+	chatID int64, status *string, kind *string) {
+
+	row, err := persistAccess(ctx, st, id, v, chatID)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "[tgsearch] 写访问结论失败（本次输出保留内存值，库里可能不一致）:", err)
+		return
+	}
+	*status = row.AccessStatus
+	*kind = row.LastErrorKind
+}
+
 // exitCodeForErr 把采集错误映射成退出码。
+//
+// 与 verdictOf 一一对应：unresolvable → 5（可重试），invalid → 4（重试无意义）。
 func exitCodeForErr(err error) int {
 	switch {
 	case err == nil:
@@ -697,7 +844,7 @@ func exitCodeForErr(err error) int {
 	case errors.Is(err, searchindex.ErrChannelInvalid):
 		return exitPeerInvalid
 	case telegram.IsPeerJoinRequired(err):
-		return exitPeerPrivate
+		return exitPeerInvalid // 邀请链接 = 链接形态不支持（invalid），不是「去加入一下」（R5-2）
 	case telegram.IsPeerUnresolvable(err):
 		return exitPeerUnresolvable
 	case telegram.IsPeerInvalid(err):
@@ -708,54 +855,38 @@ func exitCodeForErr(err error) int {
 }
 
 // applyPeerFailure 把失败写进 crawlOut（accessStatus / lastErrorKind / error）。
+//
+// 分类**只有 verdictOf 一份**：以前这里和 applyProbeFailure 各抄一套，结果两边都缺
+// peer_invalid 分支、unresolvable 还被写成 invalid。现在统一走 verdictOf。
 func applyPeerFailure(out *crawlOut, err error) {
+	v := verdictOf(err)
 	out.Error = err.Error()
-	switch {
-	case errors.Is(err, searchindex.ErrChannelPrivate):
-		out.AccessStatus = string(searchindex.AccessJoinRequired)
-		out.LastErrorKind = "channel_private"
-	case errors.Is(err, searchindex.ErrChannelInvalid):
-		out.AccessStatus = string(searchindex.AccessInvalid)
-		out.LastErrorKind = "channel_invalid"
-	case telegram.IsPeerJoinRequired(err):
-		out.AccessStatus = string(searchindex.AccessJoinRequired)
-		out.LastErrorKind = "invite_link"
-	case telegram.IsPeerUnresolvable(err):
-		out.AccessStatus = string(searchindex.AccessInvalid)
-		out.LastErrorKind = "unresolvable"
-	case telegram.IsPeerInvalid(err):
-		out.AccessStatus = string(searchindex.AccessInvalid)
-		out.LastErrorKind = "peer_invalid"
-	default:
-		var flood *searchindex.ErrFloodWait
-		if errors.As(err, &flood) {
-			out.LastErrorKind = "flood"
-			return
-		}
-		out.LastErrorKind = "network"
-	}
+	out.AccessStatus = string(v.Status)
+	out.LastErrorKind = v.ErrorKind
 }
 
 // applyProbeFailure 同 applyPeerFailure，只是写 probeOut。
 func applyProbeFailure(out *probeOut, err error) {
+	v := verdictOf(err)
 	out.Error = err.Error()
-	switch {
-	case errors.Is(err, searchindex.ErrChannelPrivate):
-		out.AccessStatus = string(searchindex.AccessJoinRequired)
-		out.LastErrorKind = "channel_private"
-	case errors.Is(err, searchindex.ErrChannelInvalid):
-		out.AccessStatus = string(searchindex.AccessInvalid)
-		out.LastErrorKind = "channel_invalid"
-	case telegram.IsPeerJoinRequired(err):
-		out.AccessStatus = string(searchindex.AccessJoinRequired)
-		out.LastErrorKind = "invite_link"
-	case telegram.IsPeerUnresolvable(err):
-		out.AccessStatus = string(searchindex.AccessInvalid)
-		out.LastErrorKind = "unresolvable"
-	default:
-		out.AccessStatus = string(searchindex.AccessUnknown)
-		out.LastErrorKind = "network"
-	}
+	out.AccessStatus = string(v.Status)
+	out.LastErrorKind = v.ErrorKind
+}
+
+// rejectInviteRef 是 add / confirm 遇到邀请链接的统一出口：打提示、写 JSON、exit 1，
+// 且**不写 candidate_channels、不写 source_channels**（这一步根本没碰库）。
+func rejectInviteRef(ref string, f resFlags, action string) int {
+	fmt.Fprintln(os.Stderr, "[tgsearch]", searchindex.InviteRefHint)
+	_ = emitJSON(map[string]any{
+		"status":   "INVITE_UNSUPPORTED",
+		"ref":      ref,
+		"refKind":  searchindex.CandRefKindInvite,
+		"action":   action,
+		"error":    searchindex.InviteRefHint,
+		"actor":    "human",
+		"actorRef": osUser(),
+	}, f.out)
+	return exitFail
 }
 
 // actionList 返回可用动作（帮助文案与报错共用一份，避免两处漂移）。

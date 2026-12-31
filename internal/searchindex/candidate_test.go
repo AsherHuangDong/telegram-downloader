@@ -309,3 +309,50 @@ SELECT COUNT(*) FROM maintenance_log WHERE op = ? AND target = ? AND actor = ? A
 		t.Fatalf("缺少审计行 op=%s target=%s actor=%s actorRef=%s", op, target, actor, actorRef)
 	}
 }
+
+// TestC5CandidateRejectsInviteRef R5-2 的 store 层防线：邀请链接既不能进候选池，也不能被晋升成源。
+//
+// CLI 在 add/confirm 之前就拒了，这里测的是「就算有人从别的入口调 store 也照样拒」。
+func TestC5CandidateRejectsInviteRef(t *testing.T) {
+	s, _ := openTemp(t)
+	ctx := context.Background()
+
+	for _, ref := range []string{"t.me/+AbCdEf12345", "https://t.me/joinchat/AbCdEf12345"} {
+		if _, _, err := s.AddCandidate(ctx, ref, CandRefKindUsername, "", "tester"); !errors.Is(err, ErrInvalid) {
+			t.Errorf("AddCandidate(%q) 应返回 ErrInvalid，实际 %v", ref, err)
+		}
+	}
+	if n := count(t, s, `SELECT COUNT(*) FROM candidate_channels`); n != 0 {
+		t.Errorf("candidate_channels 应有 0 行，实际 %d", n)
+	}
+
+	// 老数据：绕过 AddCandidate 直接塞一行邀请链接候选，confirm 仍必须拒。
+	if _, err := s.DB().ExecContext(ctx, `
+INSERT INTO candidate_channels (id, ref, ref_kind, note, submitted_by, created_at)
+VALUES ('candlegacy', 't.me/+AbCdEf12345', 'username', '', 'legacy', '2026-12-31T00:00:00Z')`); err != nil {
+		t.Fatalf("seed legacy row: %v", err)
+	}
+	if _, _, err := s.ConfirmCandidate(ctx, "t.me/+AbCdEf12345", "tester"); !errors.Is(err, ErrInvalid) {
+		t.Errorf("ConfirmCandidate 应返回 ErrInvalid，实际 %v", err)
+	}
+	if n := count(t, s, `SELECT COUNT(*) FROM source_channels`); n != 0 {
+		t.Errorf("source_channels 应有 0 行，实际 %d", n)
+	}
+}
+
+// TestC5IsInviteRef 邀请链接识别边界。
+func TestC5IsInviteRef(t *testing.T) {
+	yes := []string{"t.me/+x1", "https://t.me/+x1", "https://t.me/joinchat/x1",
+		"HTTPS://T.ME/+X1", "www.t.me/+x1", "t.me/joinchat/x1/"}
+	for _, ref := range yes {
+		if !IsInviteRef(ref) {
+			t.Errorf("%q 应识别为邀请链接", ref)
+		}
+	}
+	no := []string{"t.me/durov", "@durov", "t.me/c/123/1", "https://t.me/s/chan", ""}
+	for _, ref := range no {
+		if IsInviteRef(ref) {
+			t.Errorf("%q 不该被识别为邀请链接", ref)
+		}
+	}
+}

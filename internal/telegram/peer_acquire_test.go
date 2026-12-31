@@ -5,6 +5,7 @@ package telegram
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -282,6 +283,151 @@ func TestPeerKindOf(t *testing.T) {
 	for _, tc := range cases {
 		if got := peerKindOf(tc.in); got != tc.want {
 			t.Errorf("peerKindOf(%T) = %q, 期望 %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestAcquirePeerPrivateLinkWithoutMessageID R5-3：t.me/c/<id>（无消息号）也要能解析。
+func TestAcquirePeerPrivateLinkWithoutMessageID(t *testing.T) {
+	p := newFakePeer()
+	r := &fakeResolver{peer: p}
+	var gotID int64
+	a := &PeerAcquirer{
+		Resolver: r,
+		ByID: func(_ context.Context, chatID int64) (tg.InputPeerClass, error) {
+			gotID = chatID
+			return &tg.InputPeerChannel{ChannelID: chatID, AccessHash: 7}, nil
+		},
+	}
+	got, err := a.Acquire(context.Background(), "https://t.me/c/1234567890")
+	if err != nil {
+		t.Fatalf("无消息号私有链接应当接受，实际报错: %v", err)
+	}
+	if gotID != 1234567890 {
+		t.Errorf("ByID 收到 chatID = %d, 期望 1234567890（原始正数 ID 用于解析）", gotID)
+	}
+	if got.Link.MessageID != 0 {
+		t.Errorf("Link.MessageID = %d, 期望 0", got.Link.MessageID)
+	}
+	if got.ChatID != 777 {
+		t.Errorf("ChatID = %d, 期望 777", got.ChatID)
+	}
+	if want := int64(-1000000000777); got.MarkedChatID != want {
+		t.Errorf("MarkedChatID = %d, 期望 %d（标记 ID，落库口径）", got.MarkedChatID, want)
+	}
+}
+
+// TestAcquirePeerPrivateLinkShapes 两种私有链接形态（带/不带消息号）都要认同一个会话。
+func TestAcquirePeerPrivateLinkShapes(t *testing.T) {
+	cases := []struct {
+		ref     string
+		wantID  int64
+		wantMsg int
+	}{
+		{"https://t.me/c/1234567890", 1234567890, 0},
+		{"t.me/c/1234567890", 1234567890, 0},
+		{"t.me/c/1234567890/", 1234567890, 0},
+		{"https://t.me/c/1234567890/42", 1234567890, 42},
+		{"t.me/c/1234567890/42?thread=9", 1234567890, 42},
+	}
+	for _, tc := range cases {
+		var gotID int64
+		a := &PeerAcquirer{
+			Resolver: &fakeResolver{peer: newFakePeer()},
+			ByID: func(_ context.Context, chatID int64) (tg.InputPeerClass, error) {
+				gotID = chatID
+				return &tg.InputPeerChannel{ChannelID: chatID}, nil
+			},
+		}
+		got, err := a.Acquire(context.Background(), tc.ref)
+		if err != nil {
+			t.Errorf("%s: 期望成功，实际 %v", tc.ref, err)
+			continue
+		}
+		if gotID != tc.wantID {
+			t.Errorf("%s: ByID chatID = %d, 期望 %d", tc.ref, gotID, tc.wantID)
+		}
+		if got.Link.MessageID != tc.wantMsg {
+			t.Errorf("%s: MessageID = %d, 期望 %d", tc.ref, got.Link.MessageID, tc.wantMsg)
+		}
+	}
+}
+
+// TestAcquirePeerPrivateUnresolvableNotInvalid R5-3：解析不到是 unresolvable，不是 invalid。
+func TestAcquirePeerPrivateUnresolvableNotInvalid(t *testing.T) {
+	for _, ref := range []string{"t.me/c/1234567890", "t.me/c/1234567890/42"} {
+		a := &PeerAcquirer{
+			Resolver: &fakeResolver{peer: newFakePeer()},
+			ByID: func(_ context.Context, _ int64) (tg.InputPeerClass, error) {
+				return nil, errors.New("not_found")
+			},
+		}
+		_, err := a.Acquire(context.Background(), ref)
+		if err == nil {
+			t.Fatalf("%s: 期望报错，实际 nil", ref)
+		}
+		if !IsPeerUnresolvable(err) {
+			t.Errorf("%s: 期望 ErrPeerUnresolvable，实际 %v", ref, err)
+		}
+		if IsPeerInvalid(err) {
+			t.Errorf("%s: 不能被判成 ErrPeerInvalid（重试有意义）", ref)
+		}
+	}
+}
+
+// TestAcquirePeerPrivateMalformedIsInvalid 只有「链接形态本身非法」才判 invalid。
+func TestAcquirePeerPrivateMalformedIsInvalid(t *testing.T) {
+	for _, ref := range []string{"t.me/c/abc", "t.me/c/0", "t.me/c/", "t.me/c/1/x", ""} {
+		a := &PeerAcquirer{
+			Resolver: &fakeResolver{peer: newFakePeer()},
+			ByID: func(_ context.Context, _ int64) (tg.InputPeerClass, error) {
+				return &tg.InputPeerChannel{ChannelID: 1}, nil
+			},
+		}
+		_, err := a.Acquire(context.Background(), ref)
+		if !IsPeerInvalid(err) {
+			t.Errorf("%s: 期望 ErrPeerInvalid，实际 %v", ref, err)
+		}
+	}
+}
+
+// TestMarkedChatID 覆盖标记 ID 换算（频道负数、其它原样、未知返回 0）。
+func TestMarkedChatID(t *testing.T) {
+	cases := []struct {
+		raw  int64
+		want int64
+	}{
+		{1234567890, -1001234567890},
+		{1, -1000000000001},
+		{0, 0},
+		{-5, 0},
+	}
+	for _, tc := range cases {
+		if got := MarkedChatID(tc.raw); got != tc.want {
+			t.Errorf("MarkedChatID(%d) = %d, 期望 %d", tc.raw, got, tc.want)
+		}
+	}
+}
+
+// TestIsInviteRef 邀请链接识别（R5-2 早拒的依据）。
+func TestIsInviteRef(t *testing.T) {
+	invites := []string{
+		"t.me/+AbCdEf12345", "https://t.me/+AbCdEf12345", "HTTPS://T.ME/+AbCdEf12345",
+		"t.me/joinchat/AbCdEf12345", "https://t.me/joinchat/AbCdEf12345/",
+		"www.t.me/+AbCdEf12345",
+	}
+	for _, ref := range invites {
+		if !IsInviteRef(ref) {
+			t.Errorf("%q 应识别为邀请链接", ref)
+		}
+	}
+	others := []string{
+		"t.me/durov", "@durov", "durov", "t.me/c/1234567890",
+		"t.me/c/1234567890/42", "https://t.me/s/some_channel", "",
+	}
+	for _, ref := range others {
+		if IsInviteRef(ref) {
+			t.Errorf("%q 不该被当成邀请链接", ref)
 		}
 	}
 }

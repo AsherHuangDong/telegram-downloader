@@ -30,6 +30,8 @@ bin\tgsearch.exe -mode resources -action crawl -source search:durov
 
 预期：`{sourceId,pages,messages,inserted,updated,resources,hints,stopped,nextOffset}`；`stopped` 是 C3 内核的真实取值：`done`（已到最早）/ `page_limit`（撞 20 页上限）/ `msg_limit`（撞 2000 条上限）/ `permission`（私有或无效）/ `flood`（FLOOD_WAIT 重试用尽）/ `error`（其它错误）。权限类失败另带 `accessStatus`/`lastErrorKind`/`error`。
 
+**从 R5 起，`accessStatus` 是「从库里读回来的最终值」，不是内存值**——也就是说 JSON 里出现 `accessStatus:"readable"` 就证明它已经写进 `source_channels` 了（可用第 1 条交叉验证）。
+
 ## 3. 同一个源再跑一遍（R2 幂等）
 
 ```
@@ -38,13 +40,15 @@ bin\tgsearch.exe -mode resources -action crawl -source search:durov
 
 预期：`inserted=0`、`resources=0`；`stats` 里 `indexedMessages`/`discoveredResources` 行数不增长（`updated` 视是否有新消息而定）。
 
-## 4. 只读探针（不写资源，只探可读性）
+## 4. 只读探针（不写资源，会写访问结论）
 
 ```
 bin\tgsearch.exe -mode resources -action probe -source search:durov
 ```
 
-预期：`{sourceId,ref,chatId,chatKind,peerKind,ok,accessStatus,lastErrorKind}`；失败时退出码 3/4/5 与 `accessStatus`（`join_required`/`invalid`/`unresolvable`）一致。
+预期：`{sourceId,accessStatus,lastErrorKind,peerKind,chatId,title,messages,error}`；失败时退出码 3/4/5 与 `accessStatus`（`join_required`/`invalid`/`unknown`）一致。
+
+**probe 从 R5 起也落库**：它是「用户去 GUI 加入频道后重新确认」的手段，探通了就把 `access_status=readable`、`enabled=1` 写回去（否则 join_required 的源永远 enabled=0，永远没人重探）。探针只读消息、不写资源与断点。
 
 ## 5. 对全部启用的源跑一轮
 
@@ -169,3 +173,66 @@ bin\tgsearch.exe -chat durov -q 测试 -limit 5
 ```
 
 预期：与 v0.2.4 完全同形（`{chatId,chatTitle,hits,hasMore,kind,meta,query,scanned,total}`）；`-mode` 留空即老路径。
+
+## 16. 邀请链接：add / confirm 阶段就拒，且一行不写（R5-2）
+
+```
+bin\tgsearch.exe -mode resources -action add -db "%TEMP%\si-probe\index.db" -ref "t.me/+AbCdEf12345"
+```
+```
+bin\tgsearch.exe -mode resources -action confirm -db "%TEMP%\si-probe\index.db" -ref "t.me/+AbCdEf12345"
+```
+```
+bin\tgsearch.exe -mode resources -action candidates -db "%TEMP%\si-probe\index.db"
+```
+
+预期：两条都**exit=1**，stderr 一行 `邀请链接本期不支持：请先在 GUI 里加入该频道，再用 username 或带消息号的私有链接登记`，JSON `{"status":"INVITE_UNSUPPORTED","refKind":"invite",…}`。第三条应输出 `[]`——`candidate_channels` 与 `source_channels` 都没有新增行（不能把邀请链接收成 `username` 再等 crawl 报 `join_required`，那等于先建一个假源）。
+
+`t.me/joinchat/<hash>` 同样是邀请链接，行为一致。
+
+## 17. 私有链接的两种形态（R5-3）
+
+不带消息号（以前会被当「非法链接」）：
+
+```
+bin\tgsearch.exe -mode resources -action crawl -db "%TEMP%\si-probe\index.db" -session-dir "%APPDATA%\TelegramDownloader\session" -source search:privA
+```
+
+带消息号：
+
+```
+bin\tgsearch.exe -mode resources -action crawl -db "%TEMP%\si-probe\index.db" -session-dir "%APPDATA%\TelegramDownloader\session" -source search:privB
+```
+
+两个源分别登记（先 `-action add -ref t.me/c/<chatid>` 与 `-action add -ref t.me/c/<chatid>/<msgid>`，再 `confirm`）后，预期：
+
+- 两种形态都映射到同一个会话：`chatID = -(1000000000000 + <chatid>)`（标记 ID 口径，与 GUI 侧一致），走同一个 acquirePeer / resolvePeer；
+- 解析得到 → 正常采集，`accessStatus:"readable"`、`enabled=1`；
+- 解析不到 → **exit=5**、`accessStatus:"unknown"`、`lastErrorKind:"unresolvable"`、`retryCount=1`、`nextRetryAt` 非空；
+  > 说明：v2 的 `access_status` 枚举只有 `unknown/readable/join_required/private/invalid`，没有 `unresolvable`，而 schema 已冻结。所以状态落 `unknown`（**不是 `invalid`**，避免把「解析不到」当成「频道没了」），分类落在 `last_error_kind` 上。
+- 只有「链接形态本身非法」（`t.me/c/abc`、`t.me/c/0`、`t.me/c/`）才 `accessStatus:"invalid"` + **exit=4**。
+
+全程不读也不写 `source_channels.access_hash` / `candidate_channels.access_hash`（库内 hash 只做诊断）。
+
+## 18. 访问结论确实落库（R5-1）：crawl 前后看 `-action sources`
+
+失败样本（私有频道没加入）：
+
+```
+bin\tgsearch.exe -mode resources -action crawl -db "%TEMP%\si-probe\index.db" -session-dir "%APPDATA%\TelegramDownloader\session" -source search:privC
+bin\tgsearch.exe -mode resources -action sources -db "%TEMP%\si-probe\index.db"
+```
+
+预期（这是 r3 的 R4/R5 判据，以前**根本没落库**、库里一直是 `unknown/enabled=1/retry=0`）：
+
+| 情况 | JSON `accessStatus` | 库里 `access_status` | `enabled` | `retryCount` | `nextRetryAt` |
+| --- | --- | --- | --- | --- | --- |
+| 采集成功 | readable | readable | 1 | 0（清零） | 空（清空） |
+| 需加入（`CHANNEL_PRIVATE`，如未加入的 megagroup） | join_required | join_required | **0** | 不动 | 空 |
+| 邀请链接（crawl 防御分支，正常走不到） | invalid | invalid | 保持 | +1 | 1h/6h/24h/72h，第 4 次后空 |
+| 解析不到 | unknown | unknown | 保持 | +1 | 1h/6h/24h/72h，第 4 次后空 |
+| 链接非法 / 频道没了 | invalid | invalid | 保持 | +1 | 1h/6h/24h/72h，第 4 次后空 |
+| FLOOD_WAIT / 网络抖动 | （不出现） | 不变 | 不变 | 不变 | 不变 |
+
+成功那一行最值得看：先让某个源 `join_required`（enabled=0），去 GUI 加入后跑 `-action probe`，再 `-action sources`，应看到它回到 `accessStatus:"readable"`、`enabled:true`。
+
