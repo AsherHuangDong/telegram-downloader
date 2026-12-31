@@ -143,9 +143,15 @@ Vite 开发服务器在 `http://localhost:9245`，改前端即时生效；改 Go
 
 # 不指定频道：在账号能访问的全部会话里搜（等价于前端 chatId=0），每条命中自带所属会话
 .\bin\tgsearch.exe -global -q "剧名" -limit 100 -out result.json
+
+# 翻页：一次连翻 2 页；或拿上一份结果里的 nextCursor 接着往下翻
+.\bin\tgsearch.exe -global -q "剧名" -kind media -limit 100 -pages 2 -out result.json
+.\bin\tgsearch.exe -global -q "剧名" -kind media -limit 100 -cursor '1798314621|3472522363|channel|3835748' -out result2.json
 ```
 
-`-chat` 接受 `t.me/xxx`、`https://t.me/xxx`、`@name` 或数字 ID（PowerShell 里 `@name` 容易被吃成参数，建议用 `t.me/xxx`）。`-chat` 可以留空，或直接给 `-global`：这时走 `messages.searchGlobal`，在全部会话里搜，`hits[]` 的每一条都带 `chatId / chatTitle / chatUsername / chatKind`（顶层 `chatId=0`、`chatTitle=全部会话`），调用方据此决定从哪个会话下载。`-kind` 取 `all / media / photo / document`（实测全局搜索配 `document` 服务器不给结果，跨会话搜请用默认 `all` 或 `media`）。结果 JSON 的字段固定为 `chatId / chatTitle / query / kind / total / scanned / hasMore / hits[]`，`hits[].album[]` 带相册里每个文件的 `id / kind / file / ext / size / duration / width / height / text`。
+`-pages` / `-cursor` 也适用于单频道（`-chat`）搜索。输出里多了 `pages`（这次实际翻了几页）和 `nextCursor`（下一页游标，空 = 到底）。只有「一页且不带游标」才走直连，翻页/续翻一律走本地会话库（下载器开着时是只读快照，`meta.status=PARTIAL_SUCCESS`），单页约 11–13 秒。**`-out` 是「证据包装」三段**（`# tgsearch-evidence v1` 头 / meta / payload），脚本别对整个文件 `json.load`，跳过 `#` 行后取 payload。
+
+`-chat` 接受 `t.me/xxx`、`https://t.me/xxx`、`@name` 或数字 ID（PowerShell 里 `@name` 容易被吃成参数，建议用 `t.me/xxx`）。`-chat` 可以留空，或直接给 `-global`：这时走 `messages.searchGlobal`，在全部会话里搜，`hits[]` 的每一条都带 `chatId / chatTitle / chatUsername / chatKind`（顶层 `chatId=0`、`chatTitle=全部会话`），调用方据此决定从哪个会话下载。`-kind` 取 `all / media / photo / document`（实测全局搜索配 `document` 服务器不给结果，跨会话搜请用默认 `all` 或 `media`）。结果 JSON 的字段固定为 `chatId / chatTitle / query / kind / total / scanned / hasMore / pages / nextCursor / hits[]`（`pages`、`nextCursor` 是 2026-12-31 新增，旧字段不变），`hits[].album[]` 带相册里每个文件的 `id / kind / file / ext / size / duration / width / height / text`。
 
 ### 资源索引子命令：`-mode resources`（v0.3.0 阶段功能）
 

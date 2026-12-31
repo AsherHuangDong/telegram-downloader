@@ -497,9 +497,13 @@ func judgeStale(m *readMeta, threshold int) {
 	}
 }
 
-func run(chatRef, query, kind string, limit, seconds int, outPath string) error {
-	// 优先直连下载器进程内的只读接口：不碰会话库，也没有快照窗口期。
-	if dc, derr := newDirect(directMode); derr == nil {
+// runDirect 优先直连下载器进程内的只读接口：不碰会话库，也没有快照窗口期。
+//
+// handled=false 表示「这次别直连、走本地会话库」（接口连不上，或 -direct off）。
+// 翻页（-pages>1）与带游标的续翻不走这条：只读接口没有游标。
+func runDirect(chatRef, query, kind string, limit int, outPath string) (bool, error) {
+	dc, derr := newDirect(directMode)
+	if derr == nil {
 		start := time.Now()
 		body, err := dc.search(context.Background(), searchReq{Chat: chatRef, Query: query, Kind: kind, Limit: limit})
 		if err == nil {
@@ -510,8 +514,8 @@ func run(chatRef, query, kind string, limit, seconds int, outPath string) error 
 			_ = json.Unmarshal(body, &brief)
 			meta := newMeta("direct")
 			meta.Status = statusSuccess
-			if err := writeResult(attachMeta(body, meta), outPath, meta); err != nil {
-				return meta.fail(statusUnknown, err)
+			if werr := writeResult(attachMeta(body, meta), outPath, meta); werr != nil {
+				return true, meta.fail(statusUnknown, werr)
 			}
 			where := outPath
 			if where == "" {
@@ -519,16 +523,29 @@ func run(chatRef, query, kind string, limit, seconds int, outPath string) error 
 			}
 			fmt.Printf("[tgsearch] 直连 %s | 命中 %d 条 | -> %s（%s）\n",
 				brief.ChatTitle, len(brief.Hits), where, time.Since(start).Round(time.Millisecond))
-			return nil
+			return true, nil
 		}
 		if strings.EqualFold(directMode, "on") {
-			return &statusError{code: statusResourceMissing, err: fmt.Errorf("直连失败: %w", err)}
+			return true, &statusError{code: statusResourceMissing, err: fmt.Errorf("直连失败: %w", err)}
 		}
 		fmt.Fprintln(os.Stderr, "[tgsearch] 直连失败，回落本地会话库:", err)
-	} else if strings.EqualFold(directMode, "on") {
-		return &statusError{code: statusResourceMissing, err: derr}
-	} else if strings.EqualFold(directMode, "auto") && !silentDirectMiss(derr) {
+		return false, nil
+	}
+	if strings.EqualFold(directMode, "on") {
+		return true, &statusError{code: statusResourceMissing, err: derr}
+	}
+	if strings.EqualFold(directMode, "auto") && !silentDirectMiss(derr) {
 		fmt.Fprintln(os.Stderr, "[tgsearch] 未直连，走本地会话库:", derr)
+	}
+	return false, nil
+}
+
+func run(chatRef, query, kind, cursor string, pages, limit, seconds int, outPath string) error {
+	// 直连只支持「一页、不带游标」：下载器进程内的只读接口没有翻页游标。
+	if pages <= 1 && strings.TrimSpace(cursor) == "" {
+		if handled, err := runDirect(chatRef, query, kind, limit, outPath); handled {
+			return err
+		}
 	}
 
 	client, ctx, cancel, closeAll, meta, err := openClient(seconds)
@@ -548,49 +565,102 @@ func run(chatRef, query, kind string, limit, seconds int, outPath string) error 
 		chatID, chatTitle = ref.ID, ref.Title
 	}
 
-	page, err := client.SearchMessages(ctx, telegram.SearchQuery{
-		ChatID: chatID,
-		Query:  query,
-		Kind:   kind,
-		Limit:  limit,
-	})
-	if err != nil {
-		return meta.fail(statusUnknown, fmt.Errorf("搜索失败: %w", err))
+	// 翻页：一次 SearchMessages 只负责凑够 -limit 条命中，想要更多就带着游标接着往下翻。
+	// 追更那种「先看第一页，认不出再往下」的用法靠它，不必每次都把全量翻完。
+	maxPages := pages
+	if maxPages <= 0 {
+		maxPages = 1
+	}
+	if maxPages > 10 {
+		maxPages = 10
+	}
+	q := telegram.SearchQuery{ChatID: chatID, Query: query, Kind: kind, Limit: limit}
+	cur := telegram.ParseSearchCursor(cursor)
+	if global {
+		q.OffsetRate, q.OffsetPeerID, q.OffsetPeerKind, q.OffsetID = cur.Rate, cur.PeerID, cur.PeerKind, cur.OffsetID
+	} else {
+		q.OffsetID = cur.OffsetID
+	}
+
+	hits := make([]outHit, 0, limit)
+	seen := make(map[string]bool, limit)
+	scanned, total, more, done := 0, 0, false, 0
+	nextCursor := ""
+	for p := 0; p < maxPages; p++ {
+		page, serr := client.SearchMessages(ctx, q)
+		if serr != nil {
+			if p == 0 {
+				return meta.fail(statusUnknown, fmt.Errorf("搜索失败: %w", serr))
+			}
+			// 后面几页失败不该让整次搜索失败：已经拿到的命中照常返回。
+			fmt.Fprintf(os.Stderr, "[tgsearch] 第 %d 页失败（已拿到 %d 条，先返回）：%v\n", p+1, len(hits), serr)
+			break
+		}
+		done++
+		scanned += page.Scanned
+		if page.Total > total {
+			total = page.Total
+		}
+		more = page.HasMore
+		for _, h := range page.Hits {
+			// 跨页边界上服务端可能重复返回同一条，按「会话 + 消息 ID」去重。
+			key := fmt.Sprintf("%d|%d", h.ChatID, h.Message.ID)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			album := make([]outMedia, 0, len(h.Album))
+			for _, m := range h.Album {
+				album = append(album, mediaOf(m))
+			}
+			if len(album) == 0 {
+				album = append(album, mediaOf(h.Message))
+			}
+			hits = append(hits, outHit{
+				ID:           h.Message.ID,
+				Text:         h.Message.Text,
+				Date:         h.Message.Date,
+				Grouped:      h.Message.GroupedID,
+				Album:        album,
+				ChatID:       h.ChatID,
+				ChatTitle:    h.ChatName,
+				ChatUsername: h.ChatUsername,
+				ChatKind:     h.ChatKind,
+			})
+		}
+
+		if global {
+			nextCursor = telegram.FormatSearchCursor(telegram.SearchCursor{
+				Rate: page.NextRate, PeerID: page.NextPeerID, PeerKind: page.NextPeerKind, OffsetID: page.NextOffsetID,
+			})
+			q.OffsetRate, q.OffsetPeerID, q.OffsetPeerKind, q.OffsetID =
+				page.NextRate, page.NextPeerID, page.NextPeerKind, page.NextOffsetID
+			if !page.HasMore || (page.NextPeerID == 0 && page.NextOffsetID == 0) {
+				break
+			}
+		} else {
+			nextCursor = fmt.Sprintf("0|%d|chat|%d", chatID, page.OldestID)
+			if !page.HasMore || page.OldestID == 0 {
+				break
+			}
+			q.OffsetID = page.OldestID
+		}
 	}
 	judgeStale(&meta, staleAfterSeconds)
-
-	hits := make([]outHit, 0, len(page.Hits))
-	for _, h := range page.Hits {
-		album := make([]outMedia, 0, len(h.Album))
-		for _, m := range h.Album {
-			album = append(album, mediaOf(m))
-		}
-		if len(album) == 0 {
-			album = append(album, mediaOf(h.Message))
-		}
-		hits = append(hits, outHit{
-			ID:           h.Message.ID,
-			Text:         h.Message.Text,
-			Date:         h.Message.Date,
-			Grouped:      h.Message.GroupedID,
-			Album:        album,
-			ChatID:       h.ChatID,
-			ChatTitle:    h.ChatName,
-			ChatUsername: h.ChatUsername,
-			ChatKind:     h.ChatKind,
-		})
-	}
 
 	payload := map[string]any{
 		"chatId":    chatID,
 		"chatTitle": chatTitle,
 		"query":     query,
 		"kind":      kind,
-		"total":     page.Total,
-		"scanned":   page.Scanned,
-		"hasMore":   page.HasMore,
-		"hits":      hits,
-		"meta":      meta,
+		"total":     total,
+		"scanned":   scanned,
+		"hasMore":   more,
+		"pages":     done,
+		// nextCursor 原样传给下一次 -cursor 就能接着往下翻（全局是 rate|peer|kind|id）。
+		"nextCursor": nextCursor,
+		"hits":       hits,
+		"meta":       meta,
 	}
 	body, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -603,7 +673,7 @@ func run(chatRef, query, kind string, limit, seconds int, outPath string) error 
 	if err := writeResult(body, outPath, meta); err != nil {
 		return meta.fail(statusUnknown, fmt.Errorf("写结果失败: %w", err))
 	}
-	fmt.Printf("[tgsearch] %s | 命中 %d 条 | %s | -> %s\n", chatTitle, len(hits), meta.Status, outPath)
+	fmt.Printf("[tgsearch] %s | 命中 %d 条（%d 页）| %s | -> %s\n", chatTitle, len(hits), done, meta.Status, outPath)
 	return nil
 }
 
@@ -825,9 +895,9 @@ func main() {
 	// 避免与上面原有的 -limit / -global 语义混淆。
 	searchQuery := flag.String("query", "", "资源模式 -action search：搜索关键词")
 	scope := flag.String("scope", "all", "资源模式 -action search：channels=只搜频道（可翻页）/ joined=频道+群组全域（快）/ all=同 joined")
-	pages := flag.Int("pages", 2, "资源模式 -action search：翻几页（每页最多 -limit 条）")
+	pages := flag.Int("pages", 0, "翻几页：旧模式默认 1；资源模式 -action search 默认 2（每页凑够 -limit 条命中）")
 	maxChats := flag.Int("max-chats", 200, "资源模式 -action search：-per-channel 深度模式最多扫多少个已加入频道")
-	searchCursor := flag.String("cursor", "", "资源模式 -action search：续翻游标（上一次输出的 nextCursor 原样带回）")
+	searchCursor := flag.String("cursor", "", "续翻游标：旧模式传上次输出的 nextCursor；-action search 传 nextCursor")
 	perChannel := flag.Bool("per-channel", false, "资源模式 -action search：逐个已加入频道 messages.search（慢，深挖用）")
 	flag.Parse()
 	directMode = *direct
@@ -867,7 +937,7 @@ func main() {
 		// 因为追更清单允许「不填频道」，但必须提示一句，免得用户以为是单频道结果。
 		fmt.Fprintln(os.Stderr, "[tgsearch] 没给 -chat，按 -global 处理：在全部会话里搜")
 	}
-	if err := run(*chat, *query, *kind, *limit, *seconds, *out); err != nil {
+	if err := run(*chat, *query, *kind, *searchCursor, *pages, *limit, *seconds, *out); err != nil {
 		fmt.Fprintln(os.Stderr, "[tgsearch] 失败:", errText(err))
 		os.Exit(1)
 	}

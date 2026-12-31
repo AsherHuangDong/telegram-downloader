@@ -35,3 +35,7 @@ Thumbs.db
 .vscode/
 *.swp
 .gocache/
+
+# go build ./cmd/... 直接落在仓库根时的产物
+/tgsearch.exe
+/telegram-downloader.exe
