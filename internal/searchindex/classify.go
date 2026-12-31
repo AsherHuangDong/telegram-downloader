@@ -11,8 +11,9 @@ package searchindex
 //
 //	第一步  有媒体 → 按 MediaKind 归类，**媒体优先**。正文里出现 ".mp4" 也不改判文本类。
 //	第二步  无媒体 → 文本三级判定，命中即止：
-//	        ① 强特征：Text 或 FileName 出现 .mp4/.mkv/.avi/.ts/.m3u8（大小写不敏感）
-//	           → text_listing（只看后缀，不看长度）；
+//	        ① 强特征：Text 或 FileName 出现 .mp4/.mkv/.avi/.m3u8（大小写不敏感）
+//	           → text_listing（只看后缀，不看长度）；.ts 另有收紧条件：`.ts` 之前
+//	           1..20 个字符内要有阿拉伯数字或「集」，否则不算命中（见 R2-2）；
 //	        ② 组合特征：4 个弱特征（W1..W4）命中 >= 2 个 → text_listing；
 //	        ③ 只命中 1 个弱特征 → unknown_text（**不是** text_listing，不得当资源、不得写 listing_hints）；
 //	        ④ 命中 0 个弱特征 → text_note。
@@ -23,6 +24,7 @@ package searchindex
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -62,10 +64,23 @@ const (
 	ClassTextNote MsgClass = "text_note"
 )
 
-// 强特征后缀：出现即判文本清单，与环境无关。
-var listingSuffixes = []string{".mp4", ".mkv", ".avi", ".ts", ".m3u8"}
+// 强特征后缀 = 一组「宽松后缀」+ 一个「收紧后缀」。
+//
+// 宽松（出现即算）：.mp4 / .mkv / .avi / .m3u8 —— 它们在日常文本里几乎不会误出现。
+// 收紧（R2-2）：.ts 在英文里太常见（notes.ts、list.ts、vite.config.ts），
+// 必须带文件名特征才算：`.ts` 之前 1..20 个字符内出现阿拉伯数字或「集」。
+// 反例：notes.ts / list.ts 更新了 / the notes.ts file → 不得命中；
+// 正例：01.ts / 第1集.ts / episode01.ts / EP12.TS → 必须命中。
+var listingLooseSuffixes = []string{".mp4", ".mkv", ".avi", ".m3u8"}
 
-// W1 的两种时间轴形态。两种都算，次数合计。
+const (
+	// listingTSMarker 是收紧匹配的后缀本体。
+	listingTSMarker = ".ts"
+	// listingTSWindow 是「往前看多少个 rune」的窗口（含 1，不含 0）。
+	listingTSWindow = 20
+)
+
+// W1 的两种时间轴形态。两种都算，**但按位置合并**：同一段文本被两条正则同时命中只算 1 次。
 var (
 	// 形态一：[12:34] / [01:02:03]
 	reBracketTime = regexp.MustCompile(`\[\d{1,2}:\d{2}(:\d{2})?\]`)
@@ -131,21 +146,55 @@ func WantsListingHint(c MsgClass) bool {
 	return c == ClassTextListing
 }
 
-// hasListingSuffix 判断文本里是否出现清单后缀（大小写不敏感）。
+// hasListingSuffix 判断文本里是否出现清单后缀。
 //
-// 刻意只看「出现」不看「是不是合法文件名」：清单帖里常见「01.mp4 提取码」这种写法，
+// 宽松后缀只看「出现」不看「是不是合法文件名」：清单帖里常见「01.mp4 提取码」这种写法，
 // 文件名边界本来就不可靠，把判据放宽到「出现过后缀」才有召回。
+// .ts 例外，必须走 hasTSListing 的文件名特征判断（理由见 listingLooseSuffixes 注释）。
 func hasListingSuffix(s string) bool {
 	if s == "" {
 		return false
 	}
 	low := strings.ToLower(s)
-	for _, suf := range listingSuffixes {
+	for _, suf := range listingLooseSuffixes {
 		if strings.Contains(low, suf) {
 			return true
 		}
 	}
-	return false
+	return hasTSListing(low)
+}
+
+// hasTSListing 判断 .ts 是否「像文件名」：每个 `.ts` 出现位置往前 1..20 个 rune 内
+// 必须出现阿拉伯数字或「集」字。
+//
+// 为什么按「每个出现位置」而不是「整段里有没有数字」：一段里既有 notes.ts 又有第1集
+// 的帖子确实该判清单（第1集 那处命中即可），但「正文别处恰好有个数字」不能给 notes.ts 背书。
+func hasTSListing(low string) bool {
+	from := 0
+	for {
+		i := strings.Index(low[from:], listingTSMarker)
+		if i < 0 {
+			return false
+		}
+		pos := from + i
+
+		// 取 `.ts` 之前最多 window 个 rune（rune 安全，中文/emoji 不会算错长度）。
+		prefix := []rune(low[:pos])
+		start := len(prefix) - listingTSWindow
+		if start < 0 {
+			start = 0
+		}
+		for _, c := range prefix[start:] {
+			if (c >= '0' && c <= '9') || c == '集' {
+				return true
+			}
+		}
+
+		from = pos + len(listingTSMarker)
+		if from >= len(low) {
+			return false
+		}
+	}
 }
 
 // weakFeatureHits 返回 4 个弱特征里命中了几个（W1..W4，每个最多算 1）。
@@ -178,12 +227,46 @@ func weakFeatureHits(text string) int {
 	return hits
 }
 
-// timeAxisHits 统计时间轴出现次数。两条正则是「形态」而非「互斥」：
-// 带方括号的完整时间（如 [01:02:03]）会同时被两条正则计入，因此合计可能比肉眼条数多。
-// 这是对需求字面「两种形态都算，合计 >= 2 次」的直接实现；若后续要按「时间轴条数」去重，
-// 应改在 W1 内部做区间合并，而不是放宽其它规则。
+// timeAxisHits 统计时间轴出现次数：两条正则的结果按**位置**合并去重。
+//
+// 为什么要合并：带方括号的完整时间（如 [01:02:03]）会被两条正则各命中一次，
+// 直接相加会把「一条时间轴」算成 2 次，导致「[00:12:34] 下载 t.me/abc/7」这种普通帖
+// 同时命中 W1+W2 被判 text_listing（R2 修正前的真实误报）。
+//
+// 规则：区间重叠（同一段文本）→ 只算 1 次；位置不同（即使时间值相同）→ 各算 1 次。
+// 例：`[00:12:34]` → 1；`[00:01:02] [00:03:04]` → 2；`[00:12:34] 00:15:00` → 2。
 func timeAxisHits(text string) int {
-	return len(reBracketTime.FindAllStringIndex(text, -1)) + len(reBareTime.FindAllStringIndex(text, -1))
+	spans := make([][2]int, 0, 4)
+	for _, re := range []*regexp.Regexp{reBracketTime, reBareTime} {
+		for _, m := range re.FindAllStringIndex(text, -1) {
+			spans = append(spans, [2]int{m[0], m[1]})
+		}
+	}
+	if len(spans) == 0 {
+		return 0
+	}
+	// 按起点升序（起点相同按终点升序），再一遍扫描合并重叠区间。
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i][0] != spans[j][0] {
+			return spans[i][0] < spans[j][0]
+		}
+		return spans[i][1] < spans[j][1]
+	})
+	n := 0
+	lastEnd := -1
+	for _, s := range spans {
+		if s[0] >= lastEnd {
+			// 与上一个区间不重叠 → 新的时间轴。
+			n++
+			lastEnd = s[1]
+			continue
+		}
+		if s[1] > lastEnd {
+			// 部分重叠 → 仍属同一段，只延长区间，不计数。
+			lastEnd = s[1]
+		}
+	}
+	return n
 }
 
 // splitLines 按 \n 切行，顺手去掉行尾的 \r（Windows 换行），并丢弃末尾空行带来的空串。

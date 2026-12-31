@@ -144,13 +144,119 @@ func TestUnknownTextBoundaries(t *testing.T) {
 	if n := timeAxisHits(onlyW1); n != 2 {
 		t.Fatalf("timeAxisHits(onlyW1) = %d, want 2", n)
 	}
-	// 带方括号的完整时间会被两条正则各计入一次（合计 2），仍只算「一个弱特征」→ unknown_text。
-	// 这是对「两种形态都算、合计 >= 2 次」的字面实现，行为在此锁死，避免日后被悄悄改松。
-	if n := timeAxisHits("[00:12:34]"); n != 2 {
-		t.Fatalf("timeAxisHits([00:12:34]) = %d, want 2（字面实现：两条正则各 1）", n)
+	// 【R2-1 已取代旧断言】旧实现里 [00:12:34] 被两条正则各计一次（合计 2），
+	// 那是 R2 修正前对「合计 >= 2 次」的字面实现，真实效果是把「一条时间轴」算成两次。
+	// 现在按位置合并去重：同一段文本只算 1 次 → W1 不成立 → 0 个弱特征 → text_note。
+	if n := timeAxisHits("[00:12:34]"); n != 1 {
+		t.Fatalf("timeAxisHits([00:12:34]) = %d, want 1（R2-1 位置去重）", n)
 	}
-	if got := Classify(MsgFacts{Text: "[00:12:34]"}); got != ClassUnknownText {
-		t.Fatalf("单条方括号时间 = %q, want %q（W1 命中但只有 1 个弱特征）", got, ClassUnknownText)
+	if got := Classify(MsgFacts{Text: "[00:12:34]"}); got != ClassTextNote {
+		t.Fatalf("单条方括号时间 = %q, want %q（W1 不成立，0 个弱特征）", got, ClassTextNote)
+	}
+}
+
+// R2-1：W1 两条正则的结果必须按**位置**合并去重，同一个时间不能算两次。
+func TestTimeAxisPositionDedup(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		hits int
+		cls  MsgClass
+	}{
+		{"单个方括号完整时间", "[00:12:34]", 1, ClassTextNote},
+		{"两个不同位置（时间值不同）", "[00:01:02] [00:03:04]", 2, ClassUnknownText},
+		{"两行两个方括号时间", "[00:01:02]\n[00:03:04]", 2, ClassUnknownText},
+		{"一个方括号 + 一个裸写（时间值相同也算两处）", "[00:12:34] 00:12:34", 2, ClassUnknownText},
+		{"两个裸写", "00:01:02\n00:03:04", 2, ClassUnknownText},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := timeAxisHits(c.text); got != c.hits {
+				t.Fatalf("timeAxisHits(%q) = %d, want %d", c.text, got, c.hits)
+			}
+			if got := Classify(MsgFacts{Text: c.text}); got != c.cls {
+				t.Fatalf("Classify(%q) = %q, want %q", c.text, got, c.cls)
+			}
+		})
+	}
+}
+
+// R2-1 关键回归：一条时间轴 + 一条链接的普通帖，修正前是 text_listing，现在必须停在 unknown_text。
+func TestTimeAxisPlusLinkIsNotListing(t *testing.T) {
+	// 反例（本次要修掉的误报）：W1 因双计成立 + W2 成立 = 2 个弱特征 → 曾被判 text_listing。
+	if got := Classify(MsgFacts{Text: "[00:12:34] 下载 t.me/abc/7"}); got != ClassUnknownText {
+		t.Fatalf("一条时间轴+一条链接 = %q, want %q（R2-1 关键回归）", got, ClassUnknownText)
+	}
+	// 正例：真有两个不同位置的时间轴 + 一条链接 = 2 个弱特征 → text_listing。
+	if got := Classify(MsgFacts{Text: "[00:01:02]\n[00:03:04]\nt.me/abc/7"}); got != ClassTextListing {
+		t.Fatalf("两条时间轴+一条链接 = %q, want %q", got, ClassTextListing)
+	}
+	// 另一条不该被收紧误杀的正例：W2 + W3。
+	if got := Classify(MsgFacts{Text: "😀第一集\n🎬第二集\n🔥第三集\n看 t.me/abc/7"}); got != ClassTextListing {
+		t.Fatalf("W2+W3 组合 = %q, want %q", got, ClassTextListing)
+	}
+}
+
+// R2-2 反例：.ts 只出现在普通英文/文件名里，不得命中强特征（Text 与 FileName 两条通路）。
+func TestTSSuffixRejectsPlainWords(t *testing.T) {
+	bad := []string{
+		"notes.ts",
+		"list.ts 更新了",
+		"the notes.ts file",
+		"今天的 notes.ts 我放共享盘了",
+		"vite.config.ts 里改了配置",
+		"objects.ts 编译报错",
+	}
+	for _, s := range bad {
+		t.Run("Text/"+s, func(t *testing.T) {
+			if got := Classify(MsgFacts{Text: s}); got != ClassTextNote {
+				t.Fatalf("Text=%q → %q, want %q（.ts 不得凭出现就命中）", s, got, ClassTextNote)
+			}
+		})
+		t.Run("FileName/"+s, func(t *testing.T) {
+			if got := Classify(MsgFacts{FileName: s}); got != ClassTextNote {
+				t.Fatalf("FileName=%q → %q, want %q（.ts 不得凭出现就命中）", s, got, ClassTextNote)
+			}
+		})
+	}
+}
+
+// R2-2 正例：带集号特征的 .ts 必须仍然命中（Text 与 FileName 两条通路，含大小写）。
+func TestTSSuffixAcceptsEpisodeForms(t *testing.T) {
+	good := []string{"01.ts", "第1集.ts", "episode01.ts", "EP12.TS", "第12集.ts", "修仙-01.ts"}
+	for _, s := range good {
+		t.Run("Text/"+s, func(t *testing.T) {
+			if got := Classify(MsgFacts{Text: s}); got != ClassTextListing {
+				t.Fatalf("Text=%q → %q, want %q", s, got, ClassTextListing)
+			}
+		})
+		t.Run("FileName/"+s, func(t *testing.T) {
+			if got := Classify(MsgFacts{FileName: s}); got != ClassTextListing {
+				t.Fatalf("FileName=%q → %q, want %q", s, got, ClassTextListing)
+			}
+		})
+	}
+
+	// 同一段里既有普通 .ts 又有集号 .ts：只要有一处像文件名，仍应命中。
+	if got := Classify(MsgFacts{Text: "先看 notes.ts\n再下 第1集.ts"}); got != ClassTextListing {
+		t.Fatalf("混合文本 → %q, want %q", got, ClassTextListing)
+	}
+}
+
+// R2-2 回归护栏：其余四个后缀保持宽松，不许因为收紧 .ts 被动收窄。
+func TestLooseSuffixesUnchanged(t *testing.T) {
+	cases := []string{"1.MP4", "1.MKV", "1.M3U8", "1.avi", "预告.mp4 提取码 abc", "改名的 2.mkv"}
+	for _, s := range cases {
+		t.Run("Text/"+s, func(t *testing.T) {
+			if got := Classify(MsgFacts{Text: s}); got != ClassTextListing {
+				t.Fatalf("Text=%q → %q, want %q（宽松后缀不许被 .ts 收紧牵连）", s, got, ClassTextListing)
+			}
+		})
+		t.Run("FileName/"+s, func(t *testing.T) {
+			if got := Classify(MsgFacts{FileName: s}); got != ClassTextListing {
+				t.Fatalf("FileName=%q → %q, want %q", s, got, ClassTextListing)
+			}
+		})
 	}
 }
 
@@ -164,7 +270,8 @@ func TestWeakFeatureSingleHits(t *testing.T) {
 		features string
 	}{
 		{name: "W1 两条裸时间轴", text: "00:01:02\n00:03:04", want: 1, features: "W1"},
-		{name: "W1 一条方括号时间（合计 2 次）", text: "[00:12:34]", want: 1, features: "W1"},
+		// R2-1 后：单个 [HH:MM:SS] 按位置去重只算 1 次 → W1 不成立（0 个弱特征）。
+		{name: "W1 一条方括号时间（去重后只 1 次）", text: "[00:12:34]", want: 0, features: "无（R2-1 去重）"},
 		{name: "W2 t.me 链接", text: "看这里 t.me/abc/7", want: 1, features: "W2"},
 		{name: "W3 三行 emoji 开头", text: "😀第一集\n🎬第二集\n🔥第三集", want: 1, features: "W3"},
 		{name: "W4 三行且有一行超 50 字",
