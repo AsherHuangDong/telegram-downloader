@@ -316,6 +316,16 @@ func TestT06PageLimit(t *testing.T) {
 	if got := count(t, s, `SELECT COUNT(*) FROM indexed_messages WHERE source_id = ?`, src); got != 20 {
 		t.Errorf("indexed_messages = %d, 期望 20", got)
 	}
+	cs, ok, err2 := s.LoadCrawlState(ctx, src)
+	if err2 != nil || !ok {
+		t.Fatalf("LoadCrawlState: %v ok=%v", err2, ok)
+	}
+	if cs.Phase != PhasePartial {
+		t.Errorf("phase = %q, 期望 %q（撞 20 页上限不是「正在采」）", cs.Phase, PhasePartial)
+	}
+	if cs.NextOffset != int(res.NextOffset) {
+		t.Errorf("库里 next_offset = %d, 期望 %d（与结果一致）", cs.NextOffset, res.NextOffset)
+	}
 }
 
 // TestT06MessageLimit 验证：fetcher 超发（每页 150 条）时，撞 2000 条上限即停。
@@ -352,6 +362,141 @@ func TestT06MessageLimit(t *testing.T) {
 	if res.NextOffset <= 0 {
 		t.Errorf("NextOffset = %d, 期望 > 0（指向第 2001 条的上界）", res.NextOffset)
 	}
+	cs, ok, err2 := s.LoadCrawlState(ctx, src)
+	if err2 != nil || !ok {
+		t.Fatalf("LoadCrawlState: %v ok=%v", err2, ok)
+	}
+	if cs.Phase != PhasePartial {
+		t.Errorf("phase = %q, 期望 %q（撞 2000 条上限）", cs.Phase, PhasePartial)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// C5-1 phase 与停止原因必须一致：done→idle、撞上限→partial、失败→error
+// ---------------------------------------------------------------------------
+
+// TestC5PhaseReflectsStopped 验证 crawl_state.phase 不会停在 'running'（「正在采」的假象）。
+func TestC5PhaseReflectsStopped(t *testing.T) {
+	ctx := context.Background()
+
+	loadPhase := func(t *testing.T, s *Store, src string) (string, int64) {
+		t.Helper()
+		cs, ok, err := s.LoadCrawlState(ctx, src)
+		if err != nil {
+			t.Fatalf("LoadCrawlState: %v", err)
+		}
+		if !ok {
+			t.Fatalf("没有任何 crawl_state 行")
+		}
+		return cs.Phase, int64(cs.NextOffset)
+	}
+
+	t.Run("done→idle", func(t *testing.T) {
+		s, _ := openTemp(t)
+		src := newSource(t, s, 7201)
+		ff := &fakeFetcher{pages: pageMap(map[int64][]PageEntry{
+			0: {videoPE(300, "p-done-300.mp4"), videoPE(299, "p-done-299.mp4")},
+		})}
+		res, err := NewCrawler(s, ff, newClock()).CrawlOnce(ctx, src)
+		if err != nil {
+			t.Fatalf("CrawlOnce: %v", err)
+		}
+		if res.Stopped != StoppedDone {
+			t.Fatalf("Stopped = %q, 期望 %q", res.Stopped, StoppedDone)
+		}
+		if phase, next := loadPhase(t, s, src); phase != PhaseIdle || next != 299 {
+			t.Errorf("phase=%q next_offset=%d, 期望 idle / 299", phase, next)
+		}
+	})
+
+	t.Run("page_limit→partial 且 next_offset 指未采部分", func(t *testing.T) {
+		s, _ := openTemp(t)
+		src := newSource(t, s, 7202)
+		ff := &fakeFetcher{pages: func(off int64, _ int) []PageEntry {
+			if off == 0 {
+				return []PageEntry{videoPE(1000, "p-page-1000.mp4")}
+			}
+			return []PageEntry{videoPE(off-1, "p-page-"+itoa(int(off-1))+".mp4")}
+		}}
+		res, err := NewCrawler(s, ff, newClock()).CrawlOnce(ctx, src)
+		if err != nil {
+			t.Fatalf("CrawlOnce: %v", err)
+		}
+		if res.Stopped != StoppedPageLimit {
+			t.Fatalf("Stopped = %q, 期望 %q", res.Stopped, StoppedPageLimit)
+		}
+		phase, next := loadPhase(t, s, src)
+		if phase != PhasePartial {
+			t.Errorf("phase = %q, 期望 %q（撞上限不是还在跑）", phase, PhasePartial)
+		}
+		if next != res.NextOffset || next != 981 {
+			t.Errorf("next_offset = %d (res=%d), 期望 981（第 21 页首条 980 的上界）", next, res.NextOffset)
+		}
+
+		// 再跑一轮：从 partial 的 next_offset 接着采，采空后必须回到 idle。
+		ff2 := &fakeFetcher{pages: pageMap(map[int64][]PageEntry{})}
+		res2, err := NewCrawler(s, ff2, newClock()).CrawlOnce(ctx, src)
+		if err != nil {
+			t.Fatalf("第二圈 CrawlOnce: %v", err)
+		}
+		if res2.Stopped != StoppedDone {
+			t.Errorf("第二圈 Stopped = %q, 期望 %q", res2.Stopped, StoppedDone)
+		}
+		if len(ff2.calls) == 0 || ff2.calls[0].offsetID != 981 {
+			t.Errorf("第二圈首次 offset = %+v, 期望 981（接着未采部分，不从 0 重来）", ff2.calls)
+		}
+		if phase, next := loadPhase(t, s, src); phase != PhaseIdle || next != 981 {
+			t.Errorf("第二圈 phase=%q next_offset=%d, 期望 idle / 981", phase, next)
+		}
+	})
+
+	t.Run("msg_limit→partial", func(t *testing.T) {
+		s, _ := openTemp(t)
+		src := newSource(t, s, 7203)
+		const perPage = 150
+		ff := &fakeFetcher{pages: func(_ int64, call int) []PageEntry {
+			start := int64(5000) - int64(call-1)*perPage
+			out := make([]PageEntry, 0, perPage)
+			for i := 0; i < perPage; i++ {
+				out = append(out, videoPE(start-int64(i), "p-msg-"+itoa(int(start)-i)+".mp4"))
+			}
+			return out
+		}}
+		res, err := NewCrawler(s, ff, newClock()).CrawlOnce(ctx, src)
+		if err != nil {
+			t.Fatalf("CrawlOnce: %v", err)
+		}
+		if res.Stopped != StoppedMsgLimit {
+			t.Fatalf("Stopped = %q, 期望 %q", res.Stopped, StoppedMsgLimit)
+		}
+		if phase, next := loadPhase(t, s, src); phase != PhasePartial || next != res.NextOffset {
+			t.Errorf("phase=%q next_offset=%d (res=%d), 期望 partial / %d", phase, next, res.NextOffset, res.NextOffset)
+		}
+	})
+
+	t.Run("flood→error", func(t *testing.T) {
+		s, _ := openTemp(t)
+		src := newSource(t, s, 7204)
+		ff := &fakeFetcher{err: &ErrFloodWait{Seconds: 5}}
+		if _, err := NewCrawler(s, ff, newClock()).CrawlOnce(ctx, src); err == nil {
+			t.Fatalf("期望返回 error，实际 nil")
+		}
+		if phase, _ := loadPhase(t, s, src); phase != PhaseError {
+			t.Errorf("phase = %q, 期望 %q", phase, PhaseError)
+		}
+	})
+
+	t.Run("其它取页错误→error", func(t *testing.T) {
+		s, _ := openTemp(t)
+		src := newSource(t, s, 7205)
+		ff := &fakeFetcher{err: errors.New("boom-network")}
+		if _, err := NewCrawler(s, ff, newClock()).CrawlOnce(ctx, src); err == nil {
+			t.Fatalf("期望返回 error，实际 nil")
+		}
+		if phase, _ := loadPhase(t, s, src); phase != PhaseError {
+			t.Errorf("phase = %q, 期望 %q（网络错误不许留在 running）", phase, PhaseError)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------

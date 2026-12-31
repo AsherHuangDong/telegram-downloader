@@ -1,6 +1,6 @@
-# Phase C4 真样本 runbook（tgsearch 资源子命令）
+# Phase C 真样本 runbook（tgsearch 资源子命令，最终版）
 
-purpose: 在真实登录态 + 真实索引库上跑一遍 v0.3.0 资源发现链路，逐条留证。
+purpose: 在真实登录态 + 真实索引库上跑一遍 v0.3.0 资源发现链路，逐条留证。本文件覆盖 C4 → R6 的全部整改与 C5 的 phase 语义，命令可直接粘。
 前提：`bin\tgsearch.exe` 已构建（`go build -o bin\tgsearch.exe .\cmd\tgsearch`）；命令在仓库根执行；库路径默认走 `%APPDATA%\TelegramDownloader`，不写死用户名。
 纪律：除 `-action crawl/probe` 外都不连 Telegram；`-action crawl` 需要 kv.db 不被 GUI 独占（GUI 退出后再跑，或按第 9 条看 GUI 在跑时的报错样子）。
 
@@ -287,5 +287,25 @@ bin\tgsearch.exe -mode resources -action sources -db "%TEMP%\si-probe\migrate.db
 3. `-action sources` / `-action stats` 行为照旧（字段没变）。
 4. 新枚举能写：跑 `-action crawl` 解析不到的私有链接，`-action sources` 里能看到 `accessStatus:"unresolvable"`；文本类消息的 `parse_status` 会出现 `needs_review` / `skipped_listing`。
 5. 旧二进制门禁：拿 v2 版 `tgsearch.exe` 打开这个 v3 库 → 立刻失败（`库结构版本 3，程序支持到 2`），不会半懂不懂地读写。回退只能用第 1 步那份 `pre-v3` 备份（或 GUI 自带备份）。
+
+## 20. 采集进度 `crawl_state.phase` 怎么看（C5-1）
+
+`phase` 记录这一轮采到哪一步，**不是**访问结论（后者在 `source_channels.access_status`）。撞上单轮上限时它落 `partial` 而不是留在 `running`——`running` 只用于「页事务正在推进」。
+
+| `stopped` | `crawl_state.phase` | `next_offset` |
+| --- | --- | --- |
+| `done` | `idle` | 已到频道最早（下一轮探到底即 done） |
+| `page_limit`（20 页） | `partial` | 第 21 页首条的上界，续采从这里起 |
+| `msg_limit`（2000 条） | `partial` | 第 2001 条的上界 |
+| `flood` / `permission` / `error`（含网络） | `error` | 不前进，下一轮重试同一页 |
+
+想直接看库里的值（任意 SQLite 只读工具打开索引库即可，`tgsearch` 不打印这一列）：
+
+```sql
+SELECT source_id, phase, next_offset, scanned, updated_at, note FROM crawl_state;
+```
+
+判据：一条 `stopped=page_limit` 的源，跑完之后 `phase` 必须是 `partial`、`next_offset` 等于那次输出的 `nextOffset`；再跑一轮（没有新料时）应变成 `idle`，且第二次取页的 offset 等于上一次的 `nextOffset`（不从 0 重来）。
+
 
 

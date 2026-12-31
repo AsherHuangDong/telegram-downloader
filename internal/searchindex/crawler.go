@@ -46,6 +46,17 @@ const (
 	StoppedError      = "error"      // 其它错误
 )
 
+// crawl_state.phase 取值：本轮采集处在哪个阶段（不是访问结论，后者在 source_channels.access_status）。
+//
+// C5-1 修一个语义毛病：撞 20 页/2000 条上限时不能留在 running——那会被读成「正在采」，
+// 实际是「本轮到点了、还有没采的部分」，所以落 partial，next_offset 指向上界。
+const (
+	PhaseIdle    = "idle"    // 已到频道最早，本轮采完
+	PhaseRunning = "running" // 正在采（每页事务里推进）
+	PhasePartial = "partial" // 撞页/条上限，还有未采部分，next_offset 指向未采部分的上界
+	PhaseError   = "error"   // 本轮失败（限流/权限/网络），可重试
+)
+
 // ErrFloodWait 是 Telegram 的 FLOOD_WAIT 限流。
 //
 // 用类型而不是字符串：调用方用 errors.As 取 Seconds，绝不解析错误文本。
@@ -227,7 +238,7 @@ func (c *Crawler) CrawlOnce(ctx context.Context, sourceID string) (CrawlResult, 
 		written, werr := c.writePage(ctx, sourceID, src, entries, nextOffset)
 		if werr != nil {
 			res.Stopped = StoppedError
-			phaseErr := c.setStatePhase(context.WithoutCancel(ctx), sourceID, "error", werr.Error())
+			phaseErr := c.setStatePhase(context.WithoutCancel(ctx), sourceID, PhaseError, werr.Error())
 			return res, errors.Join(werr, phaseErr)
 		}
 		res.Pages++
@@ -258,8 +269,15 @@ func (c *Crawler) CrawlOnce(ctx context.Context, sourceID string) (CrawlResult, 
 	if err := c.reconcileCursor(ctx, sourceID); err != nil {
 		return res, err
 	}
-	if res.Stopped == StoppedDone {
-		if err := c.setStatePhase(ctx, sourceID, "idle", ""); err != nil {
+	// 收尾 phase：done → idle；撞上限 → partial（next_offset 已指向未采部分的上界）。
+	// flood / permission / error 三种在 stopOnFetchError 里已经落 error，这里不覆盖。
+	switch res.Stopped {
+	case StoppedDone:
+		if err := c.setStatePhase(ctx, sourceID, PhaseIdle, ""); err != nil {
+			return res, err
+		}
+	case StoppedPageLimit, StoppedMsgLimit:
+		if err := c.setStatePhase(ctx, sourceID, PhasePartial, ""); err != nil {
 			return res, err
 		}
 	}
@@ -279,7 +297,7 @@ func (c *Crawler) stopOnFetchError(ctx context.Context, sourceID string, src sou
 		// 重试用尽：不前进 offset，记 error + last_error_kind=flood，等下一轮再来。
 		res.Stopped = StoppedFlood
 		persistErr := c.recordSourceError(ctx, sourceID, "flood", src.RetryCount)
-		phaseErr := c.setStatePhase(ctx, sourceID, "error", err.Error())
+		phaseErr := c.setStatePhase(ctx, sourceID, PhaseError, err.Error())
 		return res, errors.Join(err, persistErr, phaseErr)
 
 	case errors.Is(err, ErrChannelPrivate):
@@ -288,7 +306,7 @@ func (c *Crawler) stopOnFetchError(ctx context.Context, sourceID string, src sou
 		// 等用户加回来还得靠重扫重建，代价远大于留一行「源当前不可读」。
 		res.Stopped = StoppedPermission
 		persistErr := c.setAccessStatus(ctx, sourceID, AccessJoinRequired)
-		phaseErr := c.setStatePhase(ctx, sourceID, "error", err.Error())
+		phaseErr := c.setStatePhase(ctx, sourceID, PhaseError, err.Error())
 		return res, errors.Join(err, persistErr, phaseErr)
 
 	case errors.Is(err, ErrChannelInvalid):
@@ -297,13 +315,15 @@ func (c *Crawler) stopOnFetchError(ctx context.Context, sourceID string, src sou
 		res.Stopped = StoppedPermission
 		persistErr := c.setAccessStatus(ctx, sourceID, AccessInvalid)
 		delErr := c.softDeleteSource(ctx, sourceID, "invalid")
-		phaseErr := c.setStatePhase(ctx, sourceID, "error", err.Error())
+		phaseErr := c.setStatePhase(ctx, sourceID, PhaseError, err.Error())
 		return res, errors.Join(err, persistErr, delErr, phaseErr)
 
 	default:
 		res.Stopped = StoppedError
 		persistErr := c.recordSourceError(ctx, sourceID, "network", src.RetryCount)
-		return res, errors.Join(err, persistErr)
+		// 网络类错误也要把 phase 落成 error：留在 running 会被读成「还在采」。
+		phaseErr := c.setStatePhase(ctx, sourceID, PhaseError, err.Error())
+		return res, errors.Join(err, persistErr, phaseErr)
 	}
 }
 

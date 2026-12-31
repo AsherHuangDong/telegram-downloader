@@ -147,6 +147,46 @@ Vite 开发服务器在 `http://localhost:9245`，改前端即时生效；改 Go
 
 `-chat` 接受 `t.me/xxx`、`https://t.me/xxx`、`@name` 或数字 ID（PowerShell 里 `@name` 容易被吃成参数，建议用 `t.me/xxx`）。`-chat` 可以留空，或直接给 `-global`：这时走 `messages.searchGlobal`，在全部会话里搜，`hits[]` 的每一条都带 `chatId / chatTitle / chatUsername / chatKind`（顶层 `chatId=0`、`chatTitle=全部会话`），调用方据此决定从哪个会话下载。`-kind` 取 `all / media / photo / document`（实测全局搜索配 `document` 服务器不给结果，跨会话搜请用默认 `all` 或 `media`）。结果 JSON 的字段固定为 `chatId / chatTitle / query / kind / total / scanned / hasMore / hits[]`，`hits[].album[]` 带相册里每个文件的 `id / kind / file / ext / size / duration / width / height / text`。
 
+### 资源索引子命令：`-mode resources`（v0.3.0 阶段功能）
+
+`-mode resources` 在本地建一份**资源索引库**（数据目录下的 `search_index.db`）：把频道消息喂进 SQLite，按内容身份（`doc:<documentID>`）跨源去重成资源，把文本清单抽成线索，并把每个来源的访问结论写回库里。它不碰交互式搜索的参数，只在索引库上工作。
+
+```powershell
+# 建库 / 升级（自动升到当前 schema，升级前留一份 search_index.pre-v3.<ts>.db 快照）
+.\bin\tgsearch.exe -mode resources -action stats -db "%TEMP%\si\index.db"
+
+# 采一轮（-source 单个 / -all 全部启用；必须同时给会话库目录）
+.\bin\tgsearch.exe -mode resources -action crawl -source search:durov `
+    -db "%TEMP%\si\index.db" -session-dir "%APPDATA%\TelegramDownloader\session"
+
+# 看每个来源的访问结论（拿它证明结论真的落库了）
+.\bin\tgsearch.exe -mode resources -action sources -db "%TEMP%\si\index.db"
+```
+
+`-session-dir` 必须指向**含 `kv.db` 的目录**（通常是 `%APPDATA%\TelegramDownloader\session`）。指错一层不会悄悄新建空会话库，而是报 `SESSION_MISSING` 并以退出码 1 结束；库在但没有登录态报 `AUTH_REQUIRED`，两者都**不会发起任何网络请求**。
+
+| 动作 | 作用 |
+| --- | --- |
+| `crawl` | 按采集内核跑一轮（`-source <id>` 或 `-all`）；单轮上限 20 页 / 2000 条，`stopped=page_limit` 时 `nextOffset` 指未采部分 |
+| `probe` | 只读探针：解析 peer 读 1 条，不写资源，但会把访问结论写回来源 |
+| `sources` | 列来源：`accessStatus / enabled / retryCount / nextRetryAt / lastErrorKind` |
+| `candidates` | 列候选频道池（全部状态） |
+| `add` / `confirm` / `reject` | 登记候选 / 晋升为来源 / 拒绝候选（邀请链接在 `add` 阶段就被拒） |
+| `stats` | 各表行数 + unknown_text 统计 + kv.db 指纹（GUI 在跑时打 `locked`） |
+| `prune` | 清理被拒候选：默认 dry-run，带 `-confirm` 才真删并写审计 |
+| `help` | 打动作清单 |
+
+退出码（与旧的搜索模式共用一套，老调用方不受影响）：
+
+| 码 | 含义 |
+| --- | --- |
+| 0 | 成功 |
+| 1 | 一般失败：会话库缺失 / 无登录态，或 `SOURCE_STATUS_NOT_PERSISTED`（访问结论写不进库） |
+| 2 | `kv.db` 被 GUI 独占（LOCKED） |
+| 3 | 私有 / 需先在 GUI 加入（`join_required`） |
+| 4 | 无效（频道没了、链接形态非法、邀请链接） |
+| 5 | 解析不到（`unresolvable`，可重试） |
+
 ## 数据目录与备份
 
 默认在 `%APPDATA%\TelegramDownloader`：
