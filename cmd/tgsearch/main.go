@@ -810,9 +810,35 @@ func main() {
 	direct := flag.String("direct", "auto", "直连下载器的只读接口：auto（能连就连，失败回落本地）/ on（必须直连）/ off（始终本地）")
 	global := flag.Bool("global", false, "不指定会话：在账号能访问的全部会话里搜（messages.searchGlobal），每条命中自带 chatId/chatTitle")
 	stale := flag.Int("stale-after", 0, "会话库最后写入距今超过 N 秒就标记 DATA_STALE；0 = 不判定")
+
+	// v0.3.0 资源子命令（Phase C4）。-mode 留空 = 原有搜索模式，行为与 JSON 一个字不变。
+	mode := flag.String("mode", "", "模式：留空=原搜索模式；resources=资源发现子命令（配合 -action）")
+	action := flag.String("action", "stats", "资源模式的动作："+actionList())
+	source := flag.String("source", "", "资源模式：来源 id（-action crawl/probe 用）")
+	ref := flag.String("ref", "", "资源模式：候选 ref（-action confirm 用）")
+	note := flag.String("note", "", "资源模式：备注（登记候选时用）")
+	dbPath := flag.String("db", "", "资源模式：索引库路径；留空用 %APPDATA%\\TelegramDownloader\\search_index.db")
+	sessionDir := flag.String("session-dir", "", "资源模式：会话库目录；留空用 %APPDATA% 下的默认目录")
+	all := flag.Bool("all", false, "资源模式：对全部启用的源逐个执行（-action crawl 用）")
+	pruneConfirm := flag.Bool("confirm", false, "资源模式：-action prune 必须带它才真删（否则只 dry-run）")
 	flag.Parse()
 	directMode = *direct
 	staleAfterSeconds = *stale
+
+	if strings.EqualFold(strings.TrimSpace(*mode), "resources") {
+		os.Exit(runResources(resFlags{
+			action:     *action,
+			source:     *source,
+			ref:        *ref,
+			note:       *note,
+			dbPath:     *dbPath,
+			sessionDir: *sessionDir,
+			all:        *all,
+			confirm:    *pruneConfirm,
+			timeout:    *seconds,
+			out:        *out,
+		}))
+	}
 
 	if *batch != "" {
 		if err := runBatch(*batch, *jobs, *limit, *seconds, *out); err != nil {

@@ -133,6 +133,9 @@ type Crawler struct {
 	store   *Store
 	fetcher PageFetcher
 	clock   Clock
+	// taskID 是写进 maintenance_log.task_id 的本次进程唯一标识（C4 起由 CLI 注入）。
+	// 空串表示「没有进程身份」，此时审计行的 task_id 就是空——只有单元测试会这样。
+	taskID string
 }
 
 // NewCrawler 组装采集内核；fetcher 与 clock 必须由调用方注入（C4 用真实现，测试用假实现）。
@@ -149,6 +152,17 @@ type sourceRow struct {
 	CursorTop    int64
 	AccessStatus string
 	RetryCount   int
+}
+
+// SetTaskID 设置写进 maintenance_log.task_id 的进程标识（采集自动操作 actor=system）。
+//
+// 为什么不放进 NewCrawler：PageEntry / PageFetcher / NewCrawler 是 C3 定稿的接口，
+// 这里只做一个可选的补充设置，既有调用方与测试一行都不用改。
+func (c *Crawler) SetTaskID(id string) {
+	if c == nil {
+		return
+	}
+	c.taskID = strings.TrimSpace(id)
 }
 
 // loadSource 读源元数据（只取采集要用的列）。
@@ -827,13 +841,15 @@ func (c *Crawler) ForceProbe(ctx context.Context, sourceID string) error {
 }
 
 // appendMaintenance 追加一行审计。
+//
+// task_id 统一取 c.taskID（C4 起 = 本进程唯一 ID），采集自动操作的 actor 恒为 system。
 func (c *Crawler) appendMaintenance(ctx context.Context, tx *sql.Tx, op, target, detail, actor, at string) error {
 	if detail == "" {
 		detail = "{}"
 	}
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO maintenance_log (op, target, detail_json, actor, actor_ref, task_id, at)
-VALUES (?,?,?,?,'','',?)`, op, target, detail, actor, at); err != nil {
+VALUES (?,?,?,?,'',?,?)`, op, target, detail, actor, c.taskID, at); err != nil {
 		return fmt.Errorf("searchindex: append maintenance: %w", err)
 	}
 	return nil
