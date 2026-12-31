@@ -25,6 +25,8 @@ var ErrInvalid = errors.New("searchindex: invalid argument")
 type Store struct {
 	db   *sql.DB
 	path string
+	// migrationBackup 是本次 Open 期间 v1 → v2 迁移前的备份路径；没有迁移时为空。
+	migrationBackup string
 }
 
 // Open 打开（必要时创建）索引库，并幂等迁移到当前 schema 版本。
@@ -57,10 +59,12 @@ func Open(path string) (*Store, error) {
 	s := &Store{db: db, path: path}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := s.migrate(ctx); err != nil {
+	backup, err := s.migrate(ctx)
+	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
+	s.migrationBackup = backup
 	return s, nil
 }
 
@@ -72,6 +76,12 @@ func (s *Store) Path() string { return s.path }
 
 // DB 暴露底层连接（只给测试与诊断用）。
 func (s *Store) DB() *sql.DB { return s.db }
+
+// MigrationBackup 返回本次 Open 期间 v1 → v2 迁移前的自动备份路径。
+//
+// 没有发生迁移（全新库、或已经是 v2）时返回空串。迁移前的备份是唯一可回退点，
+// 诊断输出应该把它打出来，用户才知道万一要退版本该拿哪个文件。
+func (s *Store) MigrationBackup() string { return s.migrationBackup }
 
 func nowUTC() string { return time.Now().UTC().Format(time.RFC3339) }
 

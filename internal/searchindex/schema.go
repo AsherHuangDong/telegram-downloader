@@ -3,13 +3,20 @@ package searchindex
 import (
 	"context"
 	"database/sql"
-	"fmt"
-	"time"
 )
 
 // schemaVersion 是本包的库结构版本。只允许「向后追加」的迁移，
 // 已经发布的版本号不得改动语义。
-const schemaVersion = 1
+//
+// v2（Phase C / C1）在 v1 之上只做追加：
+//   - 新表 candidate_channels / listing_hints / maintenance_log；
+//   - source_channels 追加 8 列（access_hash_at 等错误与重试元数据）；
+//   - schema_migrations 的 applied_at 列改名 migrated_at（见 ddlV2SchemaMigrations）。
+//
+// 最后一条同时承担「旧二进制门禁」：v1 代码的迁移语句硬编码了
+// `INSERT ... (version, applied_at)`，列名不存在会让 v1 的 Open 直接失败，
+// 而不是静默地在 v2 库里读写。这是唯一能在「已经编译好的旧二进制」上生效的方向。
+const schemaVersion = 2
 
 // ddlV1 是 v1 的全部表与索引。
 //
@@ -160,28 +167,101 @@ CREATE TABLE IF NOT EXISTS crawl_state (
 );
 `
 
-// migrate 幂等地把库升到 schemaVersion。重复调用不产生任何变化。
-func (s *Store) migrate(ctx context.Context) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("searchindex: begin migrate: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
+// ddlV2Tables 是 v2 新增的三张表。
+//
+//   - candidate_channels：候选池。用户提交、探针验证、勾选确认，确认后才写
+//     source_channels；access_hash 只是「最近一次观测到的诊断快照」，
+//     不是请求凭据（r3 §0.1 R-4），值可以为 0、可以过期；
+//   - listing_hints：文本清单线索。与 discovered_resources **没有任何外键或关联**，
+//     只用来做检索线索，绝不能生成真实资源（r3 §3.2-1）；
+//   - maintenance_log：审计行。软删 / 改关联 / 物理清理 / 强制重探都要留一行，
+//     actor 必填且只能是 human / system（r3 §4.4）。
+const ddlV2Tables = `
+CREATE TABLE IF NOT EXISTS candidate_channels (
+    id                 TEXT PRIMARY KEY,
+    ref                TEXT NOT NULL UNIQUE,
+    ref_kind           TEXT NOT NULL DEFAULT ''
+                       CHECK (ref_kind IN ('','username','private_id')),
+    note               TEXT NOT NULL DEFAULT '',
+    submitted_by       TEXT NOT NULL DEFAULT 'user',
+    chat_id            INTEGER NOT NULL DEFAULT 0,
+    access_hash        INTEGER NOT NULL DEFAULT 0,
+    access_hash_at     TEXT NOT NULL DEFAULT '',
+    access_hash_source TEXT NOT NULL DEFAULT ''
+                       CHECK (access_hash_source IN ('','dialogs','resolve_api','api_probe','none')),
+    chat_kind          TEXT NOT NULL DEFAULT '',
+    access_status      TEXT NOT NULL DEFAULT 'pending'
+                       CHECK (access_status IN ('pending','resolved','join_required',
+                                                'unresolvable','invalid','stale_hash')),
+    last_error_kind    TEXT NOT NULL DEFAULT '',
+    last_error_at      TEXT NOT NULL DEFAULT '',
+    retry_count        INTEGER NOT NULL DEFAULT 0,
+    next_retry_at      TEXT NOT NULL DEFAULT '',
+    probe_note         TEXT NOT NULL DEFAULT '',
+    created_at         TEXT NOT NULL,
+    probed_at          TEXT NOT NULL DEFAULT '',
+    confirmed_at       TEXT NOT NULL DEFAULT ''
+);
 
-	if _, err := tx.ExecContext(ctx, ddlV1); err != nil {
-		return fmt.Errorf("searchindex: apply ddl v1: %w", err)
-	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	if _, err := tx.ExecContext(ctx,
-		`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
-		schemaVersion, now,
-	); err != nil {
-		return fmt.Errorf("searchindex: record migration: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("searchindex: commit migrate: %w", err)
-	}
-	return nil
+CREATE TABLE IF NOT EXISTS listing_hints (
+    source_id  TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    text       TEXT NOT NULL DEFAULT '',
+    links_json TEXT NOT NULL DEFAULT '[]',
+    names_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (source_id, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS maintenance_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    op          TEXT NOT NULL,
+    target      TEXT NOT NULL DEFAULT '',
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    actor       TEXT NOT NULL CHECK (actor IN ('human','system')),
+    actor_ref   TEXT NOT NULL DEFAULT '',
+    task_id     TEXT NOT NULL DEFAULT '',
+    at          TEXT NOT NULL
+);
+`
+
+// ddlV2SchemaMigrations 把迁移表在**同一事务内**重建：applied_at → migrated_at，
+// 并追加 note。旧二进制（v1）的迁移语句会因为缺列而失败，这是设计的门禁点。
+const ddlV2SchemaMigrations = `
+CREATE TABLE IF NOT EXISTS schema_migrations_v2 (
+    version    INTEGER PRIMARY KEY,
+    migrated_at TEXT NOT NULL,
+    note       TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO schema_migrations_v2 (version, migrated_at, note)
+    SELECT version, applied_at, '' FROM schema_migrations;
+DROP TABLE schema_migrations;
+ALTER TABLE schema_migrations_v2 RENAME TO schema_migrations;
+`
+
+// ddlV2Indexes 放在 v2 迁移的**最后一步**：前面的表 / 列 / 迁移表重建都已完成，
+// 一旦这里失败，整个事务回滚可以把已经做过的 DDL 一起撤销（SQLite 的 DDL 是事务性的）。
+const ddlV2Indexes = `
+CREATE INDEX IF NOT EXISTS ix_cand_status ON candidate_channels(access_status, created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_cand_retry ON candidate_channels(next_retry_at)
+    WHERE next_retry_at <> '';
+CREATE INDEX IF NOT EXISTS ix_listing_source ON listing_hints(source_id, message_id DESC);
+CREATE INDEX IF NOT EXISTS ix_maint_op_at ON maintenance_log(op, at);
+CREATE INDEX IF NOT EXISTS ix_source_retry ON source_channels(next_retry_at)
+    WHERE next_retry_at <> '';
+`
+
+// v2SourceColumns 是 source_channels 在 v2 追加的 8 列。
+// SQLite 的 ALTER TABLE 没有 IF NOT EXISTS，逐列存在性检查后再加（见 migrate.go）。
+var v2SourceColumns = []struct{ Name, DDL string }{
+	{"access_hash_at", "TEXT NOT NULL DEFAULT ''"},
+	{"access_hash_source", "TEXT NOT NULL DEFAULT ''"},
+	{"added_by", "TEXT NOT NULL DEFAULT ''"},
+	{"note", "TEXT NOT NULL DEFAULT ''"},
+	{"last_error_kind", "TEXT NOT NULL DEFAULT ''"},
+	{"last_error_at", "TEXT NOT NULL DEFAULT ''"},
+	{"retry_count", "INTEGER NOT NULL DEFAULT 0"},
+	{"next_retry_at", "TEXT NOT NULL DEFAULT ''"},
 }
 
 // SchemaVersion 返回当前库结构版本（供诊断输出）。
