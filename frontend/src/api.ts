@@ -609,8 +609,17 @@ export const send = {
 
 export const resources = {
     /** status 状态条：版本、采集阶段、各类计数。进页面与手动刷新时各调一次。 */
-    status: async (): Promise<serviceModels.IndexStatus> =>
-        unwrap(await ResourcesService.IndexStatus(), "读取索引状态失败"),
+    status: async (): Promise<serviceModels.IndexStatus> => {
+        const [st, err] = await ResourcesService.IndexStatus();
+        if (err) {
+            // 后端在「库版本旧 / 被占用 / 库不存在」时仍会带回一份状态快照（path、版本、计数），
+            // 页面要用它说清「是哪份库出了问题」，所以把快照挂在错误对象上一起抛。
+            const e = new ApiError(err, "读取索引状态失败");
+            Object.assign(e, {status: st});
+            throw e;
+        }
+        return unwrap([st, null], "读取索引状态失败");
+    },
     /** series 剧集列表；q / sort / cursor 全部下推给 SQL，不在前端过滤。 */
     series: async (filter: serviceModels.SeriesFilter): Promise<serviceModels.SeriesPage> =>
         unwrap(await ResourcesService.ListSeries(filter), "读取剧集列表失败"),

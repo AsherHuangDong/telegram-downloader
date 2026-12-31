@@ -329,6 +329,10 @@ export function ResourcesPage({
         if (next === tab) {
             return;
         }
+        // 关键词是「某一 tab 内的过滤条件」，跨 tab 沿用会变成「拿剧名去过滤图片名」，
+        // 输入框 placeholder 也跟着换了，语义对不上。清掉，debounced 一起清才能立刻回第一页。
+        setKeyword("");
+        setDebounced("");
         setTab(next);
         setDetail(null);
         setViewerIndex(-1);
@@ -344,7 +348,10 @@ export function ResourcesPage({
                 setStatusErr(`索引不可用（${st.errorCode}）`);
             }
         } catch (err) {
-            setStatus(null);
+            // 错误也带回一份状态快照（含库路径 / 版本）：不然「库版本旧」这一屏只剩一句文案，
+            // 用户不知道是哪份库、也不知道要不要点升级。
+            const snapshot = (err as {status?: IndexStatus} | null)?.status;
+            setStatus(snapshot ?? null);
             setStatusErr(errorMessage(err));
         } finally {
             setStatusBusy(false);
@@ -425,6 +432,11 @@ export function ResourcesPage({
     // ---- 详情 ----
     const openDetail = useCallback(async (item: SeriesItem) => {
         restoreScroll.current = listRef.current?.scrollTop ?? 0;
+        // 列表和详情共用同一个滚动容器：不在这里归零，就会带着列表滚到哪儿就从第几集开始看，
+        // 用户点进去看到的不是第 1 集（实测 55 集的剧会从第 13 集起屏）。
+        if (listRef.current) {
+            listRef.current.scrollTop = 0;
+        }
         setDetailErr("");
         setActionErr("");
         setDetailBusy(true);
@@ -771,7 +783,8 @@ export function ResourcesPage({
                 </div>
             )}
 
-            {/* ③ 列表 / 详情 */}
+            {/* ③ 列表 / 详情：空库时列表整块不渲染，否则会出现「还没有采集数据」+
+                「没有匹配的剧」两个空态叠在一起（实测就是这么显示的）。 */}
             {detail ? (
                 <div className="res-detail">
                     <div className="res-detail-bar">
@@ -916,7 +929,7 @@ export function ResourcesPage({
                         })}
                     </div>
                 </div>
-            ) : (
+            ) : !status || status.resources === 0 ? null : (
                 <div className="res-list" ref={listRef} onScroll={
                     tab === "series" ? series.onScroll : tab === "photos" ? photos.onScroll : hints.onScroll
                 }>
@@ -1019,6 +1032,9 @@ export function ResourcesPage({
                                 const lines = (it.text ?? "").split("\n");
                                 const links = it.links ?? [];
                                 const clipped = !open && lines.length > 6;
+                                // 「展开」一次管两件事：正文超过 6 行、以及那一串链接。
+                                // 链接默认收起——12 个链接铺开一张卡就占半屏，一屏只看得见两条线索。
+                                const canExpand = lines.length > 6 || links.length > 0;
                                 return (
                                     <div className="res-hint" key={key}>
                                         <div className="res-hint-head">
@@ -1031,7 +1047,7 @@ export function ResourcesPage({
                                                     ? ` · ${links.length} 个链接`
                                                     : ""}
                                             </span>
-                                            {(clipped || open) && lines.length > 6 && (
+                                            {canExpand && (
                                                 <button
                                                     className="btn btn-ghost btn-xs"
                                                     onClick={() =>
@@ -1048,7 +1064,7 @@ export function ResourcesPage({
                                         <div className={clipped ? "res-hint-text is-clipped" : "res-hint-text"}>
                                             {(open ? lines : lines.slice(0, 6)).join("\n")}
                                         </div>
-                                        {links.length > 0 && (
+                                        {open && links.length > 0 && (
                                             <div className="res-hint-links">
                                                 {links.map((link) => (
                                                     <span

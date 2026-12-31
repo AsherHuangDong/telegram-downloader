@@ -95,7 +95,10 @@ export function errorMessage(err: unknown): string {
 
 /** errorParts 把「文案（code）」拆成文案与错误码两部分。 */
 export function errorParts(text: string): {message: string; code: string} {
-    const m = /^(.*)（([a-z_]+)）\s*$/.exec(text ?? "");
+    // 错误码是大写下划线风格（INDEX_NEEDS_MIGRATION、SOURCE_STATUS_NOT_PERSISTED…），
+    // 旧正则只认 [a-z_]，把每一个真实错误码都拆丢了 —— 于是页面上「按码分支」（给升级按钮、
+    // 给重试按钮）全都退化成不显示。这里放宽到 A-Za-z0-9_，并允许首字母为数字以外任意字母。
+    const m = /^(.*)（([A-Za-z_][A-Za-z0-9_]*)）\s*$/.exec(text ?? "");
     if (m) {
         return {message: m[1], code: m[2]};
     }
