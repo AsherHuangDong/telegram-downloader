@@ -13,11 +13,12 @@ import {SettingsPage} from "./pages/SettingsPage";
 import {LinkPage} from "./pages/LinkPage";
 import {SendPage} from "./pages/SendPage";
 import {LibraryPage} from "./pages/LibraryPage";
+import {ResourcesPage} from "./pages/ResourcesPage";
 import {GovernancePage} from "./pages/GovernancePage";
 import {RulesPage} from "./pages/RulesPage";
 import {errorMessage, formatSize} from "./utils";
 
-type Tab = "chats" | "library" | "rules" | "governance" | "tasks" | "history" | "tools" | "send" | "settings";
+type Tab = "chats" | "library" | "resources" | "rules" | "governance" | "tasks" | "history" | "tools" | "send" | "settings";
 
 interface DownloadPayload {
     task: Task;
@@ -335,6 +336,9 @@ function App() {
     const navItems: {key: Tab; icon: string; label: string; badge?: number}[] = [
         {key: "tasks", icon: "📥", label: "下载任务", badge: tasks.length},
         {key: "library", icon: "📚", label: "片库"},
+        // 资源发现是「采集到的东西」的浏览面（本地 search_index.db），与片库（下载落盘）并列：
+        // 一个看「外面有什么」，一个看「手里有什么」，不合进同一页。
+        {key: "resources", icon: "🧭", label: "资源发现"},
         {key: "rules", icon: "⚡", label: "规则"},
         {key: "governance", icon: "🧹", label: "治理"},
         {key: "history", icon: "🕘", label: "历史记录"},
@@ -372,6 +376,14 @@ function App() {
         if (active === "library") {
             return (
                 <LibraryPage
+                    defaultDir={defaultDir}
+                    onStartDownload={handleStartDownload}
+                />
+            );
+        }
+        if (active === "resources") {
+            return (
+                <ResourcesPage
                     defaultDir={defaultDir}
                     onStartDownload={handleStartDownload}
                 />

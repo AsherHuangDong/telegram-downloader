@@ -20,6 +20,7 @@ import * as IndexService from "../bindings/github.com/pczx/telegram-downloader/i
 import * as RulesService from "../bindings/github.com/pczx/telegram-downloader/internal/service/rulesservice";
 import * as GovernanceService from "../bindings/github.com/pczx/telegram-downloader/internal/service/governanceservice";
 import * as LocalApiService from "../bindings/github.com/pczx/telegram-downloader/internal/service/localapiservice";
+import * as ResourcesService from "../bindings/github.com/pczx/telegram-downloader/internal/service/resourcesservice";
 import * as telegramModels from "../bindings/github.com/pczx/telegram-downloader/internal/telegram/models";
 import * as downloadModels from "../bindings/github.com/pczx/telegram-downloader/internal/download/models";
 import * as storeModels from "../bindings/github.com/pczx/telegram-downloader/internal/store/models";
@@ -88,6 +89,21 @@ export type {
     IndexPage,
     IndexSyncResult,
     RuleRun,
+    // 资源发现（D2 服务 / D3 页面）
+    IndexStatus,
+    CrawlStateItem,
+    MigrationInfo,
+    SeriesFilter,
+    SeriesItem,
+    SeriesPage,
+    SeriesEpisode,
+    SeriesDetail,
+    PhotoFilter,
+    PhotoItem,
+    PhotoPage,
+    HintFilter,
+    HintItem,
+    HintPage,
 } from "../bindings/github.com/pczx/telegram-downloader/internal/service/models";
 
 export type {
@@ -587,6 +603,27 @@ export const send = {
     /** remove 删除会话里的消息，返回提交条数。 */
     remove: async (req: telegramModels.DeleteRequest) =>
         unwrap(await SendService.DeleteMessages(req), "删除消息失败"),
+};
+
+// ---- 资源发现（本地 search_index.db，只读；唯一写动作是显式「升级索引」） ----
+
+export const resources = {
+    /** status 状态条：版本、采集阶段、各类计数。进页面与手动刷新时各调一次。 */
+    status: async (): Promise<serviceModels.IndexStatus> =>
+        unwrap(await ResourcesService.IndexStatus(), "读取索引状态失败"),
+    /** series 剧集列表；q / sort / cursor 全部下推给 SQL，不在前端过滤。 */
+    series: async (filter: serviceModels.SeriesFilter): Promise<serviceModels.SeriesPage> =>
+        unwrap(await ResourcesService.ListSeries(filter), "读取剧集列表失败"),
+    /** seriesDetail 一部剧的集列表（已按 releaseBatchId + 集号排序）。 */
+    seriesDetail: async (id: number): Promise<serviceModels.SeriesDetail> =>
+        unwrap(await ResourcesService.GetSeries(id), "读取剧集详情失败"),
+    photos: async (filter: serviceModels.PhotoFilter): Promise<serviceModels.PhotoPage> =>
+        unwrap(await ResourcesService.ListPhotos(filter), "读取图片列表失败"),
+    hints: async (filter: serviceModels.HintFilter): Promise<serviceModels.HintPage> =>
+        unwrap(await ResourcesService.ListHints(filter), "读取线索失败"),
+    /** migrate 显式升级索引库结构（会先备份；前端必须二次确认）。 */
+    migrate: async (): Promise<serviceModels.IndexStatus> =>
+        unwrap(await ResourcesService.Migrate(), "升级索引失败"),
 };
 
 // ---- 本地 HTTP 服务（tdl --serve） ----

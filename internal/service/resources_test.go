@@ -324,6 +324,15 @@ func TestResourcesGetSeriesOrderAndGuessed(t *testing.T) {
 	if detail.Episodes[2].EpisodeSource != "sequence_guess" {
 		t.Fatalf("推测行的 episodeSource 应原样返回，实际 %q", detail.Episodes[2].EpisodeSource)
 	}
+	// documentId 要带出来：前端「下载本集」要靠它做内容寻址（docId=0 会退化成按消息拉取）。
+	if detail.Episodes[2].DocumentID != 8999 {
+		t.Fatalf("推测行的 documentId 应为 8999，实际 %d", detail.Episodes[2].DocumentID)
+	}
+	for _, ep := range detail.Episodes[:2] {
+		if ep.DocumentID == 0 {
+			t.Fatalf("确定的集也应带 documentId，%s 拿到了 0", ep.Name)
+		}
+	}
 
 	// 图片绝不出现在剧集详情里：把图片硬挂进 series 也必须被过滤掉。
 	photoID := f.resIDs["办公室写真.jpg"]
@@ -464,6 +473,158 @@ func TestResourcesIndexNeedsMigration(t *testing.T) {
 	}
 	if n != 0 {
 		t.Fatal("服务不应重建 series 表")
+	}
+}
+
+// TestResourcesMigrateUpgradesV3KeepingRows 验证显式迁移：v3 库 → Migrate → v4，
+// 且原有行数一条不少（回填只增不减），并留下 pre-v4 备份。
+func TestResourcesMigrateUpgradesV3KeepingRows(t *testing.T) {
+	f := newFixture(t)
+	// 把 v4 库降回 v3（等价于「用户刚用旧版采完、还没跑 D1 迁移」的库）。
+	f.exec(t, `DROP TABLE series_resources`)
+	f.exec(t, `DROP TABLE series`)
+	f.exec(t, `DELETE FROM schema_migrations WHERE version = 4`)
+
+	var before, sources, channels, hints int
+	f.queryOne(t, &before, `SELECT COUNT(*) FROM discovered_resources`)
+	f.queryOne(t, &sources, `SELECT COUNT(*) FROM resource_sources`)
+	f.queryOne(t, &channels, `SELECT COUNT(*) FROM source_channels`)
+	f.queryOne(t, &hints, `SELECT COUNT(*) FROM listing_hints`)
+	if before != 7 || sources != 7 {
+		t.Fatalf("前置数据不对：resources=%d sources=%d", before, sources)
+	}
+
+	svc := f.service(t)
+	st, fail := svc.Migrate()
+	if fail != nil {
+		t.Fatalf("迁移应成功，实际 %+v", fail)
+	}
+	if st.SchemaVersion != indexSchemaVersion || !st.OK {
+		t.Fatalf("迁移后应为 v%d/ok，实际 v%d ok=%v", indexSchemaVersion, st.SchemaVersion, st.OK)
+	}
+	if st.Migration == nil {
+		t.Fatal("迁移成功应带回 migration 信息")
+	}
+	if st.Migration.FromVersion != 3 || st.Migration.ToVersion != indexSchemaVersion {
+		t.Fatalf("迁移版本应为 3 → %d，实际 %d → %d",
+			indexSchemaVersion, st.Migration.FromVersion, st.Migration.ToVersion)
+	}
+	if st.Migration.AlreadyCurrent {
+		t.Fatal("这是真升级，不该标成 alreadyCurrent")
+	}
+	if !strings.Contains(filepath.Base(st.Migration.BackupPath), "search_index.pre-v4.") {
+		t.Fatalf("备份文件名应带 pre-v4 前缀，实际 %q", st.Migration.BackupPath)
+	}
+	// 备份必须能独立打开（这是唯一回退点，不能是个坏文件）。
+	if err := searchindex.VerifyFile(context.Background(), st.Migration.BackupPath); err != nil {
+		t.Fatalf("迁移前备份不可用：%v", err)
+	}
+	if !strings.Contains(st.Migration.Backfill, "series") {
+		t.Fatalf("回填摘要应说明回填了什么，实际 %q", st.Migration.Backfill)
+	}
+
+	// 行数不变：资源、来源、频道、线索都原样；series 是回填出来的 3 部剧 6 条归属。
+	if st.Resources != int64(before) || st.Series != 3 || st.SeriesRes != 6 {
+		t.Fatalf("迁移后计数不对：resources=%d series=%d seriesResources=%d（迁移前 resources=%d）",
+			st.Resources, st.Series, st.SeriesRes, before)
+	}
+	if st.Hints != int64(hints) {
+		t.Fatalf("hints 应保持 %d，实际 %d", hints, st.Hints)
+	}
+	var after, sourcesAfter, channelsAfter int
+	f.queryOne(t, &after, `SELECT COUNT(*) FROM discovered_resources`)
+	f.queryOne(t, &sourcesAfter, `SELECT COUNT(*) FROM resource_sources`)
+	f.queryOne(t, &channelsAfter, `SELECT COUNT(*) FROM source_channels`)
+	if after != before || sourcesAfter != sources || channelsAfter != channels {
+		t.Fatalf("迁移改动了原有行数：resources %d→%d sources %d→%d channels %d→%d",
+			before, after, sources, sourcesAfter, channels, channelsAfter)
+	}
+
+	// 迁移后同一份状态可被正常查询（说明缓存的只读连接确实重建到了 v4）。
+	page, fail := svc.ListSeries(SeriesFilter{})
+	if fail != nil {
+		t.Fatalf("迁移后列表应可查，实际 %+v", fail)
+	}
+	if len(page.Items) != 3 {
+		t.Fatalf("迁移后应有 3 部剧，实际 %d", len(page.Items))
+	}
+
+	// 再迁一次：本来就是 v4，应报 alreadyCurrent 且不再是「升级」。
+	again, fail := svc.Migrate()
+	if fail != nil {
+		t.Fatalf("v4 库再迁应成功（幂等），实际 %+v", fail)
+	}
+	if again.Migration == nil || !again.Migration.AlreadyCurrent {
+		t.Fatalf("v4 库再迁应标 alreadyCurrent，实际 %+v", again.Migration)
+	}
+	if again.Migration.BackupPath != "" {
+		t.Fatalf("alreadyCurrent 不该产生备份，实际 %q", again.Migration.BackupPath)
+	}
+}
+
+// TestResourcesMigrateBusyKeepsV3 验证写锁被占时不做任何改动。
+//
+// 实测（modernc/sqlite）：WAL 下 BEGIN IMMEDIATE / EXCLUSIVE 都挡不住读，只有
+// rollback journal（journal_mode=DELETE）+ BEGIN EXCLUSIVE 才真的把库锁死，
+// 所以这里先把副本切回 DELETE 再持锁——和 TestResourcesIndexBusy 同一套做法。
+func TestResourcesMigrateBusyKeepsV3(t *testing.T) {
+	f := newFixture(t)
+	f.exec(t, `DROP TABLE series_resources`)
+	f.exec(t, `DROP TABLE series`)
+	f.exec(t, `DELETE FROM schema_migrations WHERE version = 4`)
+
+	if err := os.Remove(f.path + "-wal"); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("删 -wal 失败: %v", err)
+	}
+	if err := os.Remove(f.path + "-shm"); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("删 -shm 失败: %v", err)
+	}
+	f.exec(t, `PRAGMA journal_mode=DELETE`)
+
+	holder, err := sql.Open("sqlite", "file:"+filepath.ToSlash(f.path)+"?_pragma=busy_timeout(300)")
+	if err != nil {
+		t.Fatalf("开占锁连接失败: %v", err)
+	}
+	holder.SetMaxOpenConns(1)
+	defer holder.Close()
+	if _, err := holder.Exec(`BEGIN EXCLUSIVE`); err != nil {
+		t.Fatalf("拿写锁失败: %v", err)
+	}
+	locked := true
+	defer func() {
+		if locked {
+			_, _ = holder.Exec(`ROLLBACK`)
+		}
+	}()
+
+	svc := f.service(t)
+	st, fail := svc.Migrate()
+	if fail == nil || fail.Code != string(CodeIndexBusy) {
+		t.Fatalf("锁被占时应返回 INDEX_BUSY，实际 %+v", fail)
+	}
+	if st.ErrorCode != string(CodeIndexBusy) {
+		t.Fatalf("返回状态里的 errorCode 也应是 INDEX_BUSY，实际 %q", st.ErrorCode)
+	}
+
+	// 放锁后确认库版本没变、v4 的表也没偷偷建出来。
+	_, _ = holder.Exec(`ROLLBACK`)
+	locked = false
+	var ver int
+	f.queryOne(t, &ver, `SELECT COALESCE(MAX(version),0) FROM schema_migrations`)
+	if ver != 3 {
+		t.Fatalf("迁移失败后版本应仍是 3，实际 %d", ver)
+	}
+	ro, err := sql.Open("sqlite", "file:"+filepath.ToSlash(f.path)+"?mode=ro&_pragma=journal_mode(DELETE)")
+	if err != nil {
+		t.Fatalf("开只读连接失败: %v", err)
+	}
+	defer ro.Close()
+	var n int
+	if err := ro.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='series'`).Scan(&n); err != nil {
+		t.Fatalf("查表失败: %v", err)
+	}
+	if n != 0 {
+		t.Fatal("迁移失败后不该留下 series 表")
 	}
 }
 

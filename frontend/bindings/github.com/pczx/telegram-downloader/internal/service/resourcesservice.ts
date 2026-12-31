@@ -75,3 +75,21 @@ export function ListPhotos(filter: $models.PhotoFilter): $CancellablePromise<[$m
 export function ListSeries(filter: $models.SeriesFilter): $CancellablePromise<[$models.SeriesPage, $models.ErrorPayload | null]> {
     return $Call.ByID(2757542768, filter);
 }
+
+/**
+ * Migrate 是 GUI 上「升级索引」的显式动作（默认不会自动迁移）。
+ * 
+ * 语义（D3 要求）：
+ *   - 只在这个动作里用读写连接：数据目录 → 库路径 → searchindex.Migrate（内部
+ *     用 `_txlock=immediate` 抢写锁 + busy_timeout(5000)，迁移前自动备份 pre-v4）；
+ *   - 抢不到写锁 → INDEX_BUSY（可重试），库版本保持不变；
+ *   - 其它失败 → INDEX_FAILED，同样回滚、版本不变；
+ *   - 库比程序新 → INDEX_TOO_NEW；
+ *   - 成功后返回**新的** IndexStatus（前端直接替换状态条，不用再拉一次）。
+ * 
+ * 迁移前先把自己的只读长连接关掉：WAL 下读写可以并存，但迁移要抢写锁，
+ * 留着一个我们自己持有的连接只会让「是谁占着库」这件事更难看清。
+ */
+export function Migrate(): $CancellablePromise<[$models.IndexStatus, $models.ErrorPayload | null]> {
+    return $Call.ByID(1595906010);
+}

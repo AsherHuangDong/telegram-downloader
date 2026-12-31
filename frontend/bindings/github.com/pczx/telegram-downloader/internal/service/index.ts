@@ -57,6 +57,7 @@ export type {
     LinkPreview,
     LocalAPIHook,
     MessageExportRequest,
+    MigrationInfo,
     PhotoFilter,
     PhotoItem,
     PhotoPage,

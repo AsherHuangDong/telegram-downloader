@@ -1,0 +1,1141 @@
+// 资源发现页（Phase D3）：浏览本地 search_index.db 里「发现到的剧集 / 图片 / 线索」。
+//
+// 三条硬约束（改之前先读）：
+//  1. 全部查询走后端 SQL（ListSeries / GetSeries / ListPhotos / ListHints），
+//     渲染里不做全量 filter / sort —— 806 部剧在前端排一遍就是白烧 CPU。
+//  2. 已下载 ≠ 已在片库：localState 四态和 inLibrary 是两个字段，分开显示。
+//  3. 推测集号（guessed=true）只用于展示与排序，不参与「共 N 集」，也不进缺集判断。
+//     下载入队按「文件」走，不按集号去重。
+//
+// 页面结构：状态条 / 二级 tab（剧集·图片·线索）/ 列表区；点剧名在同页切到详情。
+import {useCallback, useEffect, useMemo, useRef, useState} from "react";
+import {player, resources} from "../api";
+import type {
+    HintItem,
+    IndexStatus,
+    ItemSpec,
+    PhotoItem,
+    SeriesDetail,
+    SeriesEpisode,
+    SeriesItem,
+} from "../api";
+import {MediaViewer} from "../components/MediaViewer";
+import type {ViewerItem} from "../components/MediaViewer";
+import {ErrorAlert} from "../components/ErrorAlert";
+import {
+    errorMessage,
+    errorParts,
+    formatDateTime,
+    formatSize,
+    isNearBottom,
+} from "../utils";
+
+/** 一页条数（后端上限 100，这里 50：一屏铺满又不至于一次渲染太多）。 */
+const PAGE = 50;
+/** 空库时给用户抄的那条采集命令。 */
+const COLLECT_CMD = "tgsearch -mode resources -action crawl -all";
+
+type TabKey = "series" | "photos" | "hints";
+
+const TABS: {key: TabKey; label: string}[] = [
+    {key: "series", label: "剧集"},
+    {key: "photos", label: "图片"},
+    {key: "hints", label: "线索"},
+];
+
+const SORTS: {key: string; label: string}[] = [
+    {key: "recent", label: "最近活跃"},
+    {key: "count", label: "文件数"},
+    {key: "episode", label: "集数"},
+];
+
+/** 四态文案与样式。顺序固定，同屏可见，不做「只显示当前态」。 */
+const LOCAL_STATES: {key: string; label: string; cls: string}[] = [
+    {key: "none", label: "未下载", cls: "res-state-none"},
+    {key: "enqueued", label: "排队中", cls: "res-state-queued"},
+    {key: "downloading", label: "下载中", cls: "res-state-active"},
+    {key: "downloaded", label: "已下载", cls: "res-state-done"},
+];
+
+function localStateOf(v: string): {label: string; cls: string} {
+    const hit = LOCAL_STATES.find((s) => s.key === v);
+    return hit ? {label: hit.label, cls: hit.cls} : {label: v || "未知", cls: "res-state-none"};
+}
+
+/** 一页数据的形状（三个 tab 共用）。 */
+interface ListPage<T> {
+    items: T[];
+    nextCursor: string;
+    totalHint: number;
+}
+
+/**
+ * usePagedList 是三个 tab 共用的列表装载器。
+ *
+ * 关键点（与片库页同一套刹车，见 docs/SKILL.md）：
+ *  - 游标 / hasMore 放 ref，滚动与哨兵回调里读到的永远是最新值；
+ *  - inflight / loadingRef 挡并发；
+ *  - 连续 3 页 0 新增就停掉自动续页（后端可能反复返回同一批，别空转）；
+ *  - resetKey 变化（搜索词 / 排序 / tab 切换）就回第一页。
+ */
+function usePagedList<T>(
+    resetKey: string,
+    limit: number,
+    load: (cursor: string, limit: number) => Promise<ListPage<T>>,
+    keyOf: (item: T) => string
+) {
+    const [items, setItems] = useState<T[]>([]);
+    const [loading, setLoading] = useState(false);
+    const [hasMore, setHasMore] = useState(false);
+    const [total, setTotal] = useState(0);
+    const [err, setErr] = useState("");
+
+    const cursorRef = useRef("");
+    const hasMoreRef = useRef(false);
+    const loadingRef = useRef(false);
+    const inflight = useRef(false);
+    const zeroGain = useRef(0);
+    const seen = useRef<Set<string>>(new Set());
+    const seq = useRef(0);
+    const markerRef = useRef<HTMLDivElement | null>(null);
+    // load / keyOf 每帧都可能是新函数，用 ref 拿最新的一份，避免把它们塞进 effect 依赖。
+    const loadRef = useRef(load);
+    loadRef.current = load;
+    const keyRef = useRef(keyOf);
+    keyRef.current = keyOf;
+
+    const run = useCallback(
+        async (append: boolean) => {
+            const my = ++seq.current;
+            if (!append) {
+                cursorRef.current = "";
+                hasMoreRef.current = false;
+                zeroGain.current = 0;
+                seen.current = new Set();
+            }
+            loadingRef.current = true;
+            setLoading(true);
+            setErr("");
+            try {
+                const page = await loadRef.current(cursorRef.current, limit);
+                if (my !== seq.current) {
+                    return;
+                }
+                const fresh = page.items ?? [];
+                let added = 0;
+                for (const it of fresh) {
+                    const k = keyRef.current(it);
+                    if (!seen.current.has(k)) {
+                        seen.current.add(k);
+                        added++;
+                    }
+                }
+                setItems((prev) => {
+                    if (!append) {
+                        return fresh;
+                    }
+                    const have = new Set(prev.map((x) => keyRef.current(x)));
+                    return [...prev, ...fresh.filter((x) => !have.has(keyRef.current(x)))];
+                });
+                zeroGain.current = append && added === 0 ? zeroGain.current + 1 : 0;
+                cursorRef.current = page.nextCursor ?? "";
+                hasMoreRef.current = Boolean(page.nextCursor);
+                setHasMore(Boolean(page.nextCursor));
+                setTotal(page.totalHint ?? fresh.length);
+            } catch (e) {
+                if (my === seq.current) {
+                    setErr(errorMessage(e));
+                    hasMoreRef.current = false;
+                    setHasMore(false);
+                }
+            } finally {
+                if (my === seq.current) {
+                    loadingRef.current = false;
+                    setLoading(false);
+                }
+            }
+        },
+        [limit]
+    );
+
+    // resetKey 一变就回第一页（搜索词 / 排序 / tab）。
+    useEffect(() => {
+        void run(false);
+    }, [run, resetKey]);
+
+    const loadMore = useCallback(async () => {
+        if (inflight.current || loadingRef.current || !hasMoreRef.current) {
+            return;
+        }
+        inflight.current = true;
+        try {
+            await run(true);
+        } finally {
+            inflight.current = false;
+        }
+    }, [run]);
+
+    // 哨兵在可视区附近就续页：不依赖 scroll 事件（列表没撑高时浏览器不再发 scroll）。
+    useEffect(() => {
+        if (loading || !hasMore || zeroGain.current >= 3) {
+            return;
+        }
+        const marker = markerRef.current;
+        if (!marker) {
+            return;
+        }
+        const rect = marker.getBoundingClientRect();
+        if (rect.top <= window.innerHeight + 320) {
+            void loadMore();
+        }
+    }, [items.length, loading, hasMore, loadMore]);
+
+    const onScroll = useCallback(
+        (e: React.UIEvent<HTMLDivElement>) => {
+            if (isNearBottom(e.currentTarget, 320)) {
+                // 用户亲手滚到底 = 明确还想看：把「连续空页」计数清零，链条重新启动。
+                zeroGain.current = 0;
+                void loadMore();
+            }
+        },
+        [loadMore]
+    );
+
+    const reload = useCallback(() => void run(false), [run]);
+
+    return {items, loading, hasMore, total, err, markerRef, onScroll, reload};
+}
+
+/** PhotoThumb 是图片网格里的一格：滚到附近才取缩略图，不拉原图。 */
+const photoThumbCache = new Map<string, string>();
+
+function PhotoThumb({item}: {item: PhotoItem}) {
+    const holder = useRef<HTMLDivElement | null>(null);
+    const [visible, setVisible] = useState(false);
+    const [src, setSrc] = useState(photoThumbCache.get(item.resourceId) ?? "");
+    const [failed, setFailed] = useState(false);
+
+    useEffect(() => {
+        const el = holder.current;
+        if (!el || visible) {
+            return;
+        }
+        // 首屏那几格不用等 IntersectionObserver 回调（有些环境下首帧不一定触发），
+        // 先在挂载时量一次矩形，已经在视口附近就直接取图。
+        const rect = el.getBoundingClientRect();
+        if (rect.top <= window.innerHeight + 240 && rect.bottom >= -240) {
+            setVisible(true);
+            return;
+        }
+        const io = new IntersectionObserver(
+            (entries) => {
+                if (entries.some((e) => e.isIntersecting)) {
+                    setVisible(true);
+                    io.disconnect();
+                }
+            },
+            {rootMargin: "240px"}
+        );
+        io.observe(el);
+        return () => io.disconnect();
+    }, [visible]);
+
+    useEffect(() => {
+        if (!visible || src || failed || item.chatId === 0 || item.messageId === 0) {
+            return;
+        }
+        let alive = true;
+        void (async () => {
+            try {
+                const url = await player.thumb(item.chatId, item.messageId, 320);
+                if (!alive) {
+                    return;
+                }
+                photoThumbCache.set(item.resourceId, url);
+                setSrc(url);
+            } catch {
+                if (alive) {
+                    setFailed(true);
+                }
+            }
+        })();
+        return () => {
+            alive = false;
+        };
+    }, [visible, src, failed, item.resourceId, item.chatId, item.messageId]);
+
+    return (
+        <div className="res-photo-thumb" ref={holder}>
+            {src ? (
+                <img src={src} alt="" loading="lazy" draggable={false} />
+            ) : (
+                <span className="res-photo-icon">{failed ? "⚠" : "🖼"}</span>
+            )}
+        </div>
+    );
+}
+
+/** 详情里「共 N 集」只数真实集号；推测集单独报数，不进这个数。 */
+function establishedCount(episodes: SeriesEpisode[]): number {
+    const seen = new Set<number>();
+    for (const ep of episodes) {
+        if (!ep.guessed && ep.episode > 0) {
+            seen.add(ep.episode);
+        }
+    }
+    return seen.size;
+}
+
+export function ResourcesPage({
+    defaultDir,
+    onStartDownload,
+}: {
+    /** 默认下载目录（来自设置）。 */
+    defaultDir: string;
+    /** 入队下载：与会话页 / 片库页共用同一条入口。 */
+    onStartDownload: (dir: string, items: ItemSpec[]) => Promise<void>;
+}) {
+    const [status, setStatus] = useState<IndexStatus | null>(null);
+    const [statusErr, setStatusErr] = useState("");
+    const [statusBusy, setStatusBusy] = useState(false);
+    const [migrating, setMigrating] = useState(false);
+    const [notice, setNotice] = useState("");
+
+    const [tab, setTab] = useState<TabKey>("series");
+    const [keyword, setKeyword] = useState("");
+    const [debounced, setDebounced] = useState("");
+    const [sort, setSort] = useState("recent");
+
+    const [detail, setDetail] = useState<{id: number; data: SeriesDetail} | null>(null);
+    const [detailBusy, setDetailBusy] = useState(false);
+    const [detailErr, setDetailErr] = useState("");
+    const [actionErr, setActionErr] = useState("");
+    const [viewerIndex, setViewerIndex] = useState(-1);
+    // 展开的线索卡片（key = sourceId:messageId）。
+    const [openHints, setOpenHints] = useState<Record<string, boolean>>({});
+
+    const listRef = useRef<HTMLDivElement | null>(null);
+    // 进详情前把列表滚动位置存下来，返回时放回去（不然一回来就跳到顶部）。
+    const restoreScroll = useRef<number | null>(null);
+
+    // 关键词防抖 300ms：输入即搜，停下才发请求。
+    useEffect(() => {
+        const timer = window.setTimeout(() => setDebounced(keyword.trim()), 300);
+        return () => window.clearTimeout(timer);
+    }, [keyword]);
+
+    // 切 tab 换关键词没意义，清掉并回第一页（resetKey 里已含 tab）。
+    const switchTab = (next: TabKey) => {
+        if (next === tab) {
+            return;
+        }
+        setTab(next);
+        setDetail(null);
+        setViewerIndex(-1);
+    };
+
+    const loadStatus = useCallback(async () => {
+        setStatusBusy(true);
+        setStatusErr("");
+        try {
+            const st = await resources.status();
+            setStatus(st);
+            if (st.errorCode) {
+                setStatusErr(`索引不可用（${st.errorCode}）`);
+            }
+        } catch (err) {
+            setStatus(null);
+            setStatusErr(errorMessage(err));
+        } finally {
+            setStatusBusy(false);
+        }
+    }, []);
+
+    // 进页面只拉一次状态；滚动、翻页都不再调它。
+    useEffect(() => {
+        void loadStatus();
+    }, [loadStatus]);
+
+    const statusCode = statusErr ? errorParts(statusErr).code : "";
+
+    // ---- 三个列表 ----
+    const seriesLoad = useCallback(
+        async (cursor: string, limit: number): Promise<ListPage<SeriesItem>> => {
+            const page = await resources.series({
+                kind: "video",
+                q: debounced,
+                sort,
+                cursor,
+                limit,
+            });
+            return {
+                items: page.items ?? [],
+                nextCursor: page.nextCursor ?? "",
+                totalHint: page.totalHint ?? 0,
+            };
+        },
+        [debounced, sort]
+    );
+
+    const photosLoad = useCallback(
+        async (cursor: string, limit: number): Promise<ListPage<PhotoItem>> => {
+            const page = await resources.photos({q: debounced, cursor, limit});
+            return {
+                items: page.items ?? [],
+                nextCursor: page.nextCursor ?? "",
+                totalHint: page.totalHint ?? 0,
+            };
+        },
+        [debounced]
+    );
+
+    const hintsLoad = useCallback(
+        async (cursor: string, limit: number): Promise<ListPage<HintItem>> => {
+            const page = await resources.hints({q: debounced, cursor, limit});
+            return {
+                items: page.items ?? [],
+                nextCursor: page.nextCursor ?? "",
+                totalHint: page.totalHint ?? 0,
+            };
+        },
+        [debounced]
+    );
+
+    // tab 不在当前页时用空 resetKey，避免三个 tab 一进页面就各自打一遍库。
+    const seriesKey = tab === "series" ? `${debounced}|${sort}` : "";
+    const series = usePagedList<SeriesItem>(
+        seriesKey,
+        PAGE,
+        seriesLoad,
+        (it) => String(it.id)
+    );
+    const photos = usePagedList<PhotoItem>(
+        tab === "photos" ? debounced : "",
+        PAGE,
+        photosLoad,
+        (it) => it.resourceId
+    );
+    const hints = usePagedList<HintItem>(
+        tab === "hints" ? debounced : "",
+        PAGE,
+        hintsLoad,
+        (it) => `${it.sourceId}:${it.messageId}`
+    );
+
+    // ---- 详情 ----
+    const openDetail = useCallback(async (item: SeriesItem) => {
+        restoreScroll.current = listRef.current?.scrollTop ?? 0;
+        setDetailErr("");
+        setActionErr("");
+        setDetailBusy(true);
+        setDetail({id: item.id, data: {series: item, episodes: [], status: "loading"}});
+        try {
+            const data = await resources.seriesDetail(item.id);
+            setDetail({id: item.id, data});
+        } catch (err) {
+            setDetailErr(errorMessage(err));
+        } finally {
+            setDetailBusy(false);
+        }
+    }, []);
+
+    const closeDetail = () => {
+        setDetail(null);
+        setDetailErr("");
+        setActionErr("");
+        setViewerIndex(-1);
+    };
+
+    // 返回列表后把滚动位置放回去（详情是同一个容器内换视图）。
+    useEffect(() => {
+        if (detail !== null) {
+            return;
+        }
+        const top = restoreScroll.current;
+        if (top === null) {
+            return;
+        }
+        restoreScroll.current = null;
+        const el = listRef.current;
+        if (el) {
+            el.scrollTop = top;
+        }
+    }, [detail]);
+
+    const episodes = detail?.data.episodes ?? [];
+    const established = useMemo(() => establishedCount(episodes), [episodes]);
+    const guessedCount = useMemo(
+        () => episodes.filter((e) => e.guessed).length,
+        [episodes]
+    );
+    const notDownloaded = useMemo(
+        () => episodes.filter((e) => e.localState === "none"),
+        [episodes]
+    );
+
+    /** viewerItems：当前详情里能播的集（图片不进详情，见后端 WHERE r.kind <> 'photo'）。 */
+    const episodeViewerItems = useMemo<ViewerItem[]>(
+        () =>
+            episodes.map((ep) => ({
+                chatId: ep.chatId,
+                messageId: ep.messageId,
+                name: ep.name,
+                size: ep.size,
+                kind: "video",
+            })),
+        [episodes]
+    );
+
+    const specOf = useCallback(
+        (chatId: number, messageId: number, docId: number, name: string, chatName: string): ItemSpec => ({
+            chatId,
+            chatName,
+            messageId,
+            docId,
+            originalName: name,
+            customName: "",
+            caption: "",
+        }),
+        []
+    );
+
+    const enqueue = useCallback(
+        async (items: ItemSpec[]) => {
+            if (items.length === 0) {
+                return;
+            }
+            if (!defaultDir) {
+                setActionErr("还没有设置下载目录，先去「设置」里选一个（code: invalid_argument）");
+                return;
+            }
+            setActionErr("");
+            try {
+                await onStartDownload(defaultDir, items);
+                setNotice(`已入队 ${items.length} 个文件`);
+            } catch (err) {
+                setActionErr(errorMessage(err));
+            }
+        },
+        [defaultDir, onStartDownload]
+    );
+
+    const migrate = async () => {
+        const ok = window.confirm(
+            "升级索引库结构（v3 → v4）？\n\n" +
+                "· 会先自动备份当前库（search_index.pre-v4.<时间戳>.db），再在一个写事务里升级；\n" +
+                "· 采集进行中会失败并提示稍后重试，不会写坏库；\n" +
+                "· 升级后老版本客户端将无法再打开这个库。"
+        );
+        if (!ok) {
+            return;
+        }
+        setMigrating(true);
+        setNotice("");
+        try {
+            const st = await resources.migrate();
+            setStatus(st);
+            setStatusErr("");
+            const m = st.migration;
+            setNotice(
+                m
+                    ? m.alreadyCurrent
+                        ? "索引库已经是当前版本，没有改动"
+                        : `升级完成：v${m.fromVersion} → v${m.toVersion}，备份 ${m.backupPath}`
+                    : "升级完成"
+            );
+            series.reload();
+            photos.reload();
+            hints.reload();
+        } catch (err) {
+            setStatusErr(errorMessage(err));
+        } finally {
+            setMigrating(false);
+        }
+    };
+
+    const copyCmd = async () => {
+        try {
+            await navigator.clipboard.writeText(COLLECT_CMD);
+            setNotice("采集命令已复制");
+        } catch {
+            setNotice("复制失败，请手动选中命令复制");
+        }
+    };
+
+    const sources = status?.crawlStates ?? [];
+    // 多源 phase 不一致时逐条列出非 idle 的源（只显示一个聚合值等于骗人）。
+    const activeSources = sources.filter((s) => s.phase !== "idle" && s.phase !== "done");
+
+    const header = (
+        <div className="page-header">
+            <div className="header-title">
+                <h2>资源发现</h2>
+                <span className="muted">
+                    {detail
+                        ? `${detail.data.series.title}${
+                              detail.data.series.season > 0
+                                  ? ` · 第${detail.data.series.season}季`
+                                  : ""
+                          }`
+                        : "本地索引 · 采集到的剧集、图片与线索"}
+                </span>
+            </div>
+            <div className="header-actions">
+                {detail ? (
+                    <button className="btn btn-ghost btn-sm" onClick={closeDetail}>
+                        ‹ 返回列表
+                    </button>
+                ) : (
+                    <button
+                        className="btn btn-ghost btn-sm"
+                        disabled={statusBusy || migrating}
+                        onClick={() => void loadStatus()}
+                        title="重新读取索引状态（列表不会一起重置）"
+                    >
+                        {statusBusy ? "刷新中…" : "刷新状态"}
+                    </button>
+                )}
+            </div>
+        </div>
+    );
+
+    // ---- 致命态：索引库不存在 / 版本不对 / 被占用 ----
+    if (statusErr && statusCode !== "") {
+        return (
+            <div className="page res-page">
+                {header}
+                <ErrorAlert text={statusErr} />
+                <div className="res-actions">
+                    {statusCode === "INDEX_MISSING" && (
+                        <>
+                            <div className="res-cmd">
+                                <code>{COLLECT_CMD}</code>
+                                <button className="btn btn-ghost btn-sm" onClick={() => void copyCmd()}>
+                                    复制命令
+                                </button>
+                            </div>
+                            <div className="hint">
+                                还没有索引库。先在上面这条命令里采集一次（tgsearch 会把结果写进
+                                search_index.db），然后点「刷新状态」。
+                            </div>
+                        </>
+                    )}
+                    {statusCode === "INDEX_BUSY" && (
+                        <div className="hint">采集进行中或库被占用，稍后重试。</div>
+                    )}
+                    {statusCode === "INDEX_NEEDS_MIGRATION" && (
+                        <>
+                            <div className="hint">
+                                索引库版本比本程序旧，需要显式升级（GUI 不会自动迁移）。
+                            </div>
+                            <button
+                                className="btn btn-primary btn-sm"
+                                disabled={migrating}
+                                onClick={() => void migrate()}
+                            >
+                                {migrating ? "升级中…" : "升级索引"}
+                            </button>
+                        </>
+                    )}
+                    {statusCode !== "INDEX_NEEDS_MIGRATION" && (
+                        <button
+                            className="btn btn-ghost btn-sm"
+                            disabled={statusBusy}
+                            onClick={() => void loadStatus()}
+                        >
+                            重试
+                        </button>
+                    )}
+                </div>
+                {notice && <div className="alert alert-info">{notice}</div>}
+                {status?.path && <div className="hint">索引库路径：{status.path}</div>}
+            </div>
+        );
+    }
+
+    return (
+        <div className="page res-page">
+            {header}
+
+            {/* ① 状态条：只在进页面 / 手动刷新时更新 */}
+            <div className="res-status">
+                <span
+                    className={
+                        status?.collecting ? "res-phase res-phase-live" : "res-phase"
+                    }
+                    title={status?.crawlPhase ? `crawl_state.phase=${status.crawlPhase}` : ""}
+                >
+                    {status?.phaseLabel || (statusBusy ? "读取中…" : "状态未知")}
+                </span>
+                <span className="res-stat">
+                    <b>{status?.resources ?? 0}</b> 资源
+                </span>
+                <span className="res-stat">
+                    <b>{status?.series ?? 0}</b> 剧集
+                </span>
+                <span className="res-stat">
+                    <b>{sources.length}</b> 来源
+                </span>
+                <span className="res-stat res-stat-dim">
+                    上次写入{" "}
+                    {status?.lastCommitAt ? formatDateTime(status.lastCommitAt) : "未知"}
+                </span>
+                {status?.schemaVersion ? (
+                    <span className="res-stat res-stat-dim">库 v{status.schemaVersion}</span>
+                ) : null}
+            </div>
+
+            {activeSources.length > 0 && (
+                <div className="res-sources">
+                    {activeSources.map((cs) => (
+                        <span className="res-source-chip" key={cs.sourceId}>
+                            {cs.sourceId} · {cs.phaseLabel}
+                            {cs.nextOffset > 0 ? ` · 待续 ${cs.nextOffset}` : ""}
+                        </span>
+                    ))}
+                </div>
+            )}
+
+            {notice && <div className="alert alert-info">{notice}</div>}
+            {actionErr && <ErrorAlert text={actionErr} onClose={() => setActionErr("")} />}
+
+            {/* 空库：不给空列表，给命令 */}
+            {!detail && status && status.resources === 0 && (
+                <div className="empty res-empty">
+                    <div>还没有采集数据</div>
+                    <div className="hint">
+                        先在命令行跑一次采集，把结果写进本地索引：
+                    </div>
+                    <div className="res-cmd">
+                        <code>{COLLECT_CMD}</code>
+                        <button className="btn btn-ghost btn-sm" onClick={() => void copyCmd()}>
+                            复制命令
+                        </button>
+                    </div>
+                </div>
+            )}
+
+            {/* ② 二级 tab */}
+            {!detail && status && status.resources > 0 && (
+                <div className="res-tabs">
+                    {TABS.map((t) => (
+                        <button
+                            key={t.key}
+                            className={tab === t.key ? "res-tab active" : "res-tab"}
+                            onClick={() => switchTab(t.key)}
+                        >
+                            {t.label}
+                        </button>
+                    ))}
+                    <div className="search-wrap res-search">
+                        <input
+                            className="input"
+                            placeholder={
+                                tab === "series"
+                                    ? "搜剧名…"
+                                    : tab === "photos"
+                                      ? "搜图片名…"
+                                      : "搜线索正文…"
+                            }
+                            value={keyword}
+                            onChange={(e) => setKeyword(e.target.value)}
+                            onKeyDown={(e) => {
+                                if (e.key === "Escape") {
+                                    setKeyword("");
+                                }
+                            }}
+                        />
+                        {keyword !== "" && (
+                            <button
+                                className="input-clear"
+                                title="清空搜索"
+                                onClick={() => setKeyword("")}
+                            >
+                                ×
+                            </button>
+                        )}
+                    </div>
+                    {tab === "series" && (
+                        <div className="res-sorts">
+                            {SORTS.map((s) => (
+                                <button
+                                    key={s.key}
+                                    className={sort === s.key ? "res-sort active" : "res-sort"}
+                                    onClick={() => setSort(s.key)}
+                                >
+                                    {s.label}
+                                </button>
+                            ))}
+                        </div>
+                    )}
+                </div>
+            )}
+
+            {/* ③ 列表 / 详情 */}
+            {detail ? (
+                <div className="res-detail">
+                    <div className="res-detail-bar">
+                        <span className="res-detail-title">
+                            {detail.data.series.title}
+                            {detail.data.series.season > 0 && (
+                                <span className="badge">第{detail.data.series.season}季</span>
+                            )}
+                        </span>
+                        <span className="muted">
+                            共 {established} 集 · {detail.data.series.resourceCount} 个文件
+                            {guessedCount > 0 ? ` · 其中 ${guessedCount} 集为推测号` : ""}
+                        </span>
+                        <span className="res-spacer" />
+                        <button
+                            className="btn btn-primary btn-sm"
+                            disabled={notDownloaded.length === 0 || detailBusy}
+                            onClick={() =>
+                                void enqueue(
+                                    notDownloaded.map((ep) =>
+                                        specOf(
+                                            ep.chatId,
+                                            ep.messageId,
+                                            ep.documentId,
+                                            ep.name,
+                                            detail.data.series.title
+                                        )
+                                    )
+                                )
+                            }
+                            title={
+                                notDownloaded.length > 0
+                                    ? "只入队未下载的集（推测集也是真实文件，一并入队）"
+                                    : "没有待下载的集"
+                            }
+                        >
+                            入队未下载的 {notDownloaded.length} 集
+                        </button>
+                    </div>
+
+                    {detailErr && <ErrorAlert text={detailErr} />}
+
+                    <div
+                        className="res-list"
+                        ref={listRef}
+                        onScroll={(e) => {
+                            // 详情里的滚动不再续页，只保留滚动能力。
+                            void e;
+                        }}
+                    >
+                        {detailBusy && episodes.length === 0 && (
+                            <div className="muted res-loading">读取集列表…</div>
+                        )}
+                        {!detailBusy && episodes.length === 0 && !detailErr && (
+                            <div className="empty res-empty">
+                                <div>这部剧还没有归属到具体文件</div>
+                                <div className="hint">
+                                    series_resources 里没有它的行，可能是采集时只登记了标题。
+                                </div>
+                            </div>
+                        )}
+                        {episodes.map((ep, idx) => {
+                            const st = localStateOf(ep.localState);
+                            const canPlay = ep.chatId !== 0 && ep.messageId !== 0;
+                            return (
+                                <div
+                                    className={ep.guessed ? "res-ep is-guessed" : "res-ep"}
+                                    key={`${ep.releaseBatchId}|${ep.episode}|${ep.resourceId}`}
+                                >
+                                    <span className="res-ep-no">
+                                        {ep.episode > 0 ? `第${ep.episode}集` : "集号未知"}
+                                    </span>
+                                    {ep.guessed && (
+                                        <span
+                                            className="badge res-badge-guess"
+                                            title="文件名 / 上下文里没有明确集号，按同一批次里的顺序推测；不参与「共 N 集」，也不用于缺集判断"
+                                        >
+                                            推测
+                                        </span>
+                                    )}
+                                    <span className="res-ep-name" title={ep.name}>
+                                        {ep.name}
+                                    </span>
+                                    <span className="muted res-ep-meta">
+                                        {formatSize(ep.size)}
+                                        {ep.releaseBatchId ? ` · 批次 ${ep.releaseBatchId.slice(0, 12)}` : ""}
+                                    </span>
+                                    {/* 四态同屏：当前态高亮，其余置灰，用户一眼看到「还没下」 */}
+                                    <span className="res-states">
+                                        {LOCAL_STATES.map((s) => (
+                                            <span
+                                                key={s.key}
+                                                className={
+                                                    ep.localState === s.key
+                                                        ? `res-state ${s.cls} is-on`
+                                                        : "res-state"
+                                                }
+                                            >
+                                                {s.label}
+                                            </span>
+                                        ))}
+                                    </span>
+                                    {ep.inLibrary && (
+                                        <span className="badge res-badge-lib" title="已在片库（与「已下载」是两个概念）">
+                                            片库
+                                        </span>
+                                    )}
+                                    <span className="res-ep-actions">
+                                        <button
+                                            className="btn btn-ghost btn-xs"
+                                            disabled={!canPlay}
+                                            title={canPlay ? "在浮层里播放（不用先下载）" : "库里没有这条消息的来源，无法播放"}
+                                            onClick={() => setViewerIndex(idx)}
+                                        >
+                                            播放
+                                        </button>
+                                        <button
+                                            className="btn btn-ghost btn-xs"
+                                            disabled={ep.localState !== "none"}
+                                            title={
+                                                ep.localState !== "none"
+                                                    ? `当前状态：${st.label}`
+                                                    : "下载这一集到默认目录"
+                                            }
+                                            onClick={() =>
+                                                void enqueue([
+                                                    specOf(
+                                                        ep.chatId,
+                                                        ep.messageId,
+                                                        ep.documentId,
+                                                        ep.name,
+                                                        detail.data.series.title
+                                                    ),
+                                                ])
+                                            }
+                                        >
+                                            下载本集
+                                        </button>
+                                    </span>
+                                </div>
+                            );
+                        })}
+                    </div>
+                </div>
+            ) : (
+                <div className="res-list" ref={listRef} onScroll={
+                    tab === "series" ? series.onScroll : tab === "photos" ? photos.onScroll : hints.onScroll
+                }>
+                    {tab === "series" && (
+                        <>
+                            {series.err && <ErrorAlert text={series.err} />}
+                            {series.items.map((it) => (
+                                <div
+                                    className="res-series"
+                                    key={it.id}
+                                    onClick={() => void openDetail(it)}
+                                    title={`点开看 ${it.title} 的集列表`}
+                                >
+                                    <span className="res-series-title">
+                                        {it.title}
+                                        {it.season > 0 && (
+                                            <span className="badge">第{it.season}季</span>
+                                        )}
+                                    </span>
+                                    <span className="muted res-series-meta">
+                                        <span>{it.episodeCount} 集</span>
+                                        <span>{it.resourceCount} 个文件</span>
+                                        {it.guessedCount > 0 && (
+                                            <span className="res-badge-guess-text">
+                                                含 {it.guessedCount} 条推测
+                                            </span>
+                                        )}
+                                        <span>最近 {formatDateTime(it.lastSeenAt)}</span>
+                                    </span>
+                                </div>
+                            ))}
+                            {series.items.length === 0 && !series.loading && !series.err && (
+                                <div className="empty res-empty">
+                                    <div>没有匹配的剧</div>
+                                    <div className="hint">换个关键词，或把排序切回「最近活跃」。</div>
+                                </div>
+                            )}
+                            <div className="res-more" ref={series.markerRef}>
+                                {series.loading ? (
+                                    <span className="muted">加载中…</span>
+                                ) : series.hasMore ? (
+                                    <span className="muted">
+                                        继续向下滚动自动加载（已显示 {series.items.length}
+                                        {series.total > 0 ? ` / ${series.total}` : ""}）
+                                    </span>
+                                ) : series.items.length > 0 ? (
+                                    <span className="muted">
+                                        已经到底（共 {series.total > 0 ? series.total : series.items.length} 部）
+                                    </span>
+                                ) : null}
+                            </div>
+                        </>
+                    )}
+
+                    {tab === "photos" && (
+                        <>
+                            {photos.err && <ErrorAlert text={photos.err} />}
+                            <div className="res-photo-grid">
+                                {photos.items.map((it, idx) => (
+                                    <div
+                                        className="res-photo"
+                                        key={it.resourceId}
+                                        onClick={() => setViewerIndex(idx)}
+                                        title={`${it.name} · ${formatSize(it.size)}（点开看原图）`}
+                                    >
+                                        <PhotoThumb item={it} />
+                                        <span className="res-photo-name">{it.name}</span>
+                                    </div>
+                                ))}
+                            </div>
+                            {photos.items.length === 0 && !photos.loading && !photos.err && (
+                                <div className="empty res-empty">
+                                    <div>没有匹配的图片</div>
+                                    <div className="hint">图片是采集时按 kind=photo 登记的那些。</div>
+                                </div>
+                            )}
+                            <div className="res-more" ref={photos.markerRef}>
+                                {photos.loading ? (
+                                    <span className="muted">加载中…</span>
+                                ) : photos.hasMore ? (
+                                    <span className="muted">
+                                        继续向下滚动自动加载（已显示 {photos.items.length}
+                                        {photos.total > 0 ? ` / ${photos.total}` : ""}）
+                                    </span>
+                                ) : photos.items.length > 0 ? (
+                                    <span className="muted">
+                                        已经到底（共 {photos.total > 0 ? photos.total : photos.items.length} 张）
+                                    </span>
+                                ) : null}
+                            </div>
+                        </>
+                    )}
+
+                    {tab === "hints" && (
+                        <>
+                            {hints.err && <ErrorAlert text={hints.err} />}
+                            {hints.items.map((it) => {
+                                const key = `${it.sourceId}:${it.messageId}`;
+                                const open = Boolean(openHints[key]);
+                                const lines = (it.text ?? "").split("\n");
+                                const links = it.links ?? [];
+                                const clipped = !open && lines.length > 6;
+                                return (
+                                    <div className="res-hint" key={key}>
+                                        <div className="res-hint-head">
+                                            <span className="res-hint-source">
+                                                {it.sourceLabel || it.sourceId}
+                                            </span>
+                                            <span className="muted res-hint-meta">
+                                                {formatDateTime(it.createdAt)}
+                                                {links.length > 0
+                                                    ? ` · ${links.length} 个链接`
+                                                    : ""}
+                                            </span>
+                                            {(clipped || open) && lines.length > 6 && (
+                                                <button
+                                                    className="btn btn-ghost btn-xs"
+                                                    onClick={() =>
+                                                        setOpenHints((prev) => ({
+                                                            ...prev,
+                                                            [key]: !open,
+                                                        }))
+                                                    }
+                                                >
+                                                    {open ? "收起" : "展开"}
+                                                </button>
+                                            )}
+                                        </div>
+                                        <div className={clipped ? "res-hint-text is-clipped" : "res-hint-text"}>
+                                            {(open ? lines : lines.slice(0, 6)).join("\n")}
+                                        </div>
+                                        {links.length > 0 && (
+                                            <div className="res-hint-links">
+                                                {links.map((link) => (
+                                                    <span
+                                                        className="res-hint-link"
+                                                        key={link}
+                                                        title="只读展示，不会自动打开"
+                                                    >
+                                                        {link}
+                                                    </span>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                );
+                            })}
+                            {hints.items.length === 0 && !hints.loading && !hints.err && (
+                                <div className="empty res-empty">
+                                    <div>没有匹配的线索</div>
+                                    <div className="hint">
+                                        线索是采集时判定为「文本清单 / 片单」的那些消息。
+                                    </div>
+                                </div>
+                            )}
+                            <div className="res-more" ref={hints.markerRef}>
+                                {hints.loading ? (
+                                    <span className="muted">加载中…</span>
+                                ) : hints.hasMore ? (
+                                    <span className="muted">
+                                        继续向下滚动自动加载（已显示 {hints.items.length}
+                                        {hints.total > 0 ? ` / ${hints.total}` : ""}）
+                                    </span>
+                                ) : hints.items.length > 0 ? (
+                                    <span className="muted">
+                                        已经到底（共 {hints.total > 0 ? hints.total : hints.items.length} 条）
+                                    </span>
+                                ) : null}
+                            </div>
+                        </>
+                    )}
+                </div>
+            )}
+
+            {/* 图片 / 集预览：复用现有浮层（缩放、拖动、Esc 关闭都在里面） */}
+            {viewerIndex >= 0 &&
+                (tab === "photos" && !detail
+                    ? photos.items.length > 0
+                    : episodeViewerItems.length > 0) && (
+                    <MediaViewer
+                        items={
+                            detail || tab !== "photos"
+                                ? episodeViewerItems
+                                : photos.items.map((it) => ({
+                                      chatId: it.chatId,
+                                      messageId: it.messageId,
+                                      name: it.name,
+                                      size: it.size,
+                                      kind: "photo",
+                                  }))
+                        }
+                        index={Math.min(
+                            viewerIndex,
+                            (detail || tab !== "photos"
+                                ? episodeViewerItems.length
+                                : photos.items.length) - 1
+                        )}
+                        onIndex={setViewerIndex}
+                        onClose={() => setViewerIndex(-1)}
+                        onDownload={(item) => {
+                            const src = detail
+                                ? episodes.find(
+                                      (e) =>
+                                          e.chatId === item.chatId && e.messageId === item.messageId
+                                  )
+                                : null;
+                            const docId = src?.documentId ?? 0;
+                            void enqueue([
+                                specOf(
+                                    item.chatId,
+                                    item.messageId,
+                                    docId,
+                                    item.name,
+                                    detail?.data.series.title ?? ""
+                                ),
+                            ]);
+                        }}
+                    />
+                )}
+        </div>
+    );
+}

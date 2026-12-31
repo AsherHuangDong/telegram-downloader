@@ -14,7 +14,8 @@
 //	    只读事务，读完立即关。
 //	R3. 打开失败 / 锁超时 → INDEX_BUSY（可重试），绝不静默返回空列表假装没数据。
 //	R4. 库版本低于本程序（v3 及更早）→ INDEX_NEEDS_MIGRATION。GUI 只读，
-//	    **不自动迁移**：迁移是显式动作（D3 的按钮走 tgsearch 那条已验证的路）。
+//	    **不自动迁移**：迁移是显式动作，走 Resources.Migrate()（D3 按钮，带二次确认）。
+//	    那个方法才会用读写连接 + BEGIN IMMEDIATE 抢写锁，且迁移前自动备份。
 package service
 
 import (
@@ -22,6 +23,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -61,6 +63,12 @@ const indexSchemaVersion = 4
 // defaultQueryTimeout 是一次查询的总时限。只读短事务，超时说明库被卡住，
 // 报错比让 UI 转圈强。
 const defaultQueryTimeout = 10 * time.Second
+
+// migrateTimeout 是「升级索引」这次写事务的总时限。
+//
+// 真库（3974 资源）v3→v4 迁移含全量回填，实测 2 秒级；给到 120s 是为了留出
+// busy_timeout(5s) 的重试与慢盘余量，而不是让界面无限等。
+const migrateTimeout = 120 * time.Second
 
 // ResourcesService 是资源发现页的查询服务（Wails 绑定名为 Resources）。
 type ResourcesService struct {
@@ -480,12 +488,14 @@ type SeriesEpisode struct {
 	// 所以排序键必须是 (release_batch_id, episode_number)，不能只看 episode_number。
 	ReleaseBatchID string `json:"releaseBatchId"`
 	ResourceID     string `json:"resourceId"`
-	Name           string `json:"name"`
-	Size           int64  `json:"size"`
-	Mime           string `json:"mime"`
-	Kind           string `json:"kind"`
-	ChatID         int64  `json:"chatId"`
-	MessageID      int    `json:"messageId"`
+	// DocumentID 是 Telegram 文档 ID（下载入队的 ItemSpec.docId 要用它做内容寻址）。
+	DocumentID int64  `json:"documentId"`
+	Name       string `json:"name"`
+	Size       int64  `json:"size"`
+	Mime       string `json:"mime"`
+	Kind       string `json:"kind"`
+	ChatID     int64  `json:"chatId"`
+	MessageID  int    `json:"messageId"`
 	// LocalState none / enqueued / downloading / downloaded（文件层面的进度）。
 	LocalState string `json:"localState"`
 	// InLibrary 是否已进片库。**与 LocalState 分开**：已下载 ≠ 已在片库。
@@ -540,7 +550,8 @@ SELECT sr.episode_number, sr.guessed, sr.episode_source, sr.release_batch_id,
                   ORDER BY rs.message_id ASC LIMIT 1), 0),
        COALESCE((SELECT rs.message_id FROM resource_sources rs
                   WHERE rs.resource_id = r.id AND rs.alive = 1
-                  ORDER BY rs.message_id ASC LIMIT 1), 0)
+                  ORDER BY rs.message_id ASC LIMIT 1), 0),
+       COALESCE(r.document_id, 0)
   FROM series_resources sr
   JOIN discovered_resources r ON r.id = sr.resource_id
  WHERE sr.series_id = ? AND r.kind <> 'photo'
@@ -557,7 +568,7 @@ SELECT sr.episode_number, sr.guessed, sr.episode_source, sr.release_batch_id,
 		var ds string
 		if err := rows.Scan(&ep.Episode, &guessed, &ep.EpisodeSource, &ep.ReleaseBatchID,
 			&ep.ResourceID, &ep.Name, &ep.Size, &ep.Mime, &ep.Kind, &ds,
-			&ep.ChatID, &ep.MessageID); err != nil {
+			&ep.ChatID, &ep.MessageID, &ep.DocumentID); err != nil {
 			return SeriesDetail{}, ptr(Failuref(CodeIndexFailed, "读取剧集明细失败："+err.Error()))
 		}
 		ep.Guessed = guessed == 1
@@ -606,6 +617,8 @@ type PhotoFilter struct {
 // PhotoItem 是图片 tab 的一行。
 type PhotoItem struct {
 	ResourceID string `json:"resourceId"`
+	// DocumentID 同 SeriesEpisode：下载入队要用它做内容寻址。
+	DocumentID int64  `json:"documentId"`
 	Name       string `json:"name"`
 	Size       int64  `json:"size"`
 	Mime       string `json:"mime"`
@@ -662,7 +675,7 @@ func (s *ResourcesService) ListPhotos(filter PhotoFilter) (PhotoPage, *ErrorPayl
        COALESCE((SELECT rs.message_id FROM resource_sources rs
                   WHERE rs.resource_id = r.id AND rs.alive = 1
                   ORDER BY rs.message_id ASC LIMIT 1), 0),
-       r.last_seen_at, r.download_status
+       r.last_seen_at, r.download_status, COALESCE(r.document_id, 0)
   FROM discovered_resources r
  WHERE ` + whereSQL
 	qArgs := append([]any{}, args...)
@@ -684,7 +697,7 @@ func (s *ResourcesService) ListPhotos(filter PhotoFilter) (PhotoPage, *ErrorPayl
 		var it PhotoItem
 		var ds string
 		if err := rows.Scan(&it.ResourceID, &it.Name, &it.Size, &it.Mime, &it.ChatID,
-			&it.MessageID, &it.LastSeenAt, &ds); err != nil {
+			&it.MessageID, &it.LastSeenAt, &ds, &it.DocumentID); err != nil {
 			return PhotoPage{}, ptr(Failuref(CodeIndexFailed, "读取图片行失败："+err.Error()))
 		}
 		it.LocalState = localStateOf(ds)
@@ -914,6 +927,8 @@ type IndexStatus struct {
 	Messages      int64  `json:"messages"`
 	Hints         int64  `json:"hints"`
 	PhotoInSeries int64  `json:"photoInSeries"`
+	// Migration 只在 Migrate() 的返回值里出现（刷新状态时为 null）。
+	Migration *MigrationInfo `json:"migration"`
 }
 
 // CrawlStateItem 是 crawl_state 的一行原样快照。
@@ -1052,6 +1067,80 @@ SELECT (SELECT COUNT(*) FROM discovered_resources),
 	}
 	st.OK = true
 	return st, nil
+}
+
+// Migrate 是 GUI 上「升级索引」的显式动作（默认不会自动迁移）。
+//
+// 语义（D3 要求）：
+//   - 只在这个动作里用读写连接：数据目录 → 库路径 → searchindex.Migrate（内部
+//     用 `_txlock=immediate` 抢写锁 + busy_timeout(5000)，迁移前自动备份 pre-v4）；
+//   - 抢不到写锁 → INDEX_BUSY（可重试），库版本保持不变；
+//   - 其它失败 → INDEX_FAILED，同样回滚、版本不变；
+//   - 库比程序新 → INDEX_TOO_NEW；
+//   - 成功后返回**新的** IndexStatus（前端直接替换状态条，不用再拉一次）。
+//
+// 迁移前先把自己的只读长连接关掉：WAL 下读写可以并存，但迁移要抢写锁，
+// 留着一个我们自己持有的连接只会让「是谁占着库」这件事更难看清。
+func (s *ResourcesService) Migrate() (IndexStatus, *ErrorPayload) {
+	path := s.IndexPath()
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return IndexStatus{Path: path}, ptr(Failuref(CodeIndexMissing,
+				"索引库不存在，先采集一次再升级："+path))
+		}
+		return IndexStatus{Path: path}, ptr(Failuref(CodeIndexFailed, "索引库无法访问："+err.Error()))
+	}
+
+	_ = s.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), migrateTimeout)
+	defer cancel()
+
+	rep, err := searchindex.Migrate(ctx, path)
+	if err != nil {
+		code := CodeIndexFailed
+		msg := "升级索引失败（库版本未变）：" + err.Error()
+		switch {
+		case isBusyErr(err):
+			code = CodeIndexBusy
+			msg = "索引库正被占用（可能正在采集），稍后重试（" + err.Error() + "）"
+		case errors.Is(err, searchindex.ErrSchemaTooNew):
+			code = CodeIndexTooNew
+			msg = "索引库版本高于本程序：" + err.Error()
+		}
+		// 失败也把能读到的状态带回去（读不到就只带码与路径），前端据此决定是否给重试。
+		st, _ := s.IndexStatus()
+		if st.Path == "" {
+			st.Path = path
+		}
+		st.ErrorCode = string(code)
+		return st, ptr(Failuref(code, msg))
+	}
+
+	st, fail := s.IndexStatus()
+	if fail != nil {
+		return st, fail
+	}
+	st.Migration = &MigrationInfo{
+		FromVersion:    rep.FromVersion,
+		ToVersion:      rep.ToVersion,
+		BackupPath:     rep.BackupPath,
+		Backfill:       rep.Backfill,
+		AlreadyCurrent: rep.AlreadyCurrent,
+	}
+	return st, nil
+}
+
+// MigrateInfo 是 Migrate 成功后带回的一次性迁移信息（前端展示「备份在哪」）。
+//
+// 单独嵌一层而不是摊平：IndexStatus 是每次刷新都在的状态快照，迁移信息是
+// 「刚才那一下发生了什么」，两者语义不同，混在一起容易被当成常态字段。
+type MigrationInfo struct {
+	FromVersion    int    `json:"fromVersion"`
+	ToVersion      int    `json:"toVersion"`
+	BackupPath     string `json:"backupPath"`
+	Backfill       string `json:"backfill"`
+	AlreadyCurrent bool   `json:"alreadyCurrent"`
 }
 
 // latestWriteTime 取库文件与 -wal 里较新的修改时间。

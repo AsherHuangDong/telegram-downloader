@@ -385,6 +385,81 @@ func (s *Store) backupBeforeV2(ctx context.Context) (string, error) {
 	return s.backupBefore(ctx, PreV2BackupPrefix)
 }
 
+// MigrationReport 是一次显式迁移（GUI 的「升级索引」按钮）的结果。
+type MigrationReport struct {
+	// FromVersion 是迁移前的库结构版本（全新空文件为 0）。
+	FromVersion int
+	// ToVersion 是迁移后的目标版本（= 当前 schemaVersion）。
+	ToVersion int
+	// BackupPath 是迁移前的自动备份路径（search_index.pre-v4.<时间戳>.db）。
+	BackupPath string
+	// Backfill 是 v4 全量回填的摘要（一行文本）。
+	Backfill string
+	// AlreadyCurrent 为 true 表示库本来就是当前版本，这次什么都没写。
+	AlreadyCurrent bool
+}
+
+// Migrate 以「写锁先行」的方式把一个已有库升到当前结构版本。
+//
+// 与 Open 的区别（GUI 只读侧要的就是这两点）：
+//   - DSN 带 `_txlock=immediate`：迁移事务以 BEGIN IMMEDIATE 起步，先抢写锁再读版本。
+//     实测（modernc.org/sqlite v1.44.3）：另一个连接持有 RESERVED 锁时 Begin() 直接
+//     返回 `database is locked (5) (SQLITE_BUSY)`，不带该参数的 Begin() 则是 <nil>。
+//     这样就避免了「两个进程同时从 v3 迁到 v4」。
+//   - busy_timeout(5000)：抢不到锁等 5s 再报错，不立刻失败。
+//
+// 失败时事务整体回滚，库版本保持不变；成功时库里会留下 pre-v4 备份与回填摘要。
+// **只有显式调用才会走到这里**：Open（GUI 只读、tgsearch 采集）的既有行为不变。
+func Migrate(ctx context.Context, path string) (MigrationReport, error) {
+	if path == "" {
+		return MigrationReport{}, fmt.Errorf("%w: empty path", ErrInvalid)
+	}
+	dsn := "file:" + filepath.ToSlash(path) +
+		"?_txlock=immediate" +
+		"&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)" +
+		"&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return MigrationReport{}, fmt.Errorf("searchindex: migrate open: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	defer func() { _ = db.Close() }()
+
+	if err := db.PingContext(ctx); err != nil {
+		return MigrationReport{}, fmt.Errorf("searchindex: migrate ping: %w", err)
+	}
+
+	cur, err := SchemaVersion(ctx, db)
+	if err != nil {
+		if !tableExists(ctx, db, "schema_migrations") {
+			cur = 0
+		} else {
+			return MigrationReport{}, fmt.Errorf("searchindex: migrate read version: %w", err)
+		}
+	}
+	if cur > schemaVersion {
+		return MigrationReport{}, fmt.Errorf("%w: 库结构版本 %d，程序支持到 %d（请升级程序或用迁移前备份恢复）",
+			ErrSchemaTooNew, cur, schemaVersion)
+	}
+	if cur == schemaVersion {
+		return MigrationReport{
+			FromVersion: cur, ToVersion: cur, AlreadyCurrent: true,
+		}, nil
+	}
+
+	s := &Store{db: db, path: path}
+	backup, backfill, err := s.migrate(ctx)
+	if err != nil {
+		return MigrationReport{FromVersion: cur, ToVersion: cur}, err
+	}
+	return MigrationReport{
+		FromVersion: cur,
+		ToVersion:   schemaVersion,
+		BackupPath:  backup,
+		Backfill:    backfill,
+	}, nil
+}
+
 // tableExists 判断库内是否有同名表。
 func tableExists(ctx context.Context, db *sql.DB, name string) bool {
 	var n int

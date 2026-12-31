@@ -285,6 +285,11 @@ export interface IndexStatus {
     "messages": number;
     "hints": number;
     "photoInSeries": number;
+
+    /**
+     * Migration 只在 Migrate() 的返回值里出现（刷新状态时为 null）。
+     */
+    "migration": MigrationInfo | null;
 }
 
 /**
@@ -449,6 +454,20 @@ export interface MessageExportRequest {
 }
 
 /**
+ * MigrateInfo 是 Migrate 成功后带回的一次性迁移信息（前端展示「备份在哪」）。
+ * 
+ * 单独嵌一层而不是摊平：IndexStatus 是每次刷新都在的状态快照，迁移信息是
+ * 「刚才那一下发生了什么」，两者语义不同，混在一起容易被当成常态字段。
+ */
+export interface MigrationInfo {
+    "fromVersion": number;
+    "toVersion": number;
+    "backupPath": string;
+    "backfill": string;
+    "alreadyCurrent": boolean;
+}
+
+/**
  * PhotoFilter 是 ListPhotos 的入参。
  */
 export interface PhotoFilter {
@@ -462,6 +481,11 @@ export interface PhotoFilter {
  */
 export interface PhotoItem {
     "resourceId": string;
+
+    /**
+     * DocumentID 同 SeriesEpisode：下载入队要用它做内容寻址。
+     */
+    "documentId": number;
     "name": string;
     "size": number;
     "mime": string;
@@ -525,6 +549,11 @@ export interface SeriesEpisode {
      */
     "releaseBatchId": string;
     "resourceId": string;
+
+    /**
+     * DocumentID 是 Telegram 文档 ID（下载入队的 ItemSpec.docId 要用它做内容寻址）。
+     */
+    "documentId": number;
     "name": string;
     "size": number;
     "mime": string;
