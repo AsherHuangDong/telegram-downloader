@@ -125,8 +125,8 @@ VALUES ('src:1', 1000, 7, 1767000000, '', 0, 0, '', '', '', 0,0,0,0,0,'',0,0,0,'
 	if err := json.Unmarshal(readJSON(t, out), &got); err != nil {
 		t.Fatalf("解析 stats: %v", err)
 	}
-	if got.SchemaVersion != 3 {
-		t.Fatalf("schemaVersion 应为 3（R6 v3 迁移），得到 %d", got.SchemaVersion)
+	if got.SchemaVersion != 4 {
+		t.Fatalf("schemaVersion 应为 4（D1 v4 迁移），得到 %d", got.SchemaVersion)
 	}
 	if got.DBPath != db {
 		t.Fatalf("-db 应被原样使用，得到 %q", got.DBPath)

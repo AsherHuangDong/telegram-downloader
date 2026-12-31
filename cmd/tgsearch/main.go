@@ -837,6 +837,7 @@ func main() {
 			confirm:    *pruneConfirm,
 			timeout:    *seconds,
 			out:        *out,
+			limit:      *limit,
 		}))
 	}
 

@@ -18,11 +18,18 @@ import (
 //   - indexed_messages.parse_status：+ needs_review / skipped_listing；
 //   - candidate_channels.ref_kind：+ invite。
 //
+// v4（Phase D / D1）只做追加，把「剧集归属」从资源身份里分出来：
+//   - 新表 series：一部剧一季一行，唯一键 (norm_title, season, channel_scope)；
+//   - 新表 series_resources：剧 ↔ 资源 + 集号判断（episode_source / guessed / confidence /
+//     release_batch_id）。**guessed=1 的集号不得参与业务**，只用于展示排序；
+//   - 迁移在事务内对已有 discovered_resources 全量回填，用户不需要手动跑命令。
+//
 // **旧二进制门禁有两条线**：
 //  1. v1 代码硬编码 `INSERT ... (version, applied_at)`，在 v2 起就缺列 → 直接失败；
 //  2. v2 代码的 migrate 只做到 v2，且 v3 重建表时把 schema_migrations 记到 version=3，
-//     于是 v2 的 Open 会先撞 ErrSchemaTooNew（版本高于其上限 2），不会半懂不懂地读写。
-const schemaVersion = 3
+//     于是 v2 的 Open 会先撞 ErrSchemaTooNew（版本高于其上限 2），不会半懂不懂地读写；
+//  3. v3 代码的 migrate 只做到 v3，遇到 v4 库同样先撞 ErrSchemaTooNew（见 migrate 的版本门禁）。
+const schemaVersion = 4
 
 // v3 新增的枚举值定义在这里，与上面的 CHECK 同处一份，避免「常量改了、CHECK 没改」的漂移。
 // （model.go 的 AccessStatus/ParseStatus 类型不变，这里只补取值。）
@@ -428,6 +435,61 @@ var v2SourceColumns = []struct{ Name, DDL string }{
 	{"retry_count", "INTEGER NOT NULL DEFAULT 0"},
 	{"next_retry_at", "TEXT NOT NULL DEFAULT ''"},
 }
+
+// ddlV4Tables 是 v4 新增的两张表（D1 数据层）。
+//
+//   - series：一部剧一季一行。unique(norm_title, season, channel_scope) 是「季单独成条」的
+//     落地方式（S01 与 S02 是两行）；channel_scope 本期恒为 ”（全频道合并统计），字段留着
+//     给将来按频道隔离剧集；
+//     episode_count 只数**真实集号**（guessed=0），它是业务口径「这部剧有几集」。
+//   - series_resources：剧 ↔ 资源 + 集号判断。episode_source 限定五个取值，” 表示没有集号；
+//     guessed=1 表示这是同段连续编号出来的**推测**号，追更 / 自动合并 / 下载去重一律不得读它；
+//     release_batch_id 标识「被真实集号锚点切开的连续段」（见 series.go 的 ReleaseBatchID）；
+//     ON DELETE CASCADE：剧被删时它的归属行一起走（资源行本身不受影响）。
+const ddlV4Tables = `
+CREATE TABLE IF NOT EXISTS series (
+    id             INTEGER PRIMARY KEY,
+    norm_title     TEXT NOT NULL,
+    title          TEXT NOT NULL,
+    season         INTEGER NOT NULL DEFAULT 0,
+    channel_scope  TEXT NOT NULL DEFAULT '',
+    resource_count INTEGER NOT NULL DEFAULT 0,
+    episode_count  INTEGER NOT NULL DEFAULT 0,
+    first_seen_at  TEXT NOT NULL DEFAULT '',
+    last_seen_at   TEXT NOT NULL DEFAULT '',
+    updated_at     TEXT NOT NULL DEFAULT '',
+    UNIQUE(norm_title, season, channel_scope)
+);
+
+CREATE TABLE IF NOT EXISTS series_resources (
+    series_id        INTEGER NOT NULL,
+    resource_id      TEXT NOT NULL,
+    episode_number   INTEGER NOT NULL DEFAULT 0,
+    episode_source   TEXT NOT NULL DEFAULT ''
+                     CHECK(episode_source IN ('','caption','filename','context','sequence_guess')),
+    guessed          INTEGER NOT NULL DEFAULT 0,
+    confidence       REAL NOT NULL DEFAULT 0,
+    release_batch_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(series_id, resource_id),
+    FOREIGN KEY(series_id) REFERENCES series(id) ON DELETE CASCADE
+);
+`
+
+// ddlV4Indexes 是 v4 的索引。
+//
+// idx_sources_document 单独处理：v3 及更早的库可能已经建过同义索引（v1 里叫
+// ix_resource_doc），重复建会报错，所以那一条由 migrateV4 先查 sqlite_master 再建。
+const ddlV4Indexes = `
+CREATE INDEX IF NOT EXISTS idx_series_norm ON series(norm_title, season);
+CREATE INDEX IF NOT EXISTS idx_series_last ON series(last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_sr_series ON series_resources(series_id, episode_number);
+CREATE INDEX IF NOT EXISTS idx_sr_resource ON series_resources(resource_id);
+CREATE INDEX IF NOT EXISTS idx_resources_kind_status ON discovered_resources(kind, parse_status);
+CREATE INDEX IF NOT EXISTS idx_sources_chat_message ON resource_sources(chat_id, message_id);
+`
+
+// ddlV4SourcesDocumentIndex 是「discovered_resources.document_id」的索引，按需建。
+const ddlV4SourcesDocumentIndex = `CREATE INDEX IF NOT EXISTS idx_sources_document ON discovered_resources(document_id)`
 
 // SchemaVersion 返回当前库结构版本（供诊断输出）。
 func SchemaVersion(ctx context.Context, db *sql.DB) (int, error) {

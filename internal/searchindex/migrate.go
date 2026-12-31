@@ -25,33 +25,42 @@ const PreV2BackupPrefix = "search_index.pre-v2."
 // PreV3BackupPrefix 是迁到 v3 之前的自动备份前缀。
 const PreV3BackupPrefix = "search_index.pre-v3."
 
+// PreV4BackupPrefix 是迁到 v4 之前的自动备份前缀（D1）。
+const PreV4BackupPrefix = "search_index.pre-v4."
+
 // backupPrefixFor 返回「升到 target 版本」这次迁移该用的备份前缀。
 func backupPrefixFor(target int) string {
-	if target >= 3 {
+	switch {
+	case target >= 4:
+		return PreV4BackupPrefix
+	case target >= 3:
 		return PreV3BackupPrefix
+	default:
+		return PreV2BackupPrefix
 	}
-	return PreV2BackupPrefix
 }
 
-// migrate 幂等地把库升到 schemaVersion，返回本次「迁移前备份」的路径（没有备份时为空）。
+// migrate 幂等地把库升到 schemaVersion，返回本次「迁移前备份」的路径（没有备份时为空）
+// 与回填摘要（v4 才有，其它版本为空串）。
 //
 // 步骤与顺序都是刻意的：
 //  1. 版本门禁：库版本 > schemaVersion 直接拒绝，不尝试降级、不写任何东西；
-//  2. 已有库（v1/v2）先做一次一致性备份（VACUUM INTO + 独立打开校验），失败则放弃迁移；
-//  3. 全部 DDL 在**一个事务**里执行：v1 DDL（幂等）→ v2 追加 → v2 索引 → v3 重建表 → v3 索引；
+//  2. 已有库（v1/v2/v3）先做一次一致性备份（VACUUM INTO + 独立打开校验），失败则放弃迁移；
+//  3. 全部 DDL 在**一个事务**里执行：v1 DDL（幂等）→ v2 追加 → v2 索引 → v3 重建表 → v3 索引
+//     → v4 新表 + 索引 + 全量回填；
 //  4. 任何一步失败整体回滚，库保持迁移前状态（SQLite 的 DDL 也是事务性的）。
-func (s *Store) migrate(ctx context.Context) (string, error) {
+func (s *Store) migrate(ctx context.Context) (string, string, error) {
 	cur, err := SchemaVersion(ctx, s.db)
 	if err != nil {
 		// 迁移表还不存在（全新文件）——当作版本 0 处理。
 		if !tableExists(ctx, s.db, "schema_migrations") {
 			cur = 0
 		} else {
-			return "", fmt.Errorf("searchindex: read schema version: %w", err)
+			return "", "", fmt.Errorf("searchindex: read schema version: %w", err)
 		}
 	}
 	if cur > schemaVersion {
-		return "", fmt.Errorf("%w: 库结构版本 %d，程序支持到 %d（请升级程序或用迁移前备份恢复）",
+		return "", "", fmt.Errorf("%w: 库结构版本 %d，程序支持到 %d（请升级程序或用迁移前备份恢复）",
 			ErrSchemaTooNew, cur, schemaVersion)
 	}
 
@@ -60,52 +69,60 @@ func (s *Store) migrate(ctx context.Context) (string, error) {
 		// 只在「已有旧库」时备份：全新文件没什么可备份的。
 		backup, err = s.backupBefore(ctx, backupPrefixFor(schemaVersion))
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return "", fmt.Errorf("searchindex: begin migrate: %w", err)
+		return "", "", fmt.Errorf("searchindex: begin migrate: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, ddlV1); err != nil {
-		return "", fmt.Errorf("searchindex: apply ddl v1: %w", err)
+		return "", "", fmt.Errorf("searchindex: apply ddl v1: %w", err)
 	}
 
 	// v1 的版本行（迁移表仍是 applied_at 形状时先记上，重建时随表一起搬到 migrated_at）。
 	if has, err := columnExistsIn(ctx, tx, "schema_migrations", "applied_at"); err != nil {
-		return "", err
+		return "", "", err
 	} else if has {
 		if _, err := tx.ExecContext(ctx,
 			`INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?)`,
 			nowUTC(),
 		); err != nil {
-			return "", fmt.Errorf("searchindex: record v1: %w", err)
+			return "", "", fmt.Errorf("searchindex: record v1: %w", err)
 		}
 	}
 
 	if cur < 2 {
 		if err := migrateV2(ctx, tx); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 
 	if _, err := tx.ExecContext(ctx, ddlV2Indexes); err != nil {
-		return "", fmt.Errorf("searchindex: apply ddl v2 indexes: %w", err)
+		return "", "", fmt.Errorf("searchindex: apply ddl v2 indexes: %w", err)
 	}
 
 	if cur < 3 {
 		if err := migrateV3(ctx, tx); err != nil {
-			return "", err
+			return "", "", err
+		}
+	}
+
+	backfill := ""
+	if cur < 4 {
+		backfill, err = migrateV4(ctx, tx)
+		if err != nil {
+			return "", "", err
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return "", fmt.Errorf("searchindex: commit migrate: %w", err)
+		return "", "", fmt.Errorf("searchindex: commit migrate: %w", err)
 	}
-	return backup, nil
+	return backup, backfill, nil
 }
 
 // migrateV3 重建三张表把 CHECK 枚举补齐（在调用方的事务里）。
@@ -126,6 +143,185 @@ func migrateV3(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("searchindex: record v3: %w", err)
 	}
 	return nil
+}
+
+// migrateV4 建 series / series_resources、索引，并把已有资源**全量回填**（在调用方的事务里）。
+//
+// 回填不需要用户跑任何命令：Open 一次就把老库补齐。回填本身走 txUpsertSeries，
+// 与采集路径是同一段代码 —— 两处口径分叉是这类功能最常见的 bug 来源。
+//
+// 顺序：先建表（回填要用）→ 建索引 → 按 (source_id, message_id) 升序回填 → 记版本行。
+// 升序回填是为了让「无明确集号」的连续段在同一段内编号接续（见 series.go 的 guessSequence）。
+func migrateV4(ctx context.Context, tx *sql.Tx) (string, error) {
+	start := time.Now()
+	if _, err := tx.ExecContext(ctx, ddlV4Tables); err != nil {
+		return "", fmt.Errorf("searchindex: apply ddl v4 tables: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, ddlV4Indexes); err != nil {
+		return "", fmt.Errorf("searchindex: apply ddl v4 indexes: %w", err)
+	}
+
+	// idx_sources_document：已存在（同名索引，或别的名字但索引的就是 document_id 一列）就不重复建。
+	hasDocIndex, err := indexCovers(ctx, tx, "discovered_resources", "document_id")
+	if err != nil {
+		return "", err
+	}
+	docIndexNote := "skip:已有等价索引"
+	if !hasDocIndex {
+		if _, err := tx.ExecContext(ctx, ddlV4SourcesDocumentIndex); err != nil {
+			return "", fmt.Errorf("searchindex: create idx_sources_document: %w", err)
+		}
+		docIndexNote = "created"
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO schema_migrations (version, migrated_at, note) VALUES (4, ?, ?)`,
+		nowUTC(), "Phase D D1：series/series_resources（剧集归属与资源身份分开）+ 全量回填",
+	); err != nil {
+		return "", fmt.Errorf("searchindex: record v4: %w", err)
+	}
+
+	rows, err := backfillRows(ctx, tx)
+	if err != nil {
+		return "", err
+	}
+	for _, in := range rows {
+		if _, err := txUpsertSeries(ctx, tx, in); err != nil {
+			return "", err
+		}
+	}
+
+	seriesCount, err := countRows(ctx, tx, "series")
+	if err != nil {
+		return "", err
+	}
+	srCount, err := countRows(ctx, tx, "series_resources")
+	if err != nil {
+		return "", err
+	}
+	var guessed int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM series_resources WHERE guessed = 1`).Scan(&guessed); err != nil {
+		return "", fmt.Errorf("searchindex: count guessed: %w", err)
+	}
+
+	return fmt.Sprintf("v4 回填：discovered_resources %d 行 → series %d 行 / series_resources %d 行（guessed %d），idx_sources_document %s，耗时 %s",
+		len(rows), seriesCount, srCount, guessed, docIndexNote,
+		time.Since(start).Round(time.Millisecond)), nil
+}
+
+// backfillRows 读出全量待回填资源，按 (source_id, message_id) 升序。
+func backfillRows(ctx context.Context, tx *sql.Tx) ([]seriesInput, error) {
+	rows, err := tx.QueryContext(ctx, `
+SELECT r.id,
+       COALESCE(r.kind, ''),
+       COALESCE((SELECT s.name FROM resource_sources s
+                  WHERE s.resource_id = r.id AND s.alive = 1
+                  ORDER BY s.message_id ASC, s.source_id ASC LIMIT 1), ''),
+       COALESCE((SELECT s.caption FROM resource_sources s
+                  WHERE s.resource_id = r.id AND s.alive = 1
+                  ORDER BY s.message_id ASC, s.source_id ASC LIMIT 1), ''),
+       COALESCE((SELECT s.source_id FROM resource_sources s
+                  WHERE s.resource_id = r.id AND s.alive = 1
+                  ORDER BY s.message_id ASC, s.source_id ASC LIMIT 1), ''),
+       COALESCE((SELECT s.message_id FROM resource_sources s
+                  WHERE s.resource_id = r.id AND s.alive = 1
+                  ORDER BY s.message_id ASC, s.source_id ASC LIMIT 1), 0),
+       COALESCE(r.last_seen_at, '')
+  FROM discovered_resources r
+ ORDER BY 5 ASC, 6 ASC, 1 ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("searchindex: read resources for v4 backfill: %w", err)
+	}
+	defer rows.Close()
+
+	var out []seriesInput
+	for rows.Next() {
+		var in seriesInput
+		var msgID int64
+		if err := rows.Scan(&in.ResourceID, &in.Kind, &in.RawName, &in.Caption,
+			&in.SourceID, &msgID, &in.SeenAt); err != nil {
+			return nil, fmt.Errorf("searchindex: scan backfill row: %w", err)
+		}
+		in.MessageID = int(msgID)
+		out = append(out, in)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("searchindex: read resources for v4 backfill: %w", err)
+	}
+	return out, nil
+}
+
+// countRows 数一张表的行数（只给迁移摘要用）。
+func countRows(ctx context.Context, tx *sql.Tx, table string) (int, error) {
+	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&n); err != nil {
+		return 0, fmt.Errorf("searchindex: count %s: %w", table, err)
+	}
+	return n, nil
+}
+
+// indexCovers 判断某表上是否已经存在「只索引这一列」的索引（同义索引名不同时不重复建）。
+func indexCovers(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `PRAGMA index_list(`+table+`)`)
+	if err != nil {
+		return false, fmt.Errorf("searchindex: index_list %s: %w", table, err)
+	}
+	var names []string
+	for rows.Next() {
+		var (
+			seq     int
+			name    string
+			unique  int
+			origin  string
+			partial int
+		)
+		if err := rows.Scan(&seq, &name, &unique, &origin, &partial); err != nil {
+			_ = rows.Close()
+			return false, fmt.Errorf("searchindex: scan index_list %s: %w", table, err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, fmt.Errorf("searchindex: index_list %s: %w", table, err)
+	}
+	if err := rows.Close(); err != nil {
+		return false, fmt.Errorf("searchindex: index_list %s: %w", table, err)
+	}
+
+	for _, name := range names {
+		cols, err := indexColumns(ctx, tx, name)
+		if err != nil {
+			return false, err
+		}
+		if len(cols) == 1 && cols[0] == column {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// indexColumns 返回一个索引的列名（按序号）。
+func indexColumns(ctx context.Context, tx *sql.Tx, index string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `PRAGMA index_info(`+index+`)`)
+	if err != nil {
+		return nil, fmt.Errorf("searchindex: index_info %s: %w", index, err)
+	}
+	defer rows.Close()
+	var cols []string
+	for rows.Next() {
+		var seqno, cid int
+		var name sql.NullString
+		if err := rows.Scan(&seqno, &cid, &name); err != nil {
+			return nil, fmt.Errorf("searchindex: scan index_info %s: %w", index, err)
+		}
+		cols = append(cols, name.String)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("searchindex: index_info %s: %w", index, err)
+	}
+	return cols, nil
 }
 
 // migrateV2 执行 v1 → v2 的追加式变更（在调用方的事务里）。

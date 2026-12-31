@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -374,6 +375,7 @@ func (c *Crawler) writePage(ctx context.Context, sourceID string, src sourceRow,
 
 	now := c.clock.Now().UTC().Format(time.RFC3339)
 	cursorTop := src.CursorTop
+	var seriesIn []seriesInput
 
 	for _, e := range entries {
 		if e.MessageID <= 0 {
@@ -400,13 +402,23 @@ func (c *Crawler) writePage(ctx context.Context, sourceID string, src sourceRow,
 
 		// ② 资源行：只有四类媒体才产资源；文本三类永不产资源。
 		if IsResourceClass(class) {
-			created, err := txUpsertResource(ctx, tx, sourceID, src.ChatID, msgID, e, class, now)
+			resID, created, err := txUpsertResource(ctx, tx, sourceID, src.ChatID, msgID, e, class, now)
 			if err != nil {
 				return st, err
 			}
 			if created {
 				st.resources++
 			}
+			// 剧集归属的输入先攒着，等整页写完再按 message_id 升序处理（见 ⑤）。
+			seriesIn = append(seriesIn, seriesInput{
+				ResourceID: resID,
+				Kind:       strings.ToLower(strings.TrimSpace(e.Facts.MediaKind)),
+				RawName:    e.Facts.FileName,
+				Caption:    e.Facts.Text,
+				SourceID:   sourceID,
+				MessageID:  msgID,
+				SeenAt:     now,
+			})
 		}
 
 		// ③ 清单线索：只有 text_listing 写 listing_hints（unknown_text 证据不足，不写）。
@@ -418,6 +430,16 @@ func (c *Crawler) writePage(ctx context.Context, sourceID string, src sourceRow,
 			if isNew {
 				st.hints++
 			}
+		}
+	}
+
+	// ⑤ 剧集归属（D1）：series / series_resources **必须**在同一页事务里写完 ——
+	// 事务外补写或第二批 UPDATE 会让「资源进库了、剧集没进库」成为可能状态。
+	// 按 message_id 升序处理，让页内「无明确集号」的连续段编号接续（1,2,3…）。
+	sort.SliceStable(seriesIn, func(i, j int) bool { return seriesIn[i].MessageID < seriesIn[j].MessageID })
+	for _, in := range seriesIn {
+		if _, err := txUpsertSeries(ctx, tx, in); err != nil {
+			return st, err
 		}
 	}
 
@@ -532,7 +554,11 @@ func parseStatusOf(class MsgClass) ParseStatus {
 	}
 }
 
-// txUpsertResource 写资源行 + 来源证据，返回「是否新建」。
+// txUpsertResource 写资源行 + 来源证据，返回（资源 id, 是否新建）。
+//
+// 返回资源 id 是为了让页事务里的第 ⑤ 步（剧集归属）在同事务内拿到它 ——
+// series_resources 的 resource_id 必须和 discovered_resources 的 id 指向同一行，
+// 不能出事务再按标题反查。
 //
 // 身份规则与 Store.UpsertResource 一致（同一套键函数），但必须在本页事务里执行，
 // 所以这里自带 SQL 副本；一致性由 crawler_test 的「与 Store 路径同 id」用例守住。
@@ -546,7 +572,7 @@ func parseStatusOf(class MsgClass) ParseStatus {
 //     source_id + message_id + document_id：没有内容身份时只能保证「同一条来源消息重复写幂等」，
 //     绝不把不同消息误合并成同一资源（宁多行，不吞行）。
 func txUpsertResource(ctx context.Context, tx *sql.Tx, sourceID string, chatID int64, msgID int,
-	e PageEntry, class MsgClass, now string) (bool, error) {
+	e PageEntry, class MsgClass, now string) (string, bool, error) {
 
 	title := strings.TrimSpace(e.Facts.FileName)
 	if title == "" {
@@ -572,7 +598,7 @@ func txUpsertResource(ctx context.Context, tx *sql.Tx, sourceID string, chatID i
 			resourceID = "doc:" + sha1Hex(contentKey)
 			existed = false
 		default:
-			return false, fmt.Errorf("searchindex: probe resource by content key: %w", err)
+			return "", false, fmt.Errorf("searchindex: probe resource by content key: %w", err)
 		}
 	} else {
 		fp := strings.Join([]string{
@@ -589,7 +615,7 @@ func txUpsertResource(ctx context.Context, tx *sql.Tx, sourceID string, chatID i
 		case errors.Is(err, sql.ErrNoRows):
 			existed = false
 		default:
-			return false, fmt.Errorf("searchindex: probe resource: %w", err)
+			return "", false, fmt.Errorf("searchindex: probe resource: %w", err)
 		}
 	}
 
@@ -613,7 +639,7 @@ ON CONFLICT(id) DO UPDATE SET
 		strings.ToLower(strings.TrimSpace(e.Facts.MediaKind)),
 		e.Size, e.Mime, e.DocumentID, string(ParseOK), now, now,
 	); err != nil {
-		return false, fmt.Errorf("searchindex: upsert resource: %w", err)
+		return "", false, fmt.Errorf("searchindex: upsert resource: %w", err)
 	}
 
 	if _, err := tx.ExecContext(ctx, `
@@ -631,20 +657,20 @@ ON CONFLICT(resource_id, source_id, message_id) DO UPDATE SET
 		resourceID, sourceID, chatID, msgID, e.DocumentID, e.Size,
 		e.Facts.FileName, e.Facts.Text, now,
 	); err != nil {
-		return false, fmt.Errorf("searchindex: upsert resource source: %w", err)
+		return "", false, fmt.Errorf("searchindex: upsert resource source: %w", err)
 	}
 
 	var n int
 	if err := tx.QueryRowContext(ctx,
 		`SELECT COUNT(DISTINCT source_id) FROM resource_sources WHERE resource_id = ? AND alive = 1`,
 		resourceID).Scan(&n); err != nil {
-		return false, fmt.Errorf("searchindex: count sources: %w", err)
+		return "", false, fmt.Errorf("searchindex: count sources: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE discovered_resources SET source_count = ? WHERE id = ?`, n, resourceID); err != nil {
-		return false, fmt.Errorf("searchindex: update source count: %w", err)
+		return "", false, fmt.Errorf("searchindex: update source count: %w", err)
 	}
-	return !existed, nil
+	return resourceID, !existed, nil
 }
 
 // txUpsertListingHint 写一条文本清单线索，返回「是否新建」。三条文本类里只有 text_listing 会走到这。

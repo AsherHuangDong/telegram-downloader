@@ -25,8 +25,10 @@ var ErrInvalid = errors.New("searchindex: invalid argument")
 type Store struct {
 	db   *sql.DB
 	path string
-	// migrationBackup 是本次 Open 期间 v1 → v2 迁移前的备份路径；没有迁移时为空。
+	// migrationBackup 是本次 Open 期间迁移前的备份路径；没有迁移时为空。
 	migrationBackup string
+	// migrationBackfill 是本次 Open 期间 v4 全量回填的摘要（没有回填时为空）。
+	migrationBackfill string
 }
 
 // Open 打开（必要时创建）索引库，并幂等迁移到当前 schema 版本。
@@ -59,12 +61,13 @@ func Open(path string) (*Store, error) {
 	s := &Store{db: db, path: path}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	backup, err := s.migrate(ctx)
+	backup, backfill, err := s.migrate(ctx)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	s.migrationBackup = backup
+	s.migrationBackfill = backfill
 	return s, nil
 }
 
@@ -82,6 +85,12 @@ func (s *Store) DB() *sql.DB { return s.db }
 // 没有发生迁移（全新库、或已经是 v2）时返回空串。迁移前的备份是唯一可回退点，
 // 诊断输出应该把它打出来，用户才知道万一要退版本该拿哪个文件。
 func (s *Store) MigrationBackup() string { return s.migrationBackup }
+
+// MigrationBackfill 返回本次 Open 期间 v4 全量回填的摘要（一行文本，没有回填时为空）。
+//
+// 迁移是自动的，用户不需要跑命令，所以摘要必须在 Open 之后打出来 —— 否则「升级完了、
+// 剧集表多少行」只有 God 知道。
+func (s *Store) MigrationBackfill() string { return s.migrationBackfill }
 
 func nowUTC() string { return time.Now().UTC().Format(time.RFC3339) }
 
@@ -540,6 +549,20 @@ ON CONFLICT(resource_id, source_id, message_id) DO UPDATE SET
 		res.Suspect = others > 0
 	}
 	res.Sources = n
+
+	// 6) 剧集归属（D1）：与资源行同事务写。这里是**第二条写路径**（测试与备用入口），
+	// 必须和采集页事务调用同一个 txUpsertSeries，否则两条路会算出两套剧集数字。
+	if _, err := txUpsertSeries(ctx, tx, seriesInput{
+		ResourceID: res.ResourceID,
+		Kind:       r.Kind,
+		RawName:    srcs[0].Name,
+		Caption:    srcs[0].Caption,
+		SourceID:   srcs[0].SourceID,
+		MessageID:  srcs[0].MessageID,
+		SeenAt:     now,
+	}); err != nil {
+		return res, err
+	}
 
 	if err := tx.Commit(); err != nil {
 		return res, fmt.Errorf("searchindex: commit resource: %w", err)

@@ -64,6 +64,8 @@ const (
 	// 既有 7 个动作的语义一个字不动。
 	actAdd    = "add"
 	actReject = "reject"
+	// actSeries 是 D1 新增的只读动作：列 series（剧集条目），支持 -limit。
+	actSeries = "series"
 )
 
 // actionHelp 是每个动作的一行帮助（-action help 直接打这段，报告与 runbook 引用同一份）。
@@ -75,7 +77,8 @@ var actionHelp = []string{
 	"confirm     候选晋升为来源：-ref <ref>；写 source_channels + maintenance_log(actor=human)",
 	"reject      拒绝候选：-ref <ref> [-note 原因]；落 access_status=invalid，不删源",
 	"probe       只读探针：-source <id> 或 -all；现场解析 peer 并读 1 条，不改库",
-	"stats       五表行数 + unknown_text 总量/近 7 日增量 + kv.db 指纹（读不到打 LOCKED）",
+	"stats       五表行数 + unknown_text 总量/近 7 日增量 + series/seriesResources/guessed + kv.db 指纹（读不到打 LOCKED）",
+	"series      列剧集（D1）：id/title/season/resourceCount/episodeCount/firstSeenAt/lastSeenAt；支持 -limit",
 	"prune       清理被拒候选：默认 dry-run，带 -confirm 才真删并写 maintenance_log(op=prune)",
 	"help        打这段帮助",
 }
@@ -92,6 +95,8 @@ type resFlags struct {
 	all        bool
 	confirm    bool
 	timeout    int
+	// limit 只是把既有的 -limit 透传进来（-action series 用），不改 flag 本身的语义。
+	limit int
 }
 
 // sourceOut 是 -action sources 的一行。
@@ -131,6 +136,16 @@ type statsOut struct {
 	Tables        map[string]int `json:"tables"`
 	UnknownText   unknownTextOut `json:"unknownText"`
 	SessionKV     sessionKVOut   `json:"sessionKv"`
+	// Series 是 D1 的剧集侧数字（行数 / guessed 占比 / 集号来源分布）。
+	Series searchindex.SeriesStats `json:"series"`
+	// Migration 是本进程 Open 时的迁移轨迹（自动迁移，用户不需要跑命令）。
+	Migration migrationOut `json:"migration"`
+}
+
+// migrationOut 记录本次 Open 期间的迁移前备份与 v4 回填摘要。
+type migrationOut struct {
+	Backup   string `json:"backup,omitempty"`
+	Backfill string `json:"backfill,omitempty"`
 }
 
 type unknownTextOut struct {
@@ -182,7 +197,7 @@ func runResources(f resFlags) int {
 		fmt.Println("退出码：0 成功 / 1 一般失败 / 2 kv.db 被 GUI 独占 / 3 需先加入 / 4 频道无效 / 5 无法解析")
 		return exitOK
 
-	case actSources, actCandidates, actAdd, actConfirm, actReject, actStats, actPrune:
+	case actSources, actCandidates, actAdd, actConfirm, actReject, actStats, actSeries, actPrune:
 		// 只读 / 只写索引库，不需要 Telegram 连接。
 	case actCrawl, actProbe:
 		return runCrawlOrProbe(ctx, f, action)
@@ -335,6 +350,23 @@ func runResources(f resFlags) int {
 			return exitFail
 		}
 		fmt.Fprintf(os.Stderr, "[tgsearch] 统计完成 | %s\n", dbPath)
+		return exitOK
+
+	case actSeries:
+		limit := f.limit
+		if limit <= 0 {
+			limit = 50
+		}
+		items, err := st.ListSeries(ctx, limit)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "[tgsearch] 列剧集失败:", err)
+			return exitFail
+		}
+		if err := emitJSON(items, f.out); err != nil {
+			fmt.Fprintln(os.Stderr, "[tgsearch] 写结果失败:", err)
+			return exitFail
+		}
+		fmt.Fprintf(os.Stderr, "[tgsearch] %d 个剧集（limit %d）| %s\n", len(items), limit, dbPath)
 		return exitOK
 	}
 	return exitFail
@@ -1011,12 +1043,26 @@ func buildStats(ctx context.Context, st *searchindex.Store, dbPath string, f res
 		"resourceSources":     `SELECT COUNT(*) FROM resource_sources`,
 		"candidateChannels":   `SELECT COUNT(*) FROM candidate_channels`,
 		"listingHints":        `SELECT COUNT(*) FROM listing_hints`,
+		"series":              `SELECT COUNT(*) FROM series`,
+		"seriesResources":     `SELECT COUNT(*) FROM series_resources`,
 	} {
 		var n int
 		if err := st.DB().QueryRowContext(ctx, q).Scan(&n); err != nil {
 			return out, err
 		}
 		out.Tables[name] = n
+	}
+
+	// D1：剧集侧数字（guessed 计数 + episode_source 分布 + photo 是否混进 series）。
+	series, err := st.SeriesStats(ctx)
+	if err != nil {
+		return out, err
+	}
+	out.Series = series
+	out.Migration = migrationOut{Backup: st.MigrationBackup(), Backfill: st.MigrationBackfill()}
+	if out.Migration.Backfill != "" {
+		// 自动迁移必须自报家门：用户在 stderr 一行就能看到回填了多少行。
+		fmt.Fprintf(os.Stderr, "[tgsearch] %s\n", out.Migration.Backfill)
 	}
 
 	total, recent, err := st.CountUnknownText(ctx, 7)
