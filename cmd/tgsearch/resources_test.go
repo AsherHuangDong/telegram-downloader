@@ -11,11 +11,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/pczx/telegram-downloader/internal/searchindex"
+	"github.com/pczx/telegram-downloader/internal/store"
+	"github.com/pczx/telegram-downloader/internal/telegram"
 )
 
 // newTestIndex 在临时目录里建一个库，返回其路径。
@@ -229,5 +233,152 @@ func TestC4PruneDefaultsToDryRun(t *testing.T) {
 	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestC4ExitCodesMapPermissionTypes(t *testing.T) {
+	cases := []struct {
+		name   string
+		err    error
+		code   int
+		status string
+		kind   string
+	}{
+		{"private", fmt.Errorf("%w: x", searchindex.ErrChannelPrivate), exitPeerPrivate,
+			string(searchindex.AccessJoinRequired), "channel_private"},
+		{"invalid", fmt.Errorf("%w: x", searchindex.ErrChannelInvalid), exitPeerInvalid,
+			string(searchindex.AccessInvalid), "channel_invalid"},
+		{"invite", fmt.Errorf("%w: %w: x", telegram.ErrPeerInvalid, telegram.ErrPeerJoinRequired), exitPeerPrivate,
+			string(searchindex.AccessJoinRequired), "invite_link"},
+		{"unresolvable", fmt.Errorf("%w: x", telegram.ErrPeerUnresolvable), exitPeerUnresolvable,
+			string(searchindex.AccessInvalid), "unresolvable"},
+		{"flood", &searchindex.ErrFloodWait{Seconds: 9}, exitFail, "", "flood"},
+		{"plain", errors.New("boom"), exitFail, "", "network"},
+	}
+	for _, c := range cases {
+		if got := exitCodeForErr(c.err); got != c.code {
+			t.Errorf("%s: 退出码应为 %d，得到 %d", c.name, c.code, got)
+		}
+		var out crawlOut
+		applyPeerFailure(&out, c.err)
+		if out.AccessStatus != c.status || out.LastErrorKind != c.kind {
+			t.Errorf("%s: accessStatus/lastErrorKind 应为 %q/%q，得到 %q/%q",
+				c.name, c.status, c.kind, out.AccessStatus, out.LastErrorKind)
+		}
+		if out.Error == "" {
+			t.Errorf("%s: 失败必须带 error 文本", c.name)
+		}
+	}
+}
+
+func TestC4CrawlTargetsOnlyEnabledWhenAll(t *testing.T) {
+	db := newTestIndex(t)
+	ctx := context.Background()
+	st, err := searchindex.Open(db)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	for _, tc := range []struct {
+		ref     string
+		enabled bool
+	}{{"t.me/on1", true}, {"t.me/off1", false}, {"t.me/on2", true}} {
+		if _, _, err := st.UpsertSource(ctx, searchindex.SourceChannel{
+			Kind: searchindex.SourceSearch, Ref: tc.ref, Enabled: tc.enabled,
+			AccessStatus: searchindex.AccessUnknown,
+		}); err != nil {
+			t.Fatalf("UpsertSource(%s): %v", tc.ref, err)
+		}
+	}
+
+	ids, refs, err := crawlTargets(ctx, st, resFlags{all: true})
+	if err != nil {
+		t.Fatalf("crawlTargets(all): %v", err)
+	}
+	if len(ids) != 2 {
+		t.Fatalf("-all 只该选启用的 2 个源，得到 %d", len(ids))
+	}
+	for _, id := range ids {
+		if refs[id] == "" {
+			t.Fatalf("源 %q 没带出 ref", id)
+		}
+	}
+
+	one := ids[0]
+	got, refs2, err := crawlTargets(ctx, st, resFlags{source: one})
+	if err != nil {
+		t.Fatalf("crawlTargets(source): %v", err)
+	}
+	if len(got) != 1 || got[0] != one || refs2[one] != refs[one] {
+		t.Fatalf("-source 选源不对: %v / %v", got, refs2)
+	}
+
+	if _, _, err := crawlTargets(ctx, st, resFlags{source: "nope"}); err == nil {
+		t.Fatalf("不存在的 -source 应报错")
+	}
+	if _, _, err := crawlTargets(ctx, st, resFlags{}); err == nil {
+		t.Fatalf("既没 -source 也没 -all 应报错")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestC4OpenKVWithRetryReportsLock(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "kv.db")
+	held, err := store.OpenKV(p)
+	if err != nil {
+		t.Fatalf("先占住库: %v", err)
+	}
+	defer held.Close()
+
+	if _, err := openKVWithRetry(p, 1); err == nil {
+		t.Fatalf("被独占时不该打开成功")
+	} else if !isLockTimeout(err) {
+		t.Fatalf("应识别成锁超时，得到 %v", err)
+	}
+}
+
+// TestC4CrawlReportsKvLocked 把 R8 的「GUI 正在跑」整条分支在进程内跑通：
+// 会话库被占 → crawl 直接退出 2，并在结果 JSON 里写明 kv.db LOCKED，且**不去连 Telegram**。
+func TestC4CrawlReportsKvLocked(t *testing.T) {
+	indexDB := newTestIndex(t)
+	sessionDir := t.TempDir()
+	kvPath := filepath.Join(sessionDir, "kv.db")
+	held, err := store.OpenKV(kvPath)
+	if err != nil {
+		t.Fatalf("先占住会话库: %v", err)
+	}
+	defer held.Close()
+
+	ctx := context.Background()
+	st, err := searchindex.Open(indexDB)
+	if err != nil {
+		t.Fatalf("Open index: %v", err)
+	}
+	if _, _, err := st.UpsertSource(ctx, searchindex.SourceChannel{
+		Kind: searchindex.SourceSearch, Ref: "t.me/some_channel", Username: "some_channel", Enabled: true,
+		AccessStatus: searchindex.AccessUnknown,
+	}); err != nil {
+		t.Fatalf("UpsertSource: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	out := filepath.Join(t.TempDir(), "crawl-locked.json")
+	code := runResources(resFlags{
+		action: actCrawl, source: "search:some_channel",
+		dbPath: indexDB, sessionDir: sessionDir, out: out,
+	})
+	if code != exitKvLocked {
+		t.Fatalf("会话库被占时应退出 %d，得到 %d", exitKvLocked, code)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(readJSON(t, out), &got); err != nil {
+		t.Fatalf("解析结果: %v", err)
+	}
+	if got["error"] != "kv.db LOCKED（GUI 正在运行）" || got["status"] != "RESOURCE_LOCKED" {
+		t.Fatalf("结果 JSON 应写明 LOCKED，得到 %+v", got)
 	}
 }

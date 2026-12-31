@@ -31,6 +31,13 @@ var (
 	ErrPeerInvalid = errors.New("telegram: 链接无效或不可解析")
 	// ErrPeerUnresolvable 表示链接形态合法但解析不到会话（不存在 / 当前账号无权访问）。
 	ErrPeerUnresolvable = errors.New("telegram: 会话无法解析")
+	// ErrPeerJoinRequired 是 ErrPeerInvalid 的一个**可恢复子类**：邀请链接。
+	//
+	// 为什么要单独标出来：C4 的 CLI 要把「用户去加入一下就能读」和「这个频道确实没了」
+	// 分开定退出码（3 / 4）与 access_status（join_required / invalid）。只看
+	// ErrPeerInvalid 只能判「链接不合格」，分不出哪种是可恢复的。
+	// 邀请链接同时满足 errors.Is(err, ErrPeerInvalid) 与 errors.Is(err, ErrPeerJoinRequired)。
+	ErrPeerJoinRequired = errors.New("telegram: 邀请链接需先加入")
 )
 
 // PeerResolver 是 acquirePeer 依赖的最小网络面。*peers.Manager 直接满足它。
@@ -105,8 +112,11 @@ func (a *PeerAcquirer) Acquire(ctx context.Context, raw string) (AcquiredPeer, e
 	}
 	switch kind {
 	case LinkKindInvite:
-		// 邀请链接只能先加入再看，当前阶段没有 join 流程 → 明确判 invalid，不猜。
-		return out, fmt.Errorf("%w: 邀请链接需要先加入频道（%s）", ErrPeerInvalid, norm)
+		// 邀请链接只能先加入再看，当前阶段没有 join 流程 → 判 invalid，
+		// 但同时打上「可恢复」标记（ErrPeerJoinRequired），让采集侧把它记成
+		// join_required 而不是 invalid（见 C3 的 R3-2：可恢复状态不得软删证据）。
+		return out, fmt.Errorf("%w: %w: 邀请链接需要先加入频道（%s）",
+			ErrPeerInvalid, ErrPeerJoinRequired, norm)
 	case LinkKindWeb:
 		return out, fmt.Errorf("%w: 网页链接不是会话链接（%s）", ErrPeerInvalid, norm)
 	}
@@ -189,3 +199,6 @@ func IsPeerInvalid(err error) bool { return errors.Is(err, ErrPeerInvalid) }
 
 // IsPeerUnresolvable 判断错误是否为「链接合格但解析不到会话」。
 func IsPeerUnresolvable(err error) bool { return errors.Is(err, ErrPeerUnresolvable) }
+
+// IsPeerJoinRequired 判断是不是「先加入就能读」的邀请链接（可恢复）。
+func IsPeerJoinRequired(err error) bool { return errors.Is(err, ErrPeerJoinRequired) }
