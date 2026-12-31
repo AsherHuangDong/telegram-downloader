@@ -21,7 +21,7 @@ Windows 桌面客户端，给 `tdl` 补一个微信式的单窗口界面：登�
 | Node | `C:\Program Files\nodejs` | 任意 **Node 20+**，PATH 里能 `npx` 即可 |
 | 数据目录 | `%APPDATA%\TelegramDownloader` | 环境变量 `TD_GUI_DATA_DIR`（`session\kv.db` bbolt、`history.db` SQLite、`localapi.json`、`localapi.log`） |
 | 下载目录 | `%USERPROFILE%\Downloads\Telegram Desktop` | 设置页「下载目录」，或 `TD_GUI_DOWNLOAD_DIR` |
-| 成品 | `$REPO\bin\telegram-downloader.exe` | `wails3 task build` / `scripts\build.ps1` 产出；版本号只在 `internal/version/version.go` 维护，与 git tag / Release 对齐（当前 `v0.2.2`） |
+| 成品 | `$REPO\bin\telegram-downloader.exe` | `wails3 task build` / `scripts\build.ps1` 产出；版本号只在 `internal/version/version.go` 维护，与 git tag / Release 对齐（当前 `v0.2.4`，Phase67；v0.3.0 为目标版本，尚未打号） |
 | 对照工具（可选） | `C:\tdl\tdl.exe`（tdl v0.20.4） | 任意 tdl 二进制；没有就不做速度对照，不影响主流程 |
 
 对外文档是 `README.md`（三种跑法）。`.ps1` 必须存成 **UTF-8 with BOM**，否则 PowerShell 5.1 按 GBK 读会把中文写坏。
@@ -242,3 +242,44 @@ go test ./internal/download/ ./internal/store/ ./internal/telegram/ ./internal/l
 排他注意：真实 `kv.db` 常被 `tgsearch.exe`（追更脚本）独占并写入。要证明「exe 没写真实数据目录」，
 先把 `TD_GUI_DATA_DIR` 指到副本再量 before/after；要查当前持有者，用重启管理器
 （`RmGetList`）而不是猜——本项目实测返回 `29884 | tgsearch.exe`。
+
+## v0.3.0 双来源资源发现（Phase A 勘查 / Phase B 数据层，2026-12-31）
+
+**别拿 GUI 的登录态做第二连接**：`session\kv.db` 的副本和原文件 auth key 相同，开第二个连接一样会把在线会话踢下线；
+要探 Telegram 能力，用 tdl 自己的独立登录态 `C:\Users\黄东\.tdl\data\default`（bucket `default`，key `session`），
+配 `storage.NewSession(kv,false)` + AppID 2040 / AppHash `b18441a1ff607e10a989891a5462e627`。
+跑前先备份、跑后比 SHA，`tdl.exe` 进程数必须为 0。
+
+**实测边界（H1，证据 `C:\Users\Public\phaseB\h1-result.txt`）**：
+- 未加入的**广播频道**可直接读：`@durov` count=510 读到 504/510（10 页），`@telegram` 带 `document.id/size/mime/name`。
+- 未加入的**群(megagroup)**不行：`@tdlibchat` count=137794 但消息 0 条 → `join_required`，不许自动加入。
+- 无 accessHash 的私有 `t.me/c/<id>` 不行：`rpc 400 CHANNEL_INVALID` → `invalid`。
+
+**数据层**：`internal/searchindex`（`model.go` 身份与枚举 / `schema.go` ddlV1 / `store.go` 读写 / `store_test.go` 15 测试），
+库文件 `%APPDATA%\TelegramDownloader\search_index.db`（`appcfg.SearchIndexPath()`），与 `history.db` 分开以免抢写锁。
+
+三层身份，**不许用 title+size+mime 的 SHA1 当媒体唯一标识**：
+`content_key`= `doc:<DocumentID>`（唯一强关联）；`suspect_key`= `nm:<sha1(归一标题|size|mime)>` 只是**疑似标记**，
+其索引故意不唯一、不据此合并删源；`episode_key`= `<归一标题>#S<n>E<n>` 只用于聚合展示；
+`resource_sources` 是证据行，来源消失只 `alive=0`，**永不删行**。
+
+状态列三套分开：`parse_status`（pending/parsed/skipped/failed）、
+`resource_status`（discovered/parsed/accessible/downloadable/unavailable）、
+`download_status`（none/queued/downloading/downloaded/failed）。
+
+验收命令（纯命令行，不开 GUI）：
+
+```powershell
+$env:GOROOT='D:\tools\_toolchain\go-1.26.12'; $env:PATH='D:\tools\_toolchain\go-1.26.12\bin;'+$env:PATH
+$env:GOTOOLCHAIN='local'; cd D:\tools\telegram-downloader
+go test ./internal/searchindex/ -v -count=1
+$env:SI_INIT_DIR='C:\Users\黄东\AppData\Roaming\TelegramDownloader'
+go test ./internal/searchindex/ -run TestInitAtDataDir -v -count=1   # 真实目录建库+备份+恢复
+```
+
+**gofmt 口径**：全仓有 39 个历史文件不符合 `gofmt`（`build/ios/*`、`internal/download/advanced.go` 等），
+验收只看**本轮改动/新增文件**是否 `gofmt -l` 为空，别顺手全仓格式化（会淹没 diff）。
+
+方案全文：[PhaseA-v0.3.0-双来源影视资源发现-源码现状与技术实施方案.md](PhaseA-v0.3.0-双来源影视资源发现-源码现状与技术实施方案.md)、
+[PhaseB-v0.3.0-资源发现索引库数据层.md](PhaseB-v0.3.0-资源发现索引库数据层.md)。
+

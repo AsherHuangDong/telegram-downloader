@@ -20,14 +20,14 @@ import (
 
 // 环境变量名。
 const (
-	EnvDataDir    = "TD_GUI_DATA_DIR"
+	EnvDataDir     = "TD_GUI_DATA_DIR"
 	EnvDownloadDir = "TD_GUI_DOWNLOAD_DIR"
-	EnvAppID      = "TD_GUI_APP_ID"
-	EnvAppHash    = "TD_GUI_APP_HASH"
-	EnvProxy      = "TD_GUI_PROXY"
-	EnvThreads    = "TD_GUI_THREADS"
-	EnvPoolSize   = "TD_GUI_POOL_SIZE"
-	EnvLimit      = "TD_GUI_LIMIT"
+	EnvAppID       = "TD_GUI_APP_ID"
+	EnvAppHash     = "TD_GUI_APP_HASH"
+	EnvProxy       = "TD_GUI_PROXY"
+	EnvThreads     = "TD_GUI_THREADS"
+	EnvPoolSize    = "TD_GUI_POOL_SIZE"
+	EnvLimit       = "TD_GUI_LIMIT"
 )
 
 // Telegram Desktop 公开应用凭证。
@@ -60,6 +60,12 @@ func (c Config) SessionDir() string { return filepath.Join(c.DataDir, "session")
 
 // DatabasePath 返回历史记录 SQLite 数据库路径。
 func (c Config) DatabasePath() string { return filepath.Join(c.DataDir, "history.db") }
+
+// SearchIndexPath 返回 v0.3.0「资源发现索引」的独立 SQLite 库路径（search_index.db）。
+//
+// 与 history.db 分开的理由：本库是采集侧的高频写库（每次采集批量写消息与资源），
+// 与下载历史/治理巡检共用同一个 SQLite 文件会互相抢写锁；分开后两者可以各自演进表结构。
+func (c Config) SearchIndexPath() string { return filepath.Join(c.DataDir, "search_index.db") }
 
 // Load 从环境变量读取配置并校验。
 //
