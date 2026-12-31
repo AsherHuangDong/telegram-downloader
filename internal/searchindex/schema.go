@@ -13,10 +13,30 @@ import (
 //   - source_channels 追加 8 列（access_hash_at 等错误与重试元数据）；
 //   - schema_migrations 的 applied_at 列改名 migrated_at（见 ddlV2SchemaMigrations）。
 //
-// 最后一条同时承担「旧二进制门禁」：v1 代码的迁移语句硬编码了
-// `INSERT ... (version, applied_at)`，列名不存在会让 v1 的 Open 直接失败，
-// 而不是静默地在 v2 库里读写。这是唯一能在「已经编译好的旧二进制」上生效的方向。
-const schemaVersion = 2
+// v3（Phase C / R6）把三张表的 CHECK 枚举补齐（SQLite 改 CHECK 必须重建表）：
+//   - source_channels.access_status：+ unresolvable / stale_hash（private 保留兼容）；
+//   - indexed_messages.parse_status：+ needs_review / skipped_listing；
+//   - candidate_channels.ref_kind：+ invite。
+//
+// **旧二进制门禁有两条线**：
+//  1. v1 代码硬编码 `INSERT ... (version, applied_at)`，在 v2 起就缺列 → 直接失败；
+//  2. v2 代码的 migrate 只做到 v2，且 v3 重建表时把 schema_migrations 记到 version=3，
+//     于是 v2 的 Open 会先撞 ErrSchemaTooNew（版本高于其上限 2），不会半懂不懂地读写。
+const schemaVersion = 3
+
+// v3 新增的枚举值定义在这里，与上面的 CHECK 同处一份，避免「常量改了、CHECK 没改」的漂移。
+// （model.go 的 AccessStatus/ParseStatus 类型不变，这里只补取值。）
+const (
+	// AccessUnresolvable：链接形态合法但解析不到会话（可重试，与 invalid 区分）。
+	AccessUnresolvable AccessStatus = "unresolvable"
+	// AccessStaleHash：库内 access_hash 过期（只做诊断标记，绝不作为请求凭据）。
+	AccessStaleHash AccessStatus = "stale_hash"
+
+	// ParseNeedsReview：疑似文本清单但证据不足，待人工复核（原 v2 用 pending 顶替）。
+	ParseNeedsReview ParseStatus = "needs_review"
+	// ParseSkippedListing：文本清单/文本备注（线索在 listing_hints，不生成资源）。
+	ParseSkippedListing ParseStatus = "skipped_listing"
+)
 
 // ddlV1 是 v1 的全部表与索引。
 //
@@ -165,6 +185,151 @@ CREATE TABLE IF NOT EXISTS crawl_state (
     updated_at  TEXT NOT NULL DEFAULT '',
     note        TEXT NOT NULL DEFAULT ''
 );
+`
+
+// ddlV3Rebuild 是 v3 的三张表重建（SQLite 改 CHECK 只能「影子表 + INSERT SELECT + 改名」）。
+//
+// 三条硬约束：
+//  1. 列顺序与 DDL 必须与迁移前**逐列一致**，否则 INSERT SELECT 会按位置错位；
+//  2. DROP TABLE 会连带删掉该表所有索引，所以索引必须在改名之后重建（见 ddlV3Indexes）；
+//  3. 只改 CHECK 枚举，其余约束（NOT NULL / DEFAULT / UNIQUE / PK）一字不动。
+const ddlV3Rebuild = `
+CREATE TABLE source_channels_v3 (
+    id            TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL CHECK (kind IN ('joined_channel','search_channel')),
+    ref           TEXT NOT NULL DEFAULT '',
+    chat_id       INTEGER NOT NULL DEFAULT 0,
+    access_hash   INTEGER NOT NULL DEFAULT 0,
+    username      TEXT NOT NULL DEFAULT '',
+    title         TEXT NOT NULL DEFAULT '',
+    chat_kind     TEXT NOT NULL DEFAULT '',
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    access_status TEXT NOT NULL DEFAULT 'unknown'
+                  CHECK (access_status IN ('unknown','readable','join_required',
+                                           'unresolvable','stale_hash','invalid','private')),
+    crawl_mode    TEXT NOT NULL DEFAULT 'head',
+    crawl_pages   INTEGER NOT NULL DEFAULT 5,
+    interval_min  INTEGER NOT NULL DEFAULT 0,
+    last_crawl_at TEXT NOT NULL DEFAULT '',
+    last_status   TEXT NOT NULL DEFAULT '',
+    cursor_top    INTEGER NOT NULL DEFAULT 0,
+    cursor_oldest INTEGER NOT NULL DEFAULT 0,
+    added_at      TEXT NOT NULL DEFAULT '',
+    updated_at    TEXT NOT NULL DEFAULT '',
+    access_hash_at     TEXT NOT NULL DEFAULT '',
+    access_hash_source TEXT NOT NULL DEFAULT '',
+    added_by           TEXT NOT NULL DEFAULT '',
+    note               TEXT NOT NULL DEFAULT '',
+    last_error_kind    TEXT NOT NULL DEFAULT '',
+    last_error_at      TEXT NOT NULL DEFAULT '',
+    retry_count        INTEGER NOT NULL DEFAULT 0,
+    next_retry_at      TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO source_channels_v3
+    (id, kind, ref, chat_id, access_hash, username, title, chat_kind, enabled, access_status,
+     crawl_mode, crawl_pages, interval_min, last_crawl_at, last_status, cursor_top, cursor_oldest,
+     added_at, updated_at, access_hash_at, access_hash_source, added_by, note,
+     last_error_kind, last_error_at, retry_count, next_retry_at)
+SELECT id, kind, ref, chat_id, access_hash, username, title, chat_kind, enabled, access_status,
+       crawl_mode, crawl_pages, interval_min, last_crawl_at, last_status, cursor_top, cursor_oldest,
+       added_at, updated_at, access_hash_at, access_hash_source, added_by, note,
+       last_error_kind, last_error_at, retry_count, next_retry_at
+  FROM source_channels;
+DROP TABLE source_channels;
+ALTER TABLE source_channels_v3 RENAME TO source_channels;
+
+CREATE TABLE indexed_messages_v3 (
+    source_id    TEXT NOT NULL,
+    chat_id      INTEGER NOT NULL DEFAULT 0,
+    message_id   INTEGER NOT NULL,
+    date         INTEGER NOT NULL DEFAULT 0,
+    kind         TEXT NOT NULL DEFAULT '',
+    document_id  INTEGER NOT NULL DEFAULT 0,
+    size         INTEGER NOT NULL DEFAULT 0,
+    mime         TEXT NOT NULL DEFAULT '',
+    name         TEXT NOT NULL DEFAULT '',
+    caption      TEXT NOT NULL DEFAULT '',
+    grouped_id   INTEGER NOT NULL DEFAULT 0,
+    duration     INTEGER NOT NULL DEFAULT 0,
+    width        INTEGER NOT NULL DEFAULT 0,
+    height       INTEGER NOT NULL DEFAULT 0,
+    fwd_chat_id  INTEGER NOT NULL DEFAULT 0,
+    fwd_name     TEXT NOT NULL DEFAULT '',
+    fwd_msg_id   INTEGER NOT NULL DEFAULT 0,
+    edit_date    INTEGER NOT NULL DEFAULT 0,
+    deleted      INTEGER NOT NULL DEFAULT 0,
+    parse_status TEXT NOT NULL DEFAULT 'pending'
+                 CHECK (parse_status IN ('pending','parsed','skipped','failed',
+                                         'needs_review','skipped_listing')),
+    content_key  TEXT NOT NULL DEFAULT '',
+    indexed_at   TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (source_id, message_id)
+);
+INSERT INTO indexed_messages_v3
+    (source_id, chat_id, message_id, date, kind, document_id, size, mime, name, caption,
+     grouped_id, duration, width, height, fwd_chat_id, fwd_name, fwd_msg_id, edit_date, deleted,
+     parse_status, content_key, indexed_at)
+SELECT source_id, chat_id, message_id, date, kind, document_id, size, mime, name, caption,
+       grouped_id, duration, width, height, fwd_chat_id, fwd_name, fwd_msg_id, edit_date, deleted,
+       parse_status, content_key, indexed_at
+  FROM indexed_messages;
+DROP TABLE indexed_messages;
+ALTER TABLE indexed_messages_v3 RENAME TO indexed_messages;
+
+CREATE TABLE candidate_channels_v3 (
+    id                 TEXT PRIMARY KEY,
+    ref                TEXT NOT NULL UNIQUE,
+    ref_kind           TEXT NOT NULL DEFAULT ''
+                       CHECK (ref_kind IN ('','username','private_id','invite')),
+    note               TEXT NOT NULL DEFAULT '',
+    submitted_by       TEXT NOT NULL DEFAULT 'user',
+    chat_id            INTEGER NOT NULL DEFAULT 0,
+    access_hash        INTEGER NOT NULL DEFAULT 0,
+    access_hash_at     TEXT NOT NULL DEFAULT '',
+    access_hash_source TEXT NOT NULL DEFAULT ''
+                       CHECK (access_hash_source IN ('','dialogs','resolve_api','api_probe','none')),
+    chat_kind          TEXT NOT NULL DEFAULT '',
+    access_status      TEXT NOT NULL DEFAULT 'pending'
+                       CHECK (access_status IN ('pending','resolved','join_required',
+                                                'unresolvable','invalid','stale_hash')),
+    last_error_kind    TEXT NOT NULL DEFAULT '',
+    last_error_at      TEXT NOT NULL DEFAULT '',
+    retry_count        INTEGER NOT NULL DEFAULT 0,
+    next_retry_at      TEXT NOT NULL DEFAULT '',
+    probe_note         TEXT NOT NULL DEFAULT '',
+    created_at         TEXT NOT NULL,
+    probed_at          TEXT NOT NULL DEFAULT '',
+    confirmed_at       TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO candidate_channels_v3
+    (id, ref, ref_kind, note, submitted_by, chat_id, access_hash, access_hash_at,
+     access_hash_source, chat_kind, access_status, last_error_kind, last_error_at,
+     retry_count, next_retry_at, probe_note, created_at, probed_at, confirmed_at)
+SELECT id, ref, ref_kind, note, submitted_by, chat_id, access_hash, access_hash_at,
+       access_hash_source, chat_kind, access_status, last_error_kind, last_error_at,
+       retry_count, next_retry_at, probe_note, created_at, probed_at, confirmed_at
+  FROM candidate_channels;
+DROP TABLE candidate_channels;
+ALTER TABLE candidate_channels_v3 RENAME TO candidate_channels;
+`
+
+// ddlV3Indexes 重建被 DROP TABLE 带走的索引（v1/v2 建的那些一个不少）。
+const ddlV3Indexes = `
+CREATE UNIQUE INDEX IF NOT EXISTS ux_source_kind_ref ON source_channels(kind, ref);
+CREATE INDEX IF NOT EXISTS ix_source_chat ON source_channels(chat_id);
+CREATE INDEX IF NOT EXISTS ix_source_sched ON source_channels(enabled, last_crawl_at);
+CREATE INDEX IF NOT EXISTS ix_source_retry ON source_channels(next_retry_at)
+    WHERE next_retry_at <> '';
+
+CREATE INDEX IF NOT EXISTS ix_msg_source_date ON indexed_messages(source_id, date DESC);
+CREATE INDEX IF NOT EXISTS ix_msg_doc ON indexed_messages(document_id);
+CREATE INDEX IF NOT EXISTS ix_msg_ckey ON indexed_messages(content_key);
+CREATE INDEX IF NOT EXISTS ix_msg_chat_msg ON indexed_messages(chat_id, message_id);
+CREATE INDEX IF NOT EXISTS ix_msg_parse ON indexed_messages(parse_status, date DESC);
+
+CREATE INDEX IF NOT EXISTS ix_cand_status ON candidate_channels(access_status, created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_cand_retry ON candidate_channels(next_retry_at)
+    WHERE next_retry_at <> '';
 `
 
 // ddlV2Tables 是 v2 新增的三张表。

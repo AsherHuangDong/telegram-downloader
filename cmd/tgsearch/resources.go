@@ -485,7 +485,9 @@ func runCrawlOrProbe(ctx context.Context, f resFlags, action string) int {
 		out := crawlOut{SourceID: id}
 		if perr != nil {
 			applyPeerFailure(&out, perr)
-			persistAndReadBack(connCtx, st, id, verdictOf(perr), 0, &out.AccessStatus, &out.LastErrorKind)
+			if perr2 := persistAndReadBack(connCtx, st, id, verdictOf(perr), 0, &out.AccessStatus, &out.LastErrorKind); perr2 != nil {
+				return notPersistedOut(f, id, perr2)
+			}
 			outs = append(outs, out)
 			if code == exitOK {
 				code = exitCodeForErr(perr)
@@ -509,7 +511,9 @@ func runCrawlOrProbe(ctx context.Context, f resFlags, action string) int {
 			}
 		}
 		// resolve 阶段失败与 fetch 阶段失败走**同一个**持久化函数（不再两套）。
-		persistAndReadBack(connCtx, st, id, verdictOf(cerr), got.MarkedChatID, &out.AccessStatus, &out.LastErrorKind)
+		if perr2 := persistAndReadBack(connCtx, st, id, verdictOf(cerr), got.MarkedChatID, &out.AccessStatus, &out.LastErrorKind); perr2 != nil {
+			return notPersistedOut(f, id, perr2)
+		}
 		outs = append(outs, out)
 	}
 
@@ -555,7 +559,9 @@ func runProbe(ctx context.Context, f resFlags, ids []string, peers *telegram.Sou
 		_, got, perr := peers.InputPeer(ctx, id)
 		if perr != nil {
 			applyProbeFailure(&out, perr)
-			persistAndReadBack(ctx, st, id, verdictOf(perr), 0, &out.AccessStatus, &out.LastErrorKind)
+			if perr2 := persistAndReadBack(ctx, st, id, verdictOf(perr), 0, &out.AccessStatus, &out.LastErrorKind); perr2 != nil {
+				return notPersistedOut(f, id, perr2)
+			}
 			if code == exitOK {
 				code = exitCodeForErr(perr)
 			}
@@ -575,7 +581,10 @@ func runProbe(ctx context.Context, f resFlags, ids []string, peers *telegram.Sou
 		} else {
 			out.Messages = len(entries)
 		}
-		persistAndReadBack(ctx, st, id, verdictOf(ferr), got.MarkedChatID, &out.AccessStatus, &out.LastErrorKind)
+		persistErr := persistAndReadBack(ctx, st, id, verdictOf(ferr), got.MarkedChatID, &out.AccessStatus, &out.LastErrorKind)
+		if persistErr != nil {
+			return notPersistedOut(f, id, persistErr)
+		}
 		outs = append(outs, out)
 	}
 
@@ -725,10 +734,9 @@ func verdictOf(err error) accessVerdict {
 	case errors.Is(err, searchindex.ErrChannelInvalid):
 		return accessVerdict{Status: searchindex.AccessInvalid, ErrorKind: "channel_invalid"}
 	case telegram.IsPeerUnresolvable(err):
-		// 说明：v2 的 access_status CHECK 只有 unknown/readable/join_required/private/invalid，
-		// 没有 unresolvable 这个值（schema 冻结，不许加 v3）。所以状态落 unknown（**不是 invalid**，
-		// 避免把「解析不到」当成「频道没了」），真正的分类在 last_error_kind=unresolvable 上。
-		return accessVerdict{Status: searchindex.AccessUnknown, ErrorKind: "unresolvable"}
+		// v3 起 access_status 允许 unresolvable（R5-3 / R6-1.1）：链接形态合法但解析不到会话，
+		// 可重试（1h/6h/24h/72h），与 invalid（链接本身不合格 / 频道确实没了）严格分开。
+		return accessVerdict{Status: searchindex.AccessUnresolvable, ErrorKind: "unresolvable"}
 	case telegram.IsPeerInvalid(err):
 		return accessVerdict{Status: searchindex.AccessInvalid, ErrorKind: "peer_invalid"}
 	default:
@@ -816,20 +824,39 @@ UPDATE source_channels SET
 	return readSource(ctx, st, sourceID)
 }
 
-// persistAndReadBack 落库，然后把**库里的最终值**填回输出。
+// persistAndReadBack 落库，然后把**库里的最终值**填回输出；落库失败返回错误（R6-2）。
 //
 // 为什么要读回：输出用内存值的话，写库失败（或压根没写）也看不出来，
-// 上一轮 R5 的硬伤就是这样「JSON 里对、库里全是 unknown」。
+// R5 的硬伤就是这样「JSON 里对、库里全是 unknown」。
+// 为什么失败要返回而不只是打印：CHECK 把新枚举值挡掉时，打印一行 stderr
+// 等于把「没写进去」伪装成「写了」，调用方必须拿错误去 exit 1。
 func persistAndReadBack(ctx context.Context, st *searchindex.Store, id string, v accessVerdict,
-	chatID int64, status *string, kind *string) {
+	chatID int64, status *string, kind *string) error {
 
 	row, err := persistAccess(ctx, st, id, v, chatID)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "[tgsearch] 写访问结论失败（本次输出保留内存值，库里可能不一致）:", err)
-		return
+		return err
 	}
 	*status = row.AccessStatus
 	*kind = row.LastErrorKind
+	return nil
+}
+
+// notPersistedOut 是「访问结论没能写进库」的统一出口（R6-2）。
+//
+// 输出固定为 status=SOURCE_STATUS_NOT_PERSISTED + sourceId + error，退出码 1。
+// 绝不在落库失败时继续用内存值打印 accessStatus —— 那才是本轮要根治的假象。
+func notPersistedOut(f resFlags, id string, err error) int {
+	fmt.Fprintln(os.Stderr, "[tgsearch] 访问结论落库失败:", err)
+	payload := map[string]any{
+		"status":   "SOURCE_STATUS_NOT_PERSISTED",
+		"sourceId": id,
+		"error":    err.Error(),
+	}
+	if e := emitJSON(payload, f.out); e != nil {
+		fmt.Fprintln(os.Stderr, "[tgsearch] 写结果失败:", e)
+	}
+	return exitFail
 }
 
 // exitCodeForErr 把采集错误映射成退出码。

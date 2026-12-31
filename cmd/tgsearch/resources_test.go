@@ -125,8 +125,8 @@ VALUES ('src:1', 1000, 7, 1767000000, '', 0, 0, '', '', '', 0,0,0,0,0,'',0,0,0,'
 	if err := json.Unmarshal(readJSON(t, out), &got); err != nil {
 		t.Fatalf("解析 stats: %v", err)
 	}
-	if got.SchemaVersion != 2 {
-		t.Fatalf("schemaVersion 应为 2，得到 %d", got.SchemaVersion)
+	if got.SchemaVersion != 3 {
+		t.Fatalf("schemaVersion 应为 3（R6 v3 迁移），得到 %d", got.SchemaVersion)
 	}
 	if got.DBPath != db {
 		t.Fatalf("-db 应被原样使用，得到 %q", got.DBPath)
@@ -254,9 +254,8 @@ func TestC4ExitCodesMapPermissionTypes(t *testing.T) {
 			// R5-2：邀请链接是链接形态不支持 → invalid，不是 join_required
 			string(searchindex.AccessInvalid), "invite_link"},
 		{"unresolvable", fmt.Errorf("%w: x", telegram.ErrPeerUnresolvable), exitPeerUnresolvable,
-			// R5-3：unresolvable 不再落 invalid。v2 的 access_status 枚举里没有 unresolvable，
-			// schema 冻结不改，所以状态落 unknown、分类落 last_error_kind。
-			string(searchindex.AccessUnknown), "unresolvable"},
+			// R5-3 + R6-1.1：unresolvable 既不落 invalid、也不再退化成 unknown（v3 枚举已补齐）。
+			string(searchindex.AccessUnresolvable), "unresolvable"},
 		{"peer_invalid", fmt.Errorf("%w: x", telegram.ErrPeerInvalid), exitPeerInvalid,
 			string(searchindex.AccessInvalid), "peer_invalid"},
 		{"flood", &searchindex.ErrFloodWait{Seconds: 9}, exitFail, "", "flood"},
@@ -621,8 +620,9 @@ func TestC5AccessJoinRequiredDisablesSource(t *testing.T) {
 	}
 }
 
-// TestC5AccessUnresolvableBackoff R5-1.3 / R5-3：unresolvable 逐次自增，1h/6h/24h/72h，第 4 次后留空；
-// 且状态**不是 invalid**（不把「解析不到」当成「频道没了」）。
+// TestC5AccessUnresolvableBackoff R5-1.3 / R5-3 / R6-1.1：unresolvable 逐次自增 1h/6h/24h/72h，
+// 第 4 次后留空；且 access_status 真的落成 unresolvable（v3 CHECK 补齐后，不再退化成 unknown），
+// 绝不落成 invalid。
 func TestC5AccessUnresolvableBackoff(t *testing.T) {
 	db := newTestIndex(t)
 	ctx := context.Background()
@@ -648,8 +648,8 @@ func TestC5AccessUnresolvableBackoff(t *testing.T) {
 		if row.AccessStatus == string(searchindex.AccessInvalid) {
 			t.Errorf("第 %d 次 accessStatus = invalid：unresolvable 不能落成 invalid", i)
 		}
-		if row.AccessStatus != string(searchindex.AccessUnknown) {
-			t.Errorf("第 %d 次 accessStatus = %q, 期望 unknown（v2 枚举无 unresolvable）", i, row.AccessStatus)
+		if row.AccessStatus != string(searchindex.AccessUnresolvable) {
+			t.Errorf("第 %d 次 accessStatus = %q, 期望 unresolvable（v3 枚举已补齐）", i, row.AccessStatus)
 		}
 		if i <= 4 {
 			if row.NextRetryAt == "" {
@@ -659,7 +659,12 @@ func TestC5AccessUnresolvableBackoff(t *testing.T) {
 			t.Errorf("第 %d 次 next_retry_at = %q, 期望空（停止自动重探）", i, row.NextRetryAt)
 		}
 	}
-	logSources(t, st) // 第 5 轮后的库状态：unknown + unresolvable + retry=5 + next 空
+	// 从库读回来（不是内存）：access_status 真的写成 unresolvable 了
+	got := sourceNow(t, st, id)
+	if got.AccessStatus != "unresolvable" {
+		t.Errorf("库里 access_status = %q, 期望 unresolvable", got.AccessStatus)
+	}
+	logSources(t, st) // 第 5 轮后的库状态：unresolvable + retry=5 + next 空
 }
 
 // TestC5AccessTransientKeepsStatus 瞬时错误（flood / network）不该污染权限结论。
@@ -779,4 +784,89 @@ func logSources(t *testing.T, st *searchindex.Store) []sourceOut {
 	}
 	t.Logf("sources 读回: %s", b)
 	return rows
+}
+
+// ---- R6（C4 第六轮）：写库失败不许静默 + v3 枚举落库 ----
+
+// TestC6PersistFailureSurfacesAsExit R6-2：access_status 写不进去时必须 exit 1 且输出
+// status=SOURCE_STATUS_NOT_PERSISTED，绝不退化成「用内存值打印 accessStatus」。
+//
+// 失败注入：在库上放 BEFORE UPDATE 触发器 RAISE(ABORT)，等价于「CHECK 把新枚举挡掉」。
+func TestC6PersistFailureSurfacesAsExit(t *testing.T) {
+	db := newTestIndex(t)
+	ctx := context.Background()
+	st, err := searchindex.Open(db)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	id := seedAccessSource(t, st, "t.me/c/9999999999/1")
+	if _, err := st.DB().ExecContext(ctx, `
+CREATE TRIGGER r6_block_verdict BEFORE UPDATE ON source_channels
+BEGIN SELECT RAISE(ABORT, 'r6-blocked: simulated write failure'); END;`); err != nil {
+		t.Fatalf("建触发器: %v", err)
+	}
+
+	var status, kind string
+	err = persistAndReadBack(ctx, st, id, verdictOf(fmt.Errorf("%w: not_found", telegram.ErrPeerUnresolvable)), 0, &status, &kind)
+	if err == nil {
+		t.Fatalf("落库失败必须返回错误")
+	}
+	if !strings.Contains(err.Error(), "r6-blocked") {
+		t.Fatalf("错误里应带写库失败原因: %v", err)
+	}
+	if status != "" || kind != "" {
+		t.Fatalf("落库失败时不许回填内存值: status=%q kind=%q", status, kind)
+	}
+
+	// 出口：exit 1 + 明确 status
+	out := filepath.Join(t.TempDir(), "notpersisted.json")
+	if code := notPersistedOut(resFlags{out: out}, id, err); code != exitFail {
+		t.Fatalf("notPersistedOut 退出码 = %d, 期望 %d", code, exitFail)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(readJSON(t, out), &got); err != nil {
+		t.Fatalf("读输出: %v", err)
+	}
+	if got["status"] != "SOURCE_STATUS_NOT_PERSISTED" {
+		t.Fatalf("输出 status = %v, 期望 SOURCE_STATUS_NOT_PERSISTED", got["status"])
+	}
+	if got["sourceId"] != id {
+		t.Fatalf("输出 sourceId = %v, 期望 %s", got["sourceId"], id)
+	}
+	t.Logf("落库失败输出: %s", string(readJSON(t, out)))
+}
+
+// TestC6UnresolvableStatusLandsInDB R6-1.1 的端到端回归：resolve 失败（私有链接解析不到）
+// 之后，库里 access_status 真的是 unresolvable —— 不是 unknown、不是 invalid。
+func TestC6UnresolvableStatusLandsInDB(t *testing.T) {
+	db := newTestIndex(t)
+	ctx := context.Background()
+	st, err := searchindex.Open(db)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	id := seedAccessSource(t, st, "t.me/c/8888888888")
+
+	var status, kind string
+	errUnres := fmt.Errorf("%w: 兜底解析失败: not_found", telegram.ErrPeerUnresolvable)
+	if perr := persistAndReadBack(ctx, st, id, verdictOf(errUnres), 0, &status, &kind); perr != nil {
+		t.Fatalf("persistAndReadBack: %v", perr)
+	}
+	if status != "unresolvable" || kind != "unresolvable" {
+		t.Fatalf("读回 status=%q kind=%q, 期望都是 unresolvable", status, kind)
+	}
+	// 直接查库（绕过 CLI 读回路径）再确认一次
+	var dbStatus, dbKind, nextRetry string
+	var retry int
+	if err := st.DB().QueryRowContext(ctx, `
+SELECT access_status, last_error_kind, retry_count, next_retry_at FROM source_channels WHERE id = ?`, id).
+		Scan(&dbStatus, &dbKind, &retry, &nextRetry); err != nil {
+		t.Fatalf("读库: %v", err)
+	}
+	if dbStatus != "unresolvable" || dbKind != "unresolvable" || retry != 1 || nextRetry == "" {
+		t.Fatalf("库里 = status:%q kind:%q retry:%d next:%q", dbStatus, dbKind, retry, nextRetry)
+	}
+	logSources(t, st)
 }

@@ -17,15 +17,29 @@ import (
 var ErrSchemaTooNew = errors.New("searchindex: schema version newer than supported")
 
 // PreV2BackupPrefix 是 v1 → v2 迁移前自动备份的文件名前缀（与库同目录）。
+//
+// v3 起备份前缀按**目标版本**命名：一次 v1 → v3 的 Open 只会留一份 pre-v3 备份
+// （它同时是 v1 与 v2 的落点），不会同时留 pre-v2 与 pre-v3 两份。
 const PreV2BackupPrefix = "search_index.pre-v2."
+
+// PreV3BackupPrefix 是迁到 v3 之前的自动备份前缀。
+const PreV3BackupPrefix = "search_index.pre-v3."
+
+// backupPrefixFor 返回「升到 target 版本」这次迁移该用的备份前缀。
+func backupPrefixFor(target int) string {
+	if target >= 3 {
+		return PreV3BackupPrefix
+	}
+	return PreV2BackupPrefix
+}
 
 // migrate 幂等地把库升到 schemaVersion，返回本次「迁移前备份」的路径（没有备份时为空）。
 //
 // 步骤与顺序都是刻意的：
 //  1. 版本门禁：库版本 > schemaVersion 直接拒绝，不尝试降级、不写任何东西；
-//  2. v1 → v2 之前先做一次一致性备份（VACUUM INTO + 独立打开校验），失败则放弃迁移；
-//  3. 全部 DDL 在**一个事务**里执行：v1 DDL（幂等）→ 追加列 → 重建迁移表 → 索引；
-//  4. 任何一步失败整体回滚，库保持迁移前状态。
+//  2. 已有库（v1/v2）先做一次一致性备份（VACUUM INTO + 独立打开校验），失败则放弃迁移；
+//  3. 全部 DDL 在**一个事务**里执行：v1 DDL（幂等）→ v2 追加 → v2 索引 → v3 重建表 → v3 索引；
+//  4. 任何一步失败整体回滚，库保持迁移前状态（SQLite 的 DDL 也是事务性的）。
 func (s *Store) migrate(ctx context.Context) (string, error) {
 	cur, err := SchemaVersion(ctx, s.db)
 	if err != nil {
@@ -42,9 +56,9 @@ func (s *Store) migrate(ctx context.Context) (string, error) {
 	}
 
 	backup := ""
-	if cur == 1 {
-		// 只在「已有 v1 库」时备份：全新文件没什么可备份的。
-		backup, err = s.backupBeforeV2(ctx)
+	if cur >= 1 && cur < schemaVersion {
+		// 只在「已有旧库」时备份：全新文件没什么可备份的。
+		backup, err = s.backupBefore(ctx, backupPrefixFor(schemaVersion))
 		if err != nil {
 			return "", err
 		}
@@ -82,10 +96,36 @@ func (s *Store) migrate(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("searchindex: apply ddl v2 indexes: %w", err)
 	}
 
+	if cur < 3 {
+		if err := migrateV3(ctx, tx); err != nil {
+			return "", err
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return "", fmt.Errorf("searchindex: commit migrate: %w", err)
 	}
 	return backup, nil
+}
+
+// migrateV3 重建三张表把 CHECK 枚举补齐（在调用方的事务里）。
+//
+// 顺序：先重建表（DROP 会带走索引），再统一重建索引，最后记版本行。
+// 这样一旦任何一步失败，整事务回滚，库仍是「v2 + 原索引」的完整形状。
+func migrateV3(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, ddlV3Rebuild); err != nil {
+		return fmt.Errorf("searchindex: rebuild tables for v3: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, ddlV3Indexes); err != nil {
+		return fmt.Errorf("searchindex: apply ddl v3 indexes: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO schema_migrations (version, migrated_at, note) VALUES (3, ?, ?)`,
+		nowUTC(), "Phase C R6：access_status/parse_status/ref_kind 三类枚举补齐（表重建）",
+	); err != nil {
+		return fmt.Errorf("searchindex: record v3: %w", err)
+	}
+	return nil
 }
 
 // migrateV2 执行 v1 → v2 的追加式变更（在调用方的事务里）。
@@ -126,22 +166,27 @@ func migrateV2(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-// backupBeforeV2 用 VACUUM INTO 生成迁移前一致性快照，并用独立连接校验可打开。
+// backupBefore 用 VACUUM INTO 生成迁移前一致性快照，并用独立连接校验可打开。
 //
-// 文件名带时间戳，与库同目录；已存在的同名文件会被覆盖（同一秒内重复迁移的极端情况）。
-func (s *Store) backupBeforeV2(ctx context.Context) (string, error) {
+// 文件名带时间戳，与库同目录；prefix 由目标版本决定（见 backupPrefixFor）。
+func (s *Store) backupBefore(ctx context.Context, prefix string) (string, error) {
 	dir := filepath.Dir(s.path)
-	dest := filepath.Join(dir, PreV2BackupPrefix+time.Now().Format("20060102-150405")+".db")
+	dest := filepath.Join(dir, prefix+time.Now().Format("20060102-150405")+".db")
 	if err := s.Backup(ctx, dest); err != nil {
-		return "", fmt.Errorf("searchindex: pre-v2 backup: %w", err)
+		return "", fmt.Errorf("searchindex: pre-migration backup: %w", err)
 	}
 	if err := VerifyFile(ctx, dest); err != nil {
-		return "", fmt.Errorf("searchindex: pre-v2 backup not usable (%s): %w", dest, err)
+		return "", fmt.Errorf("searchindex: pre-migration backup not usable (%s): %w", dest, err)
 	}
 	if _, err := os.Stat(dest); err != nil {
-		return "", fmt.Errorf("searchindex: pre-v2 backup missing (%s): %w", dest, err)
+		return "", fmt.Errorf("searchindex: pre-migration backup missing (%s): %w", dest, err)
 	}
 	return dest, nil
+}
+
+// backupBeforeV2 保留旧名字做兼容包装（v1 → v2 的备份前缀）。
+func (s *Store) backupBeforeV2(ctx context.Context) (string, error) {
+	return s.backupBefore(ctx, PreV2BackupPrefix)
 }
 
 // tableExists 判断库内是否有同名表。

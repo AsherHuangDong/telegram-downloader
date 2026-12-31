@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -140,8 +141,8 @@ func columnsOf(t *testing.T, db *sql.DB, table string) map[string]bool {
 	return got
 }
 
-// C1-1 迁移：v1 → v2 成功，数据逐字段保留，v2 结构齐全。
-func TestMigrateV1ToV2PreservesData(t *testing.T) {
+// C1-1 迁移：v1 → v3 成功（一次跨两代），数据逐字段保留，v3 结构齐全。
+func TestMigrateV1ToV3PreservesData(t *testing.T) {
 	ctx := context.Background()
 	path := makeV1DB(t)
 
@@ -151,15 +152,18 @@ func TestMigrateV1ToV2PreservesData(t *testing.T) {
 	}
 	defer s.Close()
 
-	if v := mustVersion(t, ctx, s); v != 2 {
-		t.Fatalf("schema version = %d, want 2", v)
+	if v := mustVersion(t, ctx, s); v != 3 {
+		t.Fatalf("schema version = %d, want 3", v)
 	}
 	if s.MigrationBackup() == "" {
-		t.Fatalf("v1 -> v2 迁移必须产生迁移前备份")
+		t.Fatalf("v1 -> v3 迁移必须产生迁移前备份")
 	}
 
-	// 迁移前备份存在、能独立打开、且仍是 v1。
+	// 迁移前备份存在、能独立打开、且仍是 v1；文件名用 pre-v3 前缀（按目标版本命名）。
 	backup := s.MigrationBackup()
+	if !strings.Contains(filepath.Base(backup), PreV3BackupPrefix) {
+		t.Fatalf("备份文件名应带 %s 前缀，实际 %s", PreV3BackupPrefix, filepath.Base(backup))
+	}
 	if _, err := os.Stat(backup); err != nil {
 		t.Fatalf("backup missing: %v", err)
 	}
@@ -236,8 +240,8 @@ func TestMigrateV1ToV2PreservesData(t *testing.T) {
 	if err := s.DB().QueryRowContext(ctx, `SELECT COUNT(1) FROM schema_migrations`).Scan(&versions); err != nil {
 		t.Fatalf("count versions: %v", err)
 	}
-	if versions != 2 {
-		t.Fatalf("版本行 = %d, want 2（v1 + v2）", versions)
+	if versions != 3 {
+		t.Fatalf("版本行 = %d, want 3（v1 + v2 + v3）", versions)
 	}
 
 	if err := s.Verify(ctx); err != nil {
@@ -247,7 +251,7 @@ func TestMigrateV1ToV2PreservesData(t *testing.T) {
 }
 
 // C1-2 幂等：第二次 Open 不再迁移、不再生成备份，版本与数据不变。
-func TestMigrateV2IsIdempotent(t *testing.T) {
+func TestMigrateV3IsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	path := makeV1DB(t)
 
@@ -264,11 +268,11 @@ func TestMigrateV2IsIdempotent(t *testing.T) {
 		t.Fatalf("second open: %v", err)
 	}
 	defer s2.Close()
-	if v := mustVersion(t, ctx, s2); v != 2 {
-		t.Fatalf("version after reopen = %d, want 2", v)
+	if v := mustVersion(t, ctx, s2); v != 3 {
+		t.Fatalf("version after reopen = %d, want 3", v)
 	}
 	if s2.MigrationBackup() != "" {
-		t.Fatalf("已是 v2 的库不应再生成迁移前备份，got %q", s2.MigrationBackup())
+		t.Fatalf("已是 v3 的库不应再生成迁移前备份，got %q", s2.MigrationBackup())
 	}
 	st2, _ := s2.Stats(ctx)
 	if st1.SchemaVersion != st2.SchemaVersion || st1.Messages != st2.Messages ||
@@ -317,7 +321,7 @@ func TestMigrateV2RollsBackOnFailure(t *testing.T) {
 	}
 	backups := 0
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), PreV2BackupPrefix) {
+		if strings.HasPrefix(e.Name(), PreV3BackupPrefix) {
 			backups++
 		}
 	}
@@ -369,27 +373,30 @@ func TestMigrateV2RollsBackOnFailure(t *testing.T) {
 	}
 }
 
-// C1-4 旧二进制门禁：v1 的迁移语句在 v2 库上必须失败，而不是静默成功。
-func TestV1MigrateStatementFailsOnV2(t *testing.T) {
+// C1-4 旧二进制门禁（第一代）：v1 的迁移语句在 v3 库上必须失败，而不是静默成功。
+//
+// v1 硬编码 `INSERT ... (version, applied_at)`，而 v2 起该列已改名 migrated_at；
+// 库升到 v3 后这条门禁依然成立（列名不存在是结构性的，与版本号无关）。
+func TestV1MigrateStatementFailsOnV3(t *testing.T) {
 	ctx := context.Background()
 	s, _ := openTemp(t)
 
 	// 完整复制 v1 二进制的迁移动作：先跑 v1 DDL（IF NOT EXISTS 全部跳过），再记 v1 版本行。
 	if _, err := s.DB().ExecContext(ctx, ddlV1); err != nil {
-		t.Fatalf("v1 ddl 在 v2 库上不应报错（IF NOT EXISTS）: %v", err)
+		t.Fatalf("v1 ddl 在 v3 库上不应报错（IF NOT EXISTS）: %v", err)
 	}
 	_, err := s.DB().ExecContext(ctx, v1SchemaMigrationsInsert)
 	if err == nil {
-		t.Fatalf("v1 的 INSERT ...(version, applied_at) 在 v2 库上必须失败")
+		t.Fatalf("v1 的 INSERT ...(version, applied_at) 在 v3 库上必须失败")
 	}
 	if !strings.Contains(err.Error(), "applied_at") {
 		t.Fatalf("失败原因应指向 applied_at: %v", err)
 	}
-	t.Logf("v1 迁移语句在 v2 库上的实际错误: %v", err)
+	t.Logf("v1 迁移语句在 v3 库上的实际错误: %v", err)
 
 	// 库结构没被这次失败改动。
-	if v := mustVersion(t, ctx, s); v != 2 {
-		t.Fatalf("version = %d, want 2", v)
+	if v := mustVersion(t, ctx, s); v != 3 {
+		t.Fatalf("version = %d, want 3", v)
 	}
 }
 
@@ -424,8 +431,8 @@ func TestOpenRefusesNewerSchema(t *testing.T) {
 	}
 }
 
-// C1-6 v2 结构与约束：列默认值、CHECK 枚举、唯一键、部分索引。
-func TestV2SchemaShapeAndConstraints(t *testing.T) {
+// C1-6 + R6 v3 结构与约束：列默认值、CHECK 枚举（三类新枚举）、唯一键、部分索引。
+func TestV3SchemaShapeAndConstraints(t *testing.T) {
 	ctx := context.Background()
 	s, _ := openTemp(t)
 	db := s.DB()
@@ -460,9 +467,15 @@ func TestV2SchemaShapeAndConstraints(t *testing.T) {
         VALUES ('cand:2','t.me/a','username','2026-12-31T00:00:00Z')`); err == nil {
 		t.Fatalf("重复 ref 必须被 UNIQUE 拒绝")
 	}
+	// ref_kind=invite 自 v3 起**允许**（R6-1.3：候选池要能记录「这是个邀请链接」这一事实，
+	// 拒绝发生在 CLI 的 add/confirm 层，不在库层；R5 之前这条断言是反的）。
 	if _, err := db.ExecContext(ctx, `INSERT INTO candidate_channels (id, ref, ref_kind, access_status, created_at)
-        VALUES ('cand:3','t.me/b','invite','pending','2026-12-31T00:00:00Z')`); err == nil {
-		t.Fatalf("ref_kind=invite 必须被 CHECK 拒绝（邀请链接不进候选池）")
+        VALUES ('cand:3','t.me/+AbCdEf','invite','pending','2026-12-31T00:00:00Z')`); err != nil {
+		t.Fatalf("ref_kind=invite 在 v3 必须被接受: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO candidate_channels (id, ref, ref_kind, created_at)
+        VALUES ('cand:5','t.me/c/1','weird_kind','2026-12-31T00:00:00Z')`); err == nil {
+		t.Fatalf("非法 ref_kind 仍必须被 CHECK 拒绝")
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO candidate_channels (id, ref, access_status, created_at)
         VALUES ('cand:4','t.me/c','weird','2026-12-31T00:00:00Z')`); err == nil {
@@ -500,7 +513,31 @@ func TestV2SchemaShapeAndConstraints(t *testing.T) {
 		t.Fatalf("r3 要求表间不建外键，实际: %v", fks)
 	}
 
-	// 资源写入层仍拒绝文本类：content_key 为空的资源不被「文本」污染。
+	// R6-1.1 / R6-1.2：三类新枚举必须真的能写进去（R5 的硬伤就是被 CHECK 挡掉）。
+	for _, st := range []string{"unresolvable", "stale_hash", "private", "unknown",
+		"readable", "join_required", "invalid"} {
+		if _, err := db.ExecContext(ctx,
+			`UPDATE source_channels SET access_status = ? WHERE chat_id = 222`, st); err != nil {
+			t.Fatalf("access_status=%q 在 v3 必须被接受: %v", st, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx,
+		`UPDATE source_channels SET access_status = 'bogus' WHERE chat_id = 222`); err == nil {
+		t.Fatalf("非法 access_status 仍必须被 CHECK 拒绝")
+	}
+
+	for i, ps := range []string{"pending", "parsed", "skipped", "failed", "needs_review", "skipped_listing"} {
+		if _, err := db.ExecContext(ctx, `
+INSERT INTO indexed_messages (source_id, chat_id, message_id, parse_status) VALUES (?, ?, ?, ?)`,
+			"shape", 222, 900+i, ps); err != nil {
+			t.Fatalf("parse_status=%q 在 v3 必须被接受: %v", ps, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `
+INSERT INTO indexed_messages (source_id, chat_id, message_id, parse_status) VALUES ('shape',222,999,'bogus')`); err == nil {
+		t.Fatalf("非法 parse_status 仍必须被 CHECK 拒绝")
+	}
+
 	if n, err := s.CountResources(ctx); err != nil || n != 0 {
 		t.Fatalf("新库里资源数 = %d err=%v, want 0", n, err)
 	}
@@ -508,6 +545,243 @@ func TestV2SchemaShapeAndConstraints(t *testing.T) {
 		t.Fatalf("integrity_check: %v", err)
 	}
 	assertNoForeignKeyViolation(t, db)
+}
+
+// makeV2DB 造一个带数据的 v2 库（v1 DDL + v2 追加一步不落），返回路径。
+//
+// 数据里刻意保留 v2 时代的两类老 parse_status（pending / skipped），
+// 用来验证 v3 重建表时**旧行一个不丢、老值仍然合法**。
+func makeV2DB(t *testing.T) string {
+	t.Helper()
+	path := makeV1DB(t)
+	ctx := context.Background()
+	db := newRawDB(t, path)
+
+	if _, err := db.ExecContext(ctx, ddlV2Tables); err != nil {
+		t.Fatalf("apply v2 tables: %v", err)
+	}
+	for _, col := range v2SourceColumns {
+		if _, err := db.ExecContext(ctx,
+			`ALTER TABLE source_channels ADD COLUMN `+col.Name+` `+col.DDL); err != nil {
+			t.Fatalf("alter add %s: %v", col.Name, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, ddlV2SchemaMigrations); err != nil {
+		t.Fatalf("rebuild schema_migrations: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, ddlV2Indexes); err != nil {
+		t.Fatalf("v2 indexes: %v", err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO schema_migrations (version, migrated_at, note) VALUES (2, '2026-12-30T00:00:00Z', 'v2')`); err != nil {
+		t.Fatalf("record v2: %v", err)
+	}
+
+	stmts := []string{
+		`INSERT INTO candidate_channels (id, ref, ref_kind, created_at)
+		 VALUES ('cand:v2','t.me/v2demo','username','2026-12-30T00:00:00Z')`,
+		`INSERT INTO candidate_channels (id, ref, ref_kind, created_at)
+		 VALUES ('cand:v2p','t.me/c/1234567890/1','private_id','2026-12-30T00:00:00Z')`,
+		`INSERT INTO indexed_messages (source_id, chat_id, message_id, parse_status)
+		 VALUES ('joined:111',111,498,'skipped')`,
+		`INSERT INTO listing_hints (source_id, message_id, text, created_at)
+		 VALUES ('joined:111',499,'[00:10] t.me/x','2026-12-30T00:00:00Z')`,
+		`UPDATE source_channels SET retry_count = 2, next_retry_at = '2026-12-30T02:00:00Z',
+		        last_error_kind = 'unresolvable', access_status = 'unknown' WHERE id = 'joined:111'`,
+	}
+	for _, q := range stmts {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("seed v2: %v", err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close v2 db: %v", err)
+	}
+	return path
+}
+
+// tableCounts 数几张关键表的行数（迁移前后逐表对账）。
+func tableCounts(t *testing.T, db *sql.DB) map[string]int {
+	t.Helper()
+	out := map[string]int{}
+	for _, tb := range []string{"source_channels", "indexed_messages", "discovered_resources",
+		"resource_sources", "crawl_state", "candidate_channels", "listing_hints", "maintenance_log"} {
+		var n int
+		if err := db.QueryRowContext(context.Background(), `SELECT COUNT(1) FROM `+tb).Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", tb, err)
+		}
+		out[tb] = n
+	}
+	return out
+}
+
+// R6-1 v2 → v3：三张表重建，行数逐表一致、老值仍合法、新枚举可写、索引全部回来。
+func TestMigrateV2ToV3PreservesRows(t *testing.T) {
+	ctx := context.Background()
+	path := makeV2DB(t)
+
+	pre := newRawDB(t, path)
+	if v, err := SchemaVersion(ctx, pre); err != nil || v != 2 {
+		t.Fatalf("造出来的库版本 = %d err=%v, want 2", v, err)
+	}
+	before := tableCounts(t, pre)
+	beforeIdx := indexNames(t, pre)
+	_ = pre.Close()
+	t.Logf("v3 迁移前行数: %v", before)
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open v2 db: %v", err)
+	}
+	defer s.Close()
+
+	if v := mustVersion(t, ctx, s); v != 3 {
+		t.Fatalf("version = %d, want 3", v)
+	}
+	backup := s.MigrationBackup()
+	if !strings.Contains(filepath.Base(backup), PreV3BackupPrefix) {
+		t.Fatalf("v2 -> v3 必须留 pre-v3 备份，实际 %q", backup)
+	}
+	bdb := newRawDB(t, backup)
+	if v, err := SchemaVersion(ctx, bdb); err != nil || v != 2 {
+		t.Fatalf("备份版本 = %d err=%v, want 2", v, err)
+	}
+
+	after := tableCounts(t, s.DB())
+	t.Logf("v3 迁移后行数: %v", after)
+	for tb, n := range before {
+		if after[tb] != n {
+			t.Fatalf("表 %s 行数变化: %d -> %d", tb, n, after[tb])
+		}
+	}
+	for name := range beforeIdx {
+		if strings.HasPrefix(name, "sqlite_") {
+			continue
+		}
+		if !indexNames(t, s.DB())[name] {
+			t.Fatalf("重建表后索引 %s 丢了", name)
+		}
+	}
+
+	// 老值仍然合法（不因重建被改写成别的值）。
+	var oldStatus, oldParse string
+	if err := s.DB().QueryRowContext(ctx,
+		`SELECT parse_status FROM indexed_messages WHERE source_id='joined:111' AND message_id=498`).Scan(&oldParse); err != nil {
+		t.Fatalf("读老 parse_status: %v", err)
+	}
+	if oldParse != "skipped" {
+		t.Fatalf("老 parse_status = %q, want skipped（重建不许改值）", oldParse)
+	}
+	if err := s.DB().QueryRowContext(ctx,
+		`SELECT access_status FROM source_channels WHERE id='joined:111'`).Scan(&oldStatus); err != nil {
+		t.Fatalf("读老 access_status: %v", err)
+	}
+	if oldStatus != "unknown" {
+		t.Fatalf("老 access_status = %q, want unknown", oldStatus)
+	}
+
+	// 新枚举确实可写（R6-1.1 / R6-1.2 / R6-1.3）。
+	if _, err := s.DB().ExecContext(ctx,
+		`UPDATE source_channels SET access_status='unresolvable' WHERE id='joined:111'`); err != nil {
+		t.Fatalf("v3 后 access_status=unresolvable 必须可写: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx,
+		`UPDATE indexed_messages SET parse_status='needs_review' WHERE source_id='joined:111' AND message_id=498`); err != nil {
+		t.Fatalf("v3 后 parse_status=needs_review 必须可写: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx,
+		`UPDATE candidate_channels SET ref_kind='invite' WHERE id='cand:v2'`); err != nil {
+		t.Fatalf("v3 后 ref_kind=invite 必须可写: %v", err)
+	}
+
+	if err := s.Verify(ctx); err != nil {
+		t.Fatalf("integrity_check: %v", err)
+	}
+	assertNoForeignKeyViolation(t, s.DB())
+}
+
+// v2MaxVersion 是 v2 二进制能理解的最高库结构版本（历史常量，只在测试里复刻用）。
+const v2MaxVersion = 2
+
+// openAsV2 逐字复刻 v2 二进制的 Open 门禁：读版本 → 版本高于 2 就 ErrSchemaTooNew。
+//
+// 我们没法在测试里跑真 v2 二进制，但 v2 的拒绝**完全**由这一条门禁决定
+// （它不会、也不可能去理解 v3 的表结构），所以把这段逻辑抄过来测它就是测真门禁。
+func openAsV2(t *testing.T, path string) error {
+	t.Helper()
+	ctx := context.Background()
+	db := newRawDB(t, path)
+	cur, err := SchemaVersion(ctx, db)
+	if err != nil {
+		if !tableExists(ctx, db, "schema_migrations") {
+			cur = 0
+		} else {
+			return err
+		}
+	}
+	if cur > v2MaxVersion {
+		return fmt.Errorf("%w: 库结构版本 %d，程序支持到 %d", ErrSchemaTooNew, cur, v2MaxVersion)
+	}
+	return nil
+}
+
+// R6-1.5 旧二进制门禁（第二代）：v2 的 Open 打 v3 库必须失败（版本高于其上限）。
+func TestV2BinaryRefusesV3DB(t *testing.T) {
+	ctx := context.Background()
+	path := makeV2DB(t)
+
+	s, err := Open(path) // 先升到 v3
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if v := mustVersion(t, ctx, s); v != 3 {
+		t.Fatalf("version = %d, want 3", v)
+	}
+	_ = s.Close()
+
+	err = openAsV2(t, path)
+	if !errors.Is(err, ErrSchemaTooNew) {
+		t.Fatalf("v2 二进制打 v3 库必须得到 ErrSchemaTooNew，got %v", err)
+	}
+	t.Logf("v2 门禁的实际错误: %v", err)
+
+	// 库没被这次拒绝改动。
+	chk := newRawDB(t, path)
+	if v, err := SchemaVersion(ctx, chk); err != nil || v != 3 {
+		t.Fatalf("拒绝后版本 = %d err=%v, want 3", v, err)
+	}
+}
+
+// R6-1.5 旧二进制门禁：v2 打 v1 库仍走原路径（不误判、不误拒）。
+func TestV2BinaryStillAcceptsV1DB(t *testing.T) {
+	path := makeV1DB(t)
+	if err := openAsV2(t, path); err != nil {
+		t.Fatalf("v2 打开 v1 库不应被拒（它本来就该升级 v1）: %v", err)
+	}
+}
+
+// R6-1.5 全新库：v3 版程序打开空库得到 version=3。
+func TestV3OpenEmptyGetsVersion3(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "fresh.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open empty: %v", err)
+	}
+	defer s.Close()
+	if v := mustVersion(t, ctx, s); v != 3 {
+		t.Fatalf("空库版本 = %d, want 3", v)
+	}
+	if s.MigrationBackup() != "" {
+		t.Fatalf("空库不该产生迁移前备份，got %q", s.MigrationBackup())
+	}
+	st, err := s.Stats(ctx)
+	if err != nil {
+		t.Fatalf("stats: %v", err)
+	}
+	if st.SchemaVersion != 3 {
+		t.Fatalf("stats.schemaVersion = %d, want 3", st.SchemaVersion)
+	}
 }
 
 // foreignKeysOf 汇总库内所有外键定义（r3 要求 listing_hints 与资源表之间没有关联）。

@@ -46,7 +46,7 @@ bin\tgsearch.exe -mode resources -action crawl -source search:durov
 bin\tgsearch.exe -mode resources -action probe -source search:durov
 ```
 
-预期：`{sourceId,accessStatus,lastErrorKind,peerKind,chatId,title,messages,error}`；失败时退出码 3/4/5 与 `accessStatus`（`join_required`/`invalid`/`unknown`）一致。
+预期：`{sourceId,accessStatus,lastErrorKind,peerKind,chatId,title,messages,error}`；失败时退出码 3/4/5 与 `accessStatus`（`join_required`/`invalid`/`unresolvable`）一致。
 
 **probe 从 R5 起也落库**：它是「用户去 GUI 加入频道后重新确认」的手段，探通了就把 `access_status=readable`、`enabled=1` 写回去（否则 join_required 的源永远 enabled=0，永远没人重探）。探针只读消息、不写资源与断点。
 
@@ -208,8 +208,8 @@ bin\tgsearch.exe -mode resources -action crawl -db "%TEMP%\si-probe\index.db" -s
 
 - 两种形态都映射到同一个会话：`chatID = -(1000000000000 + <chatid>)`（标记 ID 口径，与 GUI 侧一致），走同一个 acquirePeer / resolvePeer；
 - 解析得到 → 正常采集，`accessStatus:"readable"`、`enabled=1`；
-- 解析不到 → **exit=5**、`accessStatus:"unknown"`、`lastErrorKind:"unresolvable"`、`retryCount=1`、`nextRetryAt` 非空；
-  > 说明：v2 的 `access_status` 枚举只有 `unknown/readable/join_required/private/invalid`，没有 `unresolvable`，而 schema 已冻结。所以状态落 `unknown`（**不是 `invalid`**，避免把「解析不到」当成「频道没了」），分类落在 `last_error_kind` 上。
+- 解析不到 → **exit=5**、`accessStatus:"unresolvable"`、`lastErrorKind:"unresolvable"`、`retryCount=1`、`nextRetryAt` 非空；
+  > 说明：v3 起 `access_status` 枚举补齐了 `unresolvable` / `stale_hash`（见第 19 节），所以状态直接落 `unresolvable`，不再退化成 `unknown`——`unknown` 只表示「还没探过」，不能用来记「探过但解析不到」。
 - 只有「链接形态本身非法」（`t.me/c/abc`、`t.me/c/0`、`t.me/c/`）才 `accessStatus:"invalid"` + **exit=4**。
 
 全程不读也不写 `source_channels.access_hash` / `candidate_channels.access_hash`（库内 hash 只做诊断）。
@@ -230,9 +230,62 @@ bin\tgsearch.exe -mode resources -action sources -db "%TEMP%\si-probe\index.db"
 | 采集成功 | readable | readable | 1 | 0（清零） | 空（清空） |
 | 需加入（`CHANNEL_PRIVATE`，如未加入的 megagroup） | join_required | join_required | **0** | 不动 | 空 |
 | 邀请链接（crawl 防御分支，正常走不到） | invalid | invalid | 保持 | +1 | 1h/6h/24h/72h，第 4 次后空 |
-| 解析不到 | unknown | unknown | 保持 | +1 | 1h/6h/24h/72h，第 4 次后空 |
+| 解析不到 | unresolvable | unresolvable | 保持 | +1 | 1h/6h/24h/72h，第 4 次后空 |
 | 链接非法 / 频道没了 | invalid | invalid | 保持 | +1 | 1h/6h/24h/72h，第 4 次后空 |
 | FLOOD_WAIT / 网络抖动 | （不出现） | 不变 | 不变 | 不变 | 不变 |
 
 成功那一行最值得看：先让某个源 `join_required`（enabled=0），去 GUI 加入后跑 `-action probe`，再 `-action sources`，应看到它回到 `accessStatus:"readable"`、`enabled:true`。
+
+**写库失败不许静默（R6-2）**：任何 `access_status / last_error_* / retry_count / next_retry_at / enabled` 的更新一旦失败（例如库被锁、CHECK 不接受该值），CLI 立刻 **exit 1** 并输出 `status:"SOURCE_STATUS_NOT_PERSISTED"`，不会再用内存值假装成功。看到这个状态说明「结论没写进库」，先查库再看结论。
+
+## 19. v3 迁移 + 三类新枚举（R6）
+
+v0.3.0 未发布时补齐三处 CHECK，做一次 `schemaVersion 2 → 3` 的迁移（SQLite 改 CHECK 必须重建表）：
+
+| 表 | 列 | v2 允许 | v3 允许（新增加粗） |
+| --- | --- | --- | --- |
+| `source_channels` | `access_status` | unknown / readable / join_required / private / invalid | unknown / readable / join_required / **unresolvable** / **stale_hash** / invalid / private |
+| `indexed_messages` | `parse_status` | pending / parsed / skipped / failed | pending / parsed / skipped / failed / **needs_review** / **skipped_listing** |
+| `candidate_channels` | `ref_kind` | '' / username / private_id | '' / username / private_id / **invite** |
+
+`parse_status` 的落库映射（`parseStatusOf`，唯一一份）：
+
+| 分类 | parse_status |
+| --- | --- |
+| video / audio / document / photo | `parsed` |
+| unknown_text | `needs_review`（疑似清单、证据不足，待人工复核） |
+| text_listing | `skipped_listing`（线索进 `listing_hints`） |
+| text_note | `skipped_listing`（确认不是清单） |
+| webpage | `skipped` |
+
+`text_listing` 与 `text_note` 落库值相同，靠 `listing_hints` 有没有这一行区分：
+
+```sql
+SELECT m.message_id,
+       CASE WHEN h.message_id IS NOT NULL THEN 'text_listing'
+            WHEN m.parse_status = 'needs_review' THEN 'unknown_text'
+            WHEN m.parse_status = 'skipped_listing' THEN 'text_note'
+       END AS class
+  FROM indexed_messages m
+  LEFT JOIN listing_hints h
+         ON h.source_id = m.source_id AND h.message_id = m.message_id;
+```
+
+迁移验证（**先复制一份库再验，不要直接拿 GUI 那份试**）：
+
+```
+copy "%APPDATA%\TelegramDownloader\search_index.db" "%TEMP%\si-probe\migrate.db"
+bin\tgsearch.exe -mode resources -action stats -db "%TEMP%\si-probe\migrate.db"
+bin\tgsearch.exe -mode resources -action stats -db "%TEMP%\si-probe\migrate.db"
+bin\tgsearch.exe -mode resources -action sources -db "%TEMP%\si-probe\migrate.db"
+```
+
+预期：
+
+1. 第一次 stats 的 `schemaVersion` 从 2 变 **3**，同目录多出一份 `search_index.pre-v3.<YYYYMMDD-HHMMSS>.db`（`VACUUM INTO` 快照，独立可打开，版本仍是 2）；**第二次不再生成第二份备份**（幂等）。
+2. `tables` 里的各项计数与迁移前一致（行数一个不少：重建表用影子表 + `INSERT SELECT` + 改名 + 重建索引）。迁移前用任意只读工具记一份各表行数，迁移后逐个对。
+3. `-action sources` / `-action stats` 行为照旧（字段没变）。
+4. 新枚举能写：跑 `-action crawl` 解析不到的私有链接，`-action sources` 里能看到 `accessStatus:"unresolvable"`；文本类消息的 `parse_status` 会出现 `needs_review` / `skipped_listing`。
+5. 旧二进制门禁：拿 v2 版 `tgsearch.exe` 打开这个 v3 库 → 立刻失败（`库结构版本 3，程序支持到 2`），不会半懂不懂地读写。回退只能用第 1 步那份 `pre-v3` 备份（或 GUI 自带备份）。
+
 

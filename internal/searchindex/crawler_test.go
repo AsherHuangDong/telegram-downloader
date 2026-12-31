@@ -476,12 +476,12 @@ func TestT12ClassRouting(t *testing.T) {
 		t.Errorf("listing_hints = %d, 期望 1", got)
 	}
 
-	// 文本三类的消息行不得带资源：content_key 空、parse_status 按落库映射。
+	// 文本三类的消息行不得带资源：content_key 空、parse_status 按 v3 的真实枚举。
 	wantStatus := map[int]string{
 		507: string(ParseOK), 506: string(ParseOK), 505: string(ParseOK), 504: string(ParseOK),
-		503: string(ParseSkip),    // text_listing：线索进 listing_hints，消息本身跳过解析
-		502: string(ParsePending), // unknown_text：原意 needs_review，v2 CHECK 只允许 pending
-		501: string(ParseSkip),    // text_note：原意 skipped_listing，落到 skipped
+		503: string(ParseSkippedListing), // text_listing：线索进 listing_hints，落 skipped_listing
+		502: string(ParseNeedsReview),    // unknown_text：待人工复核
+		501: string(ParseSkippedListing), // text_note：确认不是清单，同样落 skipped_listing
 	}
 	for id, want := range wantStatus {
 		var got string
@@ -972,11 +972,11 @@ func TestR3NoDocumentFallsBackToNmFingerprint(t *testing.T) {
 // R3-3 文本三类的 JOIN 重建 + listing_hints 注入失败回滚
 // ---------------------------------------------------------------------------
 
-// textClassQuery 是 R3-3 A 方案定的重建查询（与 parseStatusOf 注释里那条一致）。
+// textClassQuery 是 R6 定的重建查询（与 parseStatusOf 注释里那条一致，改用 v3 真实枚举）。
 const textClassQuery = `
 SELECT CASE WHEN h.message_id IS NOT NULL THEN 'text_listing'
-            WHEN m.parse_status = 'pending' THEN 'unknown_text'
-            WHEN m.parse_status = 'skipped' THEN 'text_note'
+            WHEN m.parse_status = 'needs_review' THEN 'unknown_text'
+            WHEN m.parse_status = 'skipped_listing' THEN 'text_note'
             ELSE m.parse_status END AS class, COUNT(*)
   FROM indexed_messages m
   LEFT JOIN listing_hints h
@@ -1131,4 +1131,74 @@ func itoa(n int) string {
 		return "-" + string(b)
 	}
 	return string(b)
+}
+
+// ---------------------------------------------------------------------------
+// R6：parseStatusOf 真实枚举 + 状态写入失败不许静默
+// ---------------------------------------------------------------------------
+
+// TestR6ParseStatusOfMapping 钉住 v3 的真实落库值（R6-1.6）。
+func TestR6ParseStatusOfMapping(t *testing.T) {
+	cases := map[MsgClass]ParseStatus{
+		ClassVideo:       ParseOK,
+		ClassAudio:       ParseOK,
+		ClassDocument:    ParseOK,
+		ClassPhoto:       ParseOK,
+		ClassUnknownText: ParseNeedsReview,
+		ClassTextListing: ParseSkippedListing,
+		ClassTextNote:    ParseSkippedListing,
+		ClassWebpage:     ParseSkip,
+	}
+	for class, want := range cases {
+		if got := parseStatusOf(class); got != want {
+			t.Errorf("parseStatusOf(%q) = %q, 期望 %q", class, got, want)
+		}
+	}
+	// 落库值字面量也钉一下，防止有人把常量改回去而 CHECK 仍能接受。
+	if string(ParseNeedsReview) != "needs_review" || string(ParseSkippedListing) != "skipped_listing" {
+		t.Fatalf("新枚举字面量 = %q / %q", ParseNeedsReview, ParseSkippedListing)
+	}
+	if string(AccessUnresolvable) != "unresolvable" || string(AccessStaleHash) != "stale_hash" {
+		t.Fatalf("新 access 枚举字面量 = %q / %q", AccessUnresolvable, AccessStaleHash)
+	}
+}
+
+// TestR6AccessPersistErrorNotSwallowed R6-2：状态写库失败必须上抛，不再被 `_ =` 吞掉。
+//
+// 失败注入不靠测试钩子：在库上放一个 BEFORE UPDATE 触发器直接 RAISE(ABORT)，
+// 于是 setAccessStatus 必然失败。若代码仍是 `_ = c.setAccessStatus(...)`，
+// 返回的错误里就不会出现触发器那句话（只有原始的 ErrChannelPrivate）。
+func TestR6AccessPersistErrorNotSwallowed(t *testing.T) {
+	s, _ := openTemp(t)
+	src := newSource(t, s, 7201)
+	ctx := context.Background()
+
+	if _, err := s.DB().ExecContext(ctx, `
+CREATE TRIGGER r6_block_source_update BEFORE UPDATE ON source_channels
+BEGIN SELECT RAISE(ABORT, 'r6-blocked: simulated write failure'); END;`); err != nil {
+		t.Fatalf("建触发器: %v", err)
+	}
+
+	ff := &fakeFetcher{err: ErrChannelPrivate}
+	_, err := NewCrawler(s, ff, newClock()).CrawlOnce(ctx, src)
+	if err == nil {
+		t.Fatalf("写库失败必须返回错误，但它返回了 nil")
+	}
+	if !strings.Contains(err.Error(), "r6-blocked") {
+		t.Fatalf("错误里没有写库失败的原因（说明被静默吞掉了）: %v", err)
+	}
+	if !errors.Is(err, ErrChannelPrivate) {
+		t.Fatalf("原始错误必须仍在 errors.Is 链上: %v", err)
+	}
+	t.Logf("写库失败的上抛错误: %v", err)
+
+	// 触发器挡掉的写法确实没落库（源仍是 unknown），证明我们没在骗自己。
+	var status string
+	if err := s.DB().QueryRowContext(ctx,
+		`SELECT access_status FROM source_channels WHERE id = ?`, src).Scan(&status); err != nil {
+		t.Fatalf("读状态: %v", err)
+	}
+	if status != string(AccessUnknown) {
+		t.Fatalf("被挡住后 access_status = %q, 期望仍是 unknown", status)
+	}
 }

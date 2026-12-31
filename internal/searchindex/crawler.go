@@ -227,8 +227,8 @@ func (c *Crawler) CrawlOnce(ctx context.Context, sourceID string) (CrawlResult, 
 		written, werr := c.writePage(ctx, sourceID, src, entries, nextOffset)
 		if werr != nil {
 			res.Stopped = StoppedError
-			_ = c.setStatePhase(context.WithoutCancel(ctx), sourceID, "error", werr.Error())
-			return res, werr
+			phaseErr := c.setStatePhase(context.WithoutCancel(ctx), sourceID, "error", werr.Error())
+			return res, errors.Join(werr, phaseErr)
 		}
 		res.Pages++
 		res.Messages += len(entries)
@@ -259,12 +259,17 @@ func (c *Crawler) CrawlOnce(ctx context.Context, sourceID string) (CrawlResult, 
 		return res, err
 	}
 	if res.Stopped == StoppedDone {
-		_ = c.setStatePhase(ctx, sourceID, "idle", "")
+		if err := c.setStatePhase(ctx, sourceID, "idle", ""); err != nil {
+			return res, err
+		}
 	}
 	return res, nil
 }
 
 // stopOnFetchError 处理取页失败：区分限流 / 权限 / 其它。
+//
+// R6 起所有状态写入的错误都**必须向上走**：一旦落库失败（例如 CHECK 挡掉了新枚举值），
+// 调用方会拿到错误而不是「打印了、库里没变」的假象。多个错误用 errors.Join 合并。
 func (c *Crawler) stopOnFetchError(ctx context.Context, sourceID string, src sourceRow,
 	res CrawlResult, err error) (CrawlResult, error) {
 
@@ -273,32 +278,32 @@ func (c *Crawler) stopOnFetchError(ctx context.Context, sourceID string, src sou
 	case errors.As(err, &flood):
 		// 重试用尽：不前进 offset，记 error + last_error_kind=flood，等下一轮再来。
 		res.Stopped = StoppedFlood
-		_ = c.recordSourceError(ctx, sourceID, "flood", src.RetryCount)
-		_ = c.setStatePhase(ctx, sourceID, "error", err.Error())
-		return res, err
+		persistErr := c.recordSourceError(ctx, sourceID, "flood", src.RetryCount)
+		phaseErr := c.setStatePhase(ctx, sourceID, "error", err.Error())
+		return res, errors.Join(err, persistErr, phaseErr)
 
 	case errors.Is(err, ErrChannelPrivate):
 		// R3-2：join_required 是**可恢复**状态（用户去 GUI 加入后重探就能读），
 		// 所以只记状态、不软删该源的证据行。软删会让资源从可用列表里直接消失，
 		// 等用户加回来还得靠重扫重建，代价远大于留一行「源当前不可读」。
 		res.Stopped = StoppedPermission
-		_ = c.setAccessStatus(ctx, sourceID, AccessJoinRequired)
-		_ = c.setStatePhase(ctx, sourceID, "error", err.Error())
-		return res, err
+		persistErr := c.setAccessStatus(ctx, sourceID, AccessJoinRequired)
+		phaseErr := c.setStatePhase(ctx, sourceID, "error", err.Error())
+		return res, errors.Join(err, persistErr, phaseErr)
 
 	case errors.Is(err, ErrChannelInvalid):
 		// 频道确实没了（CHANNEL_INVALID / 已解散 / 链接无法解析）→ 允许软删证据，
 		// 但只标 alive=0、不删行（不变式 I3），并留 soft_delete 审计。
 		res.Stopped = StoppedPermission
-		_ = c.setAccessStatus(ctx, sourceID, AccessInvalid)
-		_ = c.softDeleteSource(ctx, sourceID, "invalid")
-		_ = c.setStatePhase(ctx, sourceID, "error", err.Error())
-		return res, err
+		persistErr := c.setAccessStatus(ctx, sourceID, AccessInvalid)
+		delErr := c.softDeleteSource(ctx, sourceID, "invalid")
+		phaseErr := c.setStatePhase(ctx, sourceID, "error", err.Error())
+		return res, errors.Join(err, persistErr, delErr, phaseErr)
 
 	default:
 		res.Stopped = StoppedError
-		_ = c.recordSourceError(ctx, sourceID, "network", src.RetryCount)
-		return res, err
+		persistErr := c.recordSourceError(ctx, sourceID, "network", src.RetryCount)
+		return res, errors.Join(err, persistErr)
 	}
 }
 
@@ -469,39 +474,40 @@ func contentKeyOf(class MsgClass, e PageEntry) string {
 	return ContentKeyDoc(e.DocumentID)
 }
 
-// parseStatusOf 把分类映射到 indexed_messages.parse_status（R3-3 定稿，A 方案）。
+// parseStatusOf 把分类映射到 indexed_messages.parse_status（R6 起写真实枚举值）。
 //
-// 完整映射表：
+// 完整映射表（v3 CHECK 允许 pending/parsed/skipped/failed/needs_review/skipped_listing）：
 //
 //	video / audio / document / photo → parsed
-//	unknown_text                     → pending  （原意 needs_review：待人工复核）
-//	text_listing                     → skipped  （原意 skipped_listing：线索在 listing_hints）
-//	text_note                        → skipped  （原意 skipped_listing：确认不是清单）
-//	webpage                          → skipped  （非资源，不解析）
+//	unknown_text                     → needs_review    （疑似清单但证据不足，待人工复核）
+//	text_listing                     → skipped_listing （文本清单：线索进 listing_hints）
+//	text_note                        → skipped_listing （文本备注：确认不是清单）
+//	webpage                          → skipped         （外链页面，既非资源也非清单文本）
 //
-// 【为什么不直接用 r3 §3.2 的 needs_review / skipped_listing】v2 的 CHECK 只允许
-// pending/parsed/skipped/failed，而 v2 已冻结（改枚举要 v3 迁移，带兼容风险）。
-// 外部评审确认走 A 方案：不动 schema、不加迁移，用一条查表把三类文本重建出来：
+// **text_listing 与 text_note 落库值相同，区分靠 listing_hints**：同一 (source_id, message_id)
+// 在 listing_hints 里有行 ⇔ 它被判成 text_listing；没有行 ⇔ text_note。
+// 重建用的查询（crawler_test 的 TestR3TextClassRebuildFromJoin 钉住）：
 //
 //	SELECT m.message_id,
 //	       CASE WHEN h.message_id IS NOT NULL THEN 'text_listing'
-//	            WHEN m.parse_status = 'pending' THEN 'unknown_text'
-//	            WHEN m.parse_status = 'skipped' THEN 'text_note'
+//	            WHEN m.parse_status = 'needs_review' THEN 'unknown_text'
+//	            WHEN m.parse_status = 'skipped_listing' THEN 'text_note'
 //	       END AS class
 //	  FROM indexed_messages m
 //	  LEFT JOIN listing_hints h
 //	         ON h.source_id = m.source_id AND h.message_id = m.message_id;
 //
-// 判据：listing 存在=text_listing；不存在且 pending=unknown_text；不存在且 skipped=text_note。
-// 该查询的真实输出由 crawler_test.go 的 TestR3TextClassRebuildFromJoin 钉住（三类各 1 条）。
-// 将来若做 v3 把枚举补全，只需改本函数 + 上面 JOIN 里的 CASE，其余代码不动。
+// 也就是说「清单」的权威证据仍是 listing_hints，parse_status 只承担「有没有被跳过、为什么」。
 func parseStatusOf(class MsgClass) ParseStatus {
 	switch class {
 	case ClassVideo, ClassAudio, ClassDocument, ClassPhoto:
 		return ParseOK
 	case ClassUnknownText:
-		return ParsePending
+		return ParseNeedsReview
+	case ClassTextListing, ClassTextNote:
+		return ParseSkippedListing
 	default:
+		// webpage 等：不解析、也不是清单。
 		return ParseSkip
 	}
 }
