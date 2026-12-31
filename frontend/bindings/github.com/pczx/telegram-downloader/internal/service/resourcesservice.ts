@@ -42,8 +42,8 @@ export function IndexPath(): $CancellablePromise<string> {
 /**
  * IndexStatus 返回索引库的可观测状态。
  * 
- * collecting 的判定只用两个可验证的事实，不猜：crawl_state.phase = 'running'，
- * 或库文件（含 -wal）最近修改时间在 120 秒内。lastCommitAt 就是那个最新修改时间。
+ * collecting 的唯一判据是 crawl_state 里存在 phase = 'running' 的源；文件 mtime 只用来
+ * 算 lastCommitAt（给人看「上次写入是什么时候」），不参与 collecting。
  */
 export function IndexStatus(): $CancellablePromise<[$models.IndexStatus, $models.ErrorPayload | null]> {
     return $Call.ByID(4157714873);

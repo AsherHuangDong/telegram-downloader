@@ -122,6 +122,18 @@ export interface CleanResult {
 }
 
 /**
+ * CrawlStateItem 是 crawl_state 的一行原样快照。
+ */
+export interface CrawlStateItem {
+    "sourceId": string;
+    "phase": string;
+    "phaseLabel": string;
+    "nextOffset": number;
+    "updatedAt": string;
+    "note": string;
+}
+
+/**
  * DownloadPayload 是下载进度事件的数据结构。
  */
 export interface DownloadPayload {
@@ -240,10 +252,31 @@ export interface IndexStatus {
     "errorCode": string;
 
     /**
-     * Collecting 采集是否正在进行：crawl_state 里有 running，或库文件近 120 秒被写过。
+     * Collecting 采集是否正在进行。R-D2：只由 crawl_state.phase = 'running' 决定。
+     * 
+     * 文件 mtime 不参与这个判定：真库里上一轮是撞 20 页上限停下的（phase=partial），
+     * 但库刚写完，若按 mtime 算就会在界面上一直说「正在采集」，等于骗人。
      */
     "collecting": boolean;
+
+    /**
+     * CrawlPhase 是各源 phase 的聚合结果（running > error > partial > idle > none），原样给出。
+     */
     "crawlPhase": string;
+
+    /**
+     * PhaseLabel 是 CrawlPhase 的中文说法，前端直接显示，不要在 TS 里再抄一份映射。
+     */
+    "phaseLabel": string;
+
+    /**
+     * CrawlStates 逐个源原样带出 phase（多源可能处在不同阶段），供 D3 显示分源状态。
+     */
+    "crawlStates": CrawlStateItem[] | null;
+
+    /**
+     * LastCommitAt 只是库文件（含 -wal）最近一次写入时间，仅作展示，不参与 collecting。
+     */
     "lastCommitAt": string;
     "path": string;
     "resources": number;

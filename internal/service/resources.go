@@ -58,9 +58,6 @@ const (
 // resources_test.go 里开一个全新迁移库做等值断言：库一升级而这里没跟，测试当场失败。
 const indexSchemaVersion = 4
 
-// collectingWindow 是「库文件近 120 秒内有写入 → 视为正在采集」的窗口。
-const collectingWindow = 120 * time.Second
-
 // defaultQueryTimeout 是一次查询的总时限。只读短事务，超时说明库被卡住，
 // 报错比让 UI 转圈强。
 const defaultQueryTimeout = 10 * time.Second
@@ -897,9 +894,18 @@ type IndexStatus struct {
 	SchemaVersion int    `json:"schemaVersion"`
 	OK            bool   `json:"ok"`
 	ErrorCode     string `json:"errorCode"`
-	// Collecting 采集是否正在进行：crawl_state 里有 running，或库文件近 120 秒被写过。
-	Collecting    bool   `json:"collecting"`
-	CrawlPhase    string `json:"crawlPhase"`
+	// Collecting 采集是否正在进行。R-D2：只由 crawl_state.phase = 'running' 决定。
+	//
+	// 文件 mtime 不参与这个判定：真库里上一轮是撞 20 页上限停下的（phase=partial），
+	// 但库刚写完，若按 mtime 算就会在界面上一直说「正在采集」，等于骗人。
+	Collecting bool `json:"collecting"`
+	// CrawlPhase 是各源 phase 的聚合结果（running > error > partial > idle > none），原样给出。
+	CrawlPhase string `json:"crawlPhase"`
+	// PhaseLabel 是 CrawlPhase 的中文说法，前端直接显示，不要在 TS 里再抄一份映射。
+	PhaseLabel string `json:"phaseLabel"`
+	// CrawlStates 逐个源原样带出 phase（多源可能处在不同阶段），供 D3 显示分源状态。
+	CrawlStates []CrawlStateItem `json:"crawlStates"`
+	// LastCommitAt 只是库文件（含 -wal）最近一次写入时间，仅作展示，不参与 collecting。
 	LastCommitAt  string `json:"lastCommitAt"`
 	Path          string `json:"path"`
 	Resources     int64  `json:"resources"`
@@ -910,10 +916,47 @@ type IndexStatus struct {
 	PhotoInSeries int64  `json:"photoInSeries"`
 }
 
+// CrawlStateItem 是 crawl_state 的一行原样快照。
+type CrawlStateItem struct {
+	SourceID   string `json:"sourceId"`
+	Phase      string `json:"phase"`
+	PhaseLabel string `json:"phaseLabel"`
+	NextOffset int64  `json:"nextOffset"`
+	UpdatedAt  string `json:"updatedAt"`
+	Note       string `json:"note"`
+}
+
+// phaseLabel 把 crawl_state.phase 翻成中文。
+//
+// 取值以 internal/searchindex 的 Phase* 常量为主（idle/running/partial/error），
+// 同时兜住历史库里可能出现的别的写法（done / page_limit / msg_limit / permission / flood）。
+func phaseLabel(phase string) string {
+	switch phase {
+	case "running":
+		return "正在采集"
+	case "idle", "done":
+		return "已采集完成"
+	case "partial", "page_limit":
+		return "上次撞页数上限，可继续"
+	case "msg_limit":
+		return "上次撞条数上限，可继续"
+	case "permission":
+		return "权限不足"
+	case "flood":
+		return "触发限流，稍后重试"
+	case "error":
+		return "采集出错"
+	case "", "none":
+		return "尚未采集"
+	default:
+		return "状态未知（" + phase + "）"
+	}
+}
+
 // IndexStatus 返回索引库的可观测状态。
 //
-// collecting 的判定只用两个可验证的事实，不猜：crawl_state.phase = 'running'，
-// 或库文件（含 -wal）最近修改时间在 120 秒内。lastCommitAt 就是那个最新修改时间。
+// collecting 的唯一判据是 crawl_state 里存在 phase = 'running' 的源；文件 mtime 只用来
+// 算 lastCommitAt（给人看「上次写入是什么时候」），不参与 collecting。
 func (s *ResourcesService) IndexStatus() (IndexStatus, *ErrorPayload) {
 	st := IndexStatus{Path: s.IndexPath()}
 
@@ -931,24 +974,64 @@ func (s *ResourcesService) IndexStatus() (IndexStatus, *ErrorPayload) {
 		return st, ptr(classifyQueryErr(err))
 	}
 
-	var running, partial, total int64
-	if err := tx.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT COUNT(*) FROM crawl_state WHERE phase = 'running'),0),
-       COALESCE((SELECT COUNT(*) FROM crawl_state WHERE phase = 'partial'),0),
-       COALESCE((SELECT COUNT(*) FROM crawl_state),0)`).
-		Scan(&running, &partial, &total); err != nil {
+	rows, err := tx.QueryContext(ctx, `
+SELECT source_id, phase, next_offset, updated_at, COALESCE(note, '')
+  FROM crawl_state
+ ORDER BY source_id ASC`)
+	if err != nil {
 		return st, ptr(classifyQueryErr(err))
 	}
+	defer rows.Close()
+
+	st.CrawlStates = []CrawlStateItem{}
+	hasPartial, hasError := false, false
+	distinct := []string{}
+	for rows.Next() {
+		var cs CrawlStateItem
+		if err := rows.Scan(&cs.SourceID, &cs.Phase, &cs.NextOffset, &cs.UpdatedAt, &cs.Note); err != nil {
+			return st, ptr(Failuref(CodeIndexFailed, "读取采集状态失败："+err.Error()))
+		}
+		cs.PhaseLabel = phaseLabel(cs.Phase)
+		st.CrawlStates = append(st.CrawlStates, cs)
+		seen := false
+		for _, p := range distinct {
+			if p == cs.Phase {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			distinct = append(distinct, cs.Phase)
+		}
+		switch cs.Phase {
+		case "running":
+			st.Collecting = true
+		case "partial", "page_limit", "msg_limit":
+			hasPartial = true
+		case "error", "permission", "flood":
+			hasError = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return st, ptr(classifyQueryErr(err))
+	}
+
 	switch {
-	case running > 0:
+	case len(distinct) == 1:
+		// 所有源处在同一个 phase：原样带出，不做归一（done 就写 done，permission 就写 permission）。
+		st.CrawlPhase = distinct[0]
+	case st.Collecting:
 		st.CrawlPhase = "running"
-	case partial > 0:
+	case hasError:
+		st.CrawlPhase = "error"
+	case hasPartial:
 		st.CrawlPhase = "partial"
-	case total > 0:
+	case len(st.CrawlStates) > 0:
 		st.CrawlPhase = "idle"
 	default:
 		st.CrawlPhase = "none"
 	}
+	st.PhaseLabel = phaseLabel(st.CrawlPhase)
 
 	if err := tx.QueryRowContext(ctx, `
 SELECT (SELECT COUNT(*) FROM discovered_resources),
@@ -964,11 +1047,9 @@ SELECT (SELECT COUNT(*) FROM discovered_resources),
 		return st, ptr(classifyQueryErr(err))
 	}
 
-	mtime, hasMtime := s.latestWriteTime()
-	if hasMtime {
+	if mtime, ok := s.latestWriteTime(); ok {
 		st.LastCommitAt = mtime.UTC().Format(time.RFC3339)
 	}
-	st.Collecting = running > 0 || (hasMtime && time.Since(mtime) < collectingWindow)
 	st.OK = true
 	return st, nil
 }

@@ -494,12 +494,18 @@ func TestResourcesIndexStatus(t *testing.T) {
 	if st.CrawlPhase != "idle" {
 		t.Fatalf("crawlPhase 应为 idle，实际 %q", st.CrawlPhase)
 	}
-	// 刚写完的库：文件 mtime 在 120 秒内，按规则算「正在采集」。
-	if !st.Collecting {
-		t.Fatal("刚写过的库应判定为 collecting")
+	if st.PhaseLabel != "已采集完成" {
+		t.Fatalf("phaseLabel 应为「已采集完成」，实际 %q", st.PhaseLabel)
+	}
+	// R-D2：库刚写完（mtime 就在刚才）但 phase=idle，不是「正在采集」。
+	if st.Collecting {
+		t.Fatal("phase=idle 时不应判定为 collecting（mtime 不参与该判定）")
 	}
 	if st.LastCommitAt == "" {
 		t.Fatal("lastCommitAt 不应为空")
+	}
+	if len(st.CrawlStates) != 1 || st.CrawlStates[0].Phase != "idle" {
+		t.Fatalf("crawlStates 应原样带出 1 个 idle，实际 %+v", st.CrawlStates)
 	}
 
 	// 采集中的源：phase=running → collecting，即使文件 mtime 是很久以前。
@@ -516,7 +522,7 @@ func TestResourcesIndexStatus(t *testing.T) {
 		t.Fatalf("取状态失败: %+v", fail)
 	}
 	if st.Collecting {
-		t.Fatal("文件 mtime 超过 120 秒且没有 running 的源时不应判定为 collecting")
+		t.Fatal("phase=idle 且 mtime 超过 120 秒时不应判定为 collecting")
 	}
 
 	f.exec(t, `UPDATE crawl_state SET phase = 'running' WHERE source_id = 'src1'`)
@@ -524,9 +530,83 @@ func TestResourcesIndexStatus(t *testing.T) {
 	if fail != nil {
 		t.Fatalf("取状态失败: %+v", fail)
 	}
+	if !st.Collecting || st.CrawlPhase != "running" || st.PhaseLabel != "正在采集" {
+		t.Fatalf("phase=running 时应判定 collecting/running/正在采集，实际 collecting=%v phase=%q label=%q",
+			st.Collecting, st.CrawlPhase, st.PhaseLabel)
+	}
+}
+
+// TestResourcesCollectingOnlyWhenRunning 是 R-D2 的回归门禁。
+//
+// 真库（d1probe 副本）上一轮是撞 20 页上限停下的，phase=partial、库刚写完；
+// 若 collecting 还看 mtime，界面就会一直挂着「正在采集」。这里刻意把库写得
+// 非常新（刚建），只让 phase 决定结论。
+func TestResourcesCollectingOnlyWhenRunning(t *testing.T) {
+	f := newFixture(t)
+	svc := f.service(t)
+
+	cases := []struct {
+		phase     string
+		collect   bool
+		phaseOf   string
+		wantLabel string
+	}{
+		{"partial", false, "partial", "上次撞页数上限，可继续"},
+		{"done", false, "done", "已采集完成"},
+		{"idle", false, "idle", "已采集完成"},
+		{"msg_limit", false, "msg_limit", "上次撞条数上限，可继续"},
+		{"permission", false, "permission", "权限不足"},
+		{"error", false, "error", "采集出错"},
+		{"running", true, "running", "正在采集"},
+	}
+	for _, c := range cases {
+		f.exec(t, `UPDATE crawl_state SET phase = '`+c.phase+`' WHERE source_id = 'src1'`)
+		st, fail := svc.IndexStatus()
+		if fail != nil {
+			t.Fatalf("phase=%s 取状态失败: %+v", c.phase, fail)
+		}
+		if st.Collecting != c.collect {
+			t.Fatalf("phase=%s collecting=%v，期望 %v（mtime 不应参与判定）", c.phase, st.Collecting, c.collect)
+		}
+		if st.CrawlPhase != c.phaseOf {
+			t.Fatalf("phase=%s crawlPhase=%q，期望 %q", c.phase, st.CrawlPhase, c.phaseOf)
+		}
+		if st.PhaseLabel != c.wantLabel {
+			t.Fatalf("phase=%s phaseLabel=%q，期望 %q", c.phase, st.PhaseLabel, c.wantLabel)
+		}
+		if len(st.CrawlStates) != 1 || st.CrawlStates[0].Phase != c.phase {
+			t.Fatalf("phase=%s crawlStates 应原样带出该 phase，实际 %+v", c.phase, st.CrawlStates)
+		}
+	}
+
+	// 多源混跑：一个 running 就整体算「正在采集」，且逐源 phase 不被折叠掉。
+	f.exec(t, `INSERT INTO crawl_state (source_id, phase, next_offset, scanned, parsed, resources, started_at, updated_at, note)
+        VALUES ('src2', 'partial', 3898226, 10, 9, 5, ?, ?, '撞 20 页上限')`, testNow, testNow)
+	f.exec(t, `UPDATE crawl_state SET phase = 'partial' WHERE source_id = 'src1'`)
+	st, fail := svc.IndexStatus()
+	if fail != nil {
+		t.Fatalf("取状态失败: %+v", fail)
+	}
+	if st.Collecting {
+		t.Fatal("两个源都不是 running 时不应判定 collecting")
+	}
+	if st.CrawlPhase != "partial" || st.PhaseLabel != "上次撞页数上限，可继续" {
+		t.Fatalf("聚合应为 partial/可继续，实际 %q/%q", st.CrawlPhase, st.PhaseLabel)
+	}
+	if len(st.CrawlStates) != 2 {
+		t.Fatalf("crawlStates 应带出 2 个源，实际 %+v", st.CrawlStates)
+	}
+	if st.CrawlStates[1].NextOffset != 3898226 || st.CrawlStates[1].Note != "撞 20 页上限" {
+		t.Fatalf("crawlStates 应保留 nextOffset/note，实际 %+v", st.CrawlStates[1])
+	}
+
+	f.exec(t, `UPDATE crawl_state SET phase = 'running' WHERE source_id = 'src2'`)
+	st, fail = svc.IndexStatus()
+	if fail != nil {
+		t.Fatalf("取状态失败: %+v", fail)
+	}
 	if !st.Collecting || st.CrawlPhase != "running" {
-		t.Fatalf("phase=running 时应判定 collecting/running，实际 collecting=%v phase=%q",
-			st.Collecting, st.CrawlPhase)
+		t.Fatalf("有一个源 running 就应 collecting，实际 collecting=%v phase=%q", st.Collecting, st.CrawlPhase)
 	}
 }
 

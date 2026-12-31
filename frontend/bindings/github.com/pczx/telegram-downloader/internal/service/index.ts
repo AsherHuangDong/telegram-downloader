@@ -43,6 +43,7 @@ export type {
     BatchPreview,
     BatchResult,
     CleanResult,
+    CrawlStateItem,
     DownloadPayload,
     ErrorPayload,
     ExportResult,
