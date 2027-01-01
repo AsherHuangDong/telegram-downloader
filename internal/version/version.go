@@ -11,4 +11,8 @@ package version
 // 0.3.1 是 CLI 契约收口版，对外行为只加不改：旧模式搜索支持游标翻页（`-pages`/`-cursor`，
 // 正文多 `pages`/`nextCursor`，到底给空串），翻页内核抽出后可单测，
 // `schemacheck -check-contract` 把 flag 与 JSON 字段钉成基线（发版门禁跑它）。
-const Version = "0.3.1"
+//
+// 0.3.2 是体验补齐版：CLI flag、对外 JSON 字段、库结构（schema v4）一字未动。
+// 资源列表行补大小/缺集/来源频道，剧集详情给缺集条；退避计数改按「客户端可达时长」——
+// 断网、DNS 失败、dial 被拒记为 last_error_kind=offline，不推进 retry_count/next_retry_at。
+const Version = "0.3.2"

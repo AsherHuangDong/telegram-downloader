@@ -2,9 +2,9 @@
 
 本文件记对外可见的变化。版本号只在 `internal/version/version.go` 维护一处，与 git tag 对齐。
 
-## 未发布（v0.3.1 之后的体验项，升版号待董事长拍板）
+## v0.3.2 — 2027-01-02
 
-不改 CLI、不改 JSON 字段、不带新 flag 时行为与 v0.3.1 一致；只补界面信息与失败计数口径。
+体验补齐版：**CLI flag、对外 JSON 字段、库结构（schema v4）一字未动**，不带新参数时行为与 v0.3.1 一致；只补界面信息与失败计数口径。
 
 - 资源列表行补齐三件事（P1）：`totalSize`（不含图片的字节合计）、`missingCount`/`missingSummary`（缺集）、
   `sourceCount`/`sourceChannels`（来源频道，最多预览 3 个，按资源条数排序）。前端多了一个「缺 N 集」角标
