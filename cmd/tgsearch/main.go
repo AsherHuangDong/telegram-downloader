@@ -167,6 +167,15 @@ func (m *readMeta) fail(code string, err error) error {
 	return &statusError{code: code, err: err}
 }
 
+// softCode 标一个「可用但非直连」的态，但不终止进程（快照兜底走这条）。
+//
+// 正文深校验的口径是：非成功态的 errorCode 必须与 status 同值（见 internal/evidence/body.go），
+// 所以这里两个字段一起写；只写 status 会让 schemacheck -snapshot 当场 rc=1。
+func (m *readMeta) softCode(code string) {
+	m.Status = code
+	m.ErrorCode = &code
+}
+
 func (m *readMeta) warn(msg string) {
 	m.Warnings = append(m.Warnings, msg)
 }
@@ -408,7 +417,8 @@ func openKV(path string) (*store.KV, func(), readMeta, error) {
 			fmt.Errorf("会话库被占用且拿不到快照: %w", serr))
 	}
 	meta.SnapshotCreatedAt = createdAt
-	meta.Status = statusPartial
+	// 快照兜底是「可用但非直连」：status 与 errorCode 必须同值，别只写 status。
+	meta.softCode(statusPartial)
 	meta.warn("会话库被其它进程占用，本次结果来自只读快照")
 	return kv, clean, meta, nil
 }

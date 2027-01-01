@@ -3,7 +3,7 @@
 // 用途：只读接口的 ping/描述文件、关于信息、README 与 Release 对齐同一个数字。
 package version
 
-// Version 是当前发布版本，与 git tag（v0.3.1）保持一致。
+// Version 是当前发布版本，与 git tag（v0.3.3）保持一致。
 //
 // 0.3.0 起带「资源发现」页与 search_index.db（schema v4）：采集落库的剧集/图片/线索
 // 可以在客户端里直接看、行内播、一键入队未下载的集；旧版二进制打开 v4 库会被明确拒绝。
@@ -15,4 +15,8 @@ package version
 // 0.3.2 是体验补齐版：CLI flag、对外 JSON 字段、库结构（schema v4）一字未动。
 // 资源列表行补大小/缺集/来源频道，剧集详情给缺集条；退避计数改按「客户端可达时长」——
 // 断网、DNS 失败、dial 被拒记为 last_error_kind=offline，不推进 retry_count/next_retry_at。
-const Version = "0.3.2"
+//
+// 0.3.3 只修一处取值：快照兜底（PARTIAL_SUCCESS）时 meta.errorCode 由 null 改为同值字符串
+// "PARTIAL_SUCCESS"，与「非成功态 errorCode 必须与 status 同值」的既有口径对齐；
+// 其余状态、其余字段、库结构均未动。
+const Version = "0.3.3"

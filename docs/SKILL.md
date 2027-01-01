@@ -21,7 +21,7 @@ Windows 桌面客户端，给 `tdl` 补一个微信式的单窗口界面：登�
 | Node | `C:\Program Files\nodejs` | 任意 **Node 20+**，PATH 里能 `npx` 即可 |
 | 数据目录 | `%APPDATA%\TelegramDownloader` | 环境变量 `TD_GUI_DATA_DIR`（`session\kv.db` bbolt、`history.db` SQLite、`localapi.json`、`localapi.log`） |
 | 下载目录 | `%USERPROFILE%\Downloads\Telegram Desktop` | 设置页「下载目录」，或 `TD_GUI_DOWNLOAD_DIR` |
-| 成品 | `$REPO\bin\telegram-downloader.exe` | `wails3 task build` / `scripts\build.ps1` 产出；版本号只在 `internal/version/version.go` 维护，与 git tag / Release 对齐（当前 `v0.3.2`；`-check-contract` 契约门禁自 0.3.1 起） |
+| 成品 | `$REPO\bin\telegram-downloader.exe` | `wails3 task build` / `scripts\build.ps1` 产出；版本号只在 `internal/version/version.go` 维护，与 git tag / Release 对齐（当前 `v0.3.3`；`-check-contract` 契约门禁自 0.3.1 起） |
 | 对照工具（可选） | `C:\tdl\tdl.exe`（tdl v0.20.4） | 任意 tdl 二进制；没有就不做速度对照，不影响主流程 |
 
 对外文档是 `README.md`（三种跑法）。`.ps1` 必须存成 **UTF-8 with BOM**，否则 PowerShell 5.1 按 GBK 读会把中文写坏。

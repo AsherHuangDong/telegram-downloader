@@ -2,6 +2,18 @@
 
 本文件记对外可见的变化。版本号只在 `internal/version/version.go` 维护一处，与 git tag 对齐。
 
+## v0.3.3 — 2027-01-02
+
+取值修正版：**只动一个字段的取值**，flag、其余 JSON 字段、库结构（schema v4）一字未动。
+
+- 快照兜底（`meta.status=PARTIAL_SUCCESS`）时 `meta.errorCode` 由 `null` 改为同值字符串 `"PARTIAL_SUCCESS"`。
+  这是既有口径（`docs/SKILL.md`、`internal/evidence/body.go` 早就写着「非成功态 errorCode 与 status 同值」）
+  在代码里漏写，导致自己的门禁 `schemacheck -snapshot` 判 rc=1。修后门禁转绿。
+- 新增测试 `cmd/tgsearch/snapshot_schemacheck_test.go`：占住会话库 → 走生产路径落 `-out` 证据包装 →
+  真跑 `schemacheck -snapshot`，要求 rc=0；退回旧写法时该测试 rc=1（已实测）。
+- 下游影响：只把 `null` 变成字符串，其余状态与非快照路径无变化；对「按 `errorCode==null` 判成功态」的读者
+  可能敏感，已按红线登记（`docs/contracts/2027-01-02-meta-errorCode.md`）并知会追更管家确认。
+
 ## v0.3.2 — 2027-01-02
 
 体验补齐版：**CLI flag、对外 JSON 字段、库结构（schema v4）一字未动**，不带新参数时行为与 v0.3.1 一致；只补界面信息与失败计数口径。
