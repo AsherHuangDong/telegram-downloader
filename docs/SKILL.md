@@ -21,7 +21,7 @@ Windows 桌面客户端，给 `tdl` 补一个微信式的单窗口界面：登�
 | Node | `C:\Program Files\nodejs` | 任意 **Node 20+**，PATH 里能 `npx` 即可 |
 | 数据目录 | `%APPDATA%\TelegramDownloader` | 环境变量 `TD_GUI_DATA_DIR`（`session\kv.db` bbolt、`history.db` SQLite、`localapi.json`、`localapi.log`） |
 | 下载目录 | `%USERPROFILE%\Downloads\Telegram Desktop` | 设置页「下载目录」，或 `TD_GUI_DOWNLOAD_DIR` |
-| 成品 | `$REPO\bin\telegram-downloader.exe` | `wails3 task build` / `scripts\build.ps1` 产出；版本号只在 `internal/version/version.go` 维护，与 git tag / Release 对齐（当前 `v0.2.4`，Phase67；v0.3.0 为目标版本，尚未打号） |
+| 成品 | `$REPO\bin\telegram-downloader.exe` | `wails3 task build` / `scripts\build.ps1` 产出；版本号只在 `internal/version/version.go` 维护，与 git tag / Release 对齐（当前 `v0.3.1`；`-check-contract` 契约门禁自 0.3.1 起） |
 | 对照工具（可选） | `C:\tdl\tdl.exe`（tdl v0.20.4） | 任意 tdl 二进制；没有就不做速度对照，不影响主流程 |
 
 对外文档是 `README.md`（三种跑法）。`.ps1` 必须存成 **UTF-8 with BOM**，否则 PowerShell 5.1 按 GBK 读会把中文写坏。
@@ -266,6 +266,26 @@ bin\tgsearch.exe -global -q "双生" -kind media -limit 100 -cursor '1798314621|
 排他注意：真实 `kv.db` 常被 `tgsearch.exe`（追更脚本）独占并写入。要证明「exe 没写真实数据目录」，
 先把 `TD_GUI_DATA_DIR` 指到副本再量 before/after；要查当前持有者，用重启管理器
 （`RmGetList`）而不是猜——本项目实测返回 `29884 | tgsearch.exe`。
+
+## 对外契约门禁（v0.3.1，2027-01-01）
+
+tgsearch 的 flag 与输出 JSON 是追更管家（TM-03）的唯一接口，「旧字段一个字不动」以前只写在文档里。
+现在把它做成可执行门禁：`go run ./cmd/schemacheck -check-contract`。
+
+- **契约从源码抽，不跑二进制**：`internal/contract` 用 go/ast 读 `cmd/tgsearch/*.go`，抓三样——
+  `flag.Xxx("name", …)` 注册的 flag 名（11 个旧 flag + 资源模式新增，当前 26 个）、带 `json` tag 的结构体字段
+  （`outHit`/`outMedia`/`readMeta`/`searchOut`/`crawlOut`… 当前 15 个）、搜索正文 `map[string]any` 的键集
+  （按函数名 `searchPayload` 定位，当前 11 个）。抽取只读、不触网，所以能进 CI 与门禁。
+- **基线入库**：`internal/contract/baseline.json`。`-print-contract` 打印当前快照、`-write-contract` 重写基线、
+  `-check-contract` 比对（差异逐条打印，rc=1）。
+- **改契约的正确姿势**：改代码 → `-write-contract` → **同一次 commit** 带上 `baseline.json` 与契约登记稿
+  （`docs/contracts/`）→ 跑门禁。只改代码不更新基线，门禁红；只改基线不改登记稿，人这边过不去。
+- **`searchPayload` 这个函数名是门禁的锚**：`cmd/tgsearch/main.go` 里单条搜索的正文 map 必须留在这个函数里，
+  改名或把 map 拆散会让抽取器报「没抽到正文键集」，门禁直接失败——这是故意的。
+- **发版门禁脚本**：`scripts\release-check.ps1`（版本四处一致：`internal/version/version.go` /
+  `README.md` 当前版本行 / `CHANGELOG.md` 最新一节 / 本文件的成品行；再跑 build + vet + test +
+  `-check-docs` + `-check-contract`），`scripts\build.ps1 -Gate` 会在构建前调它，不过就不构建。
+  负向实证：把基线里 `cursor` 与 `nextCursor` 删掉再跑，rc=1 且逐条报「flag 新增 / 正文新增键」；恢复即 rc=0。
 
 ## v0.3.0 双来源资源发现（Phase A 勘查 / Phase B 数据层，2026-12-31）
 

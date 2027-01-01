@@ -13,8 +13,11 @@
 //	go run ./cmd/schemacheck -snapshot <快照路径> -schema docs/evidence-schema.md
 //	go run ./cmd/schemacheck -check-docs     # 只校验文档与代码定义一致
 //	go run ./cmd/schemacheck -print-tables   # 打印应由代码生成的文档表格
+//	go run ./cmd/schemacheck -check-contract # 校验 tgsearch 对外契约（flag / JSON 字段）与基线一致
+//	go run ./cmd/schemacheck -print-contract # 打印当前契约快照（JSON）
+//	go run ./cmd/schemacheck -write-contract # 契约有意变更时重写基线（显式动作）
 //
-// 程序只读快照与文档，不写任何文件。
+// 程序只读快照、文档与源码；唯一会写文件的是显式的 -write-contract。
 package main
 
 import (
@@ -27,6 +30,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/pczx/telegram-downloader/internal/contract"
 	"github.com/pczx/telegram-downloader/internal/evidence"
 )
 
@@ -42,10 +46,18 @@ func main() {
 	schemaPath := flag.String("schema", "", "evidence-schema.md 路径（默认按仓库根定位）")
 	checkDocs := flag.Bool("check-docs", false, "只校验文档表格与代码里的定义一致")
 	printTables := flag.Bool("print-tables", false, "打印应由代码生成的文档表格")
+	checkContract := flag.Bool("check-contract", false, "校验 tgsearch 对外契约（flag / JSON 字段）与 internal/contract/baseline.json 一致")
+	printContract := flag.Bool("print-contract", false, "打印当前 tgsearch 契约快照（JSON）")
+	writeContract := flag.Bool("write-contract", false, "把当前契约写成基线（契约有意变更时显式执行）")
 	flag.Parse()
 
 	if *printTables {
 		fmt.Print(renderTables())
+		return
+	}
+
+	if *checkContract || *printContract || *writeContract {
+		runContract(*printContract, *writeContract)
 		return
 	}
 
@@ -224,6 +236,64 @@ func splitCells(line string) []string {
 		out = append(out, strings.TrimSpace(p))
 	}
 	return out
+}
+
+// runContract 处理契约动作：打印 / 重写基线 / 比对（默认）。
+//
+// 比对基线放在仓库里（internal/contract/baseline.json），契约有意变更时用
+// -write-contract 显式重写并同 commit 提交——这样「字段变了」一定留痕。
+func runContract(printOnly, write bool) {
+	root, err := repoRoot()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error: 定位仓库根目录失败:", err)
+		os.Exit(2)
+	}
+	cur, err := contract.Build(root)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error: 抽取 tgsearch 契约失败:", err)
+		os.Exit(2)
+	}
+	basePath := filepath.Join(root, filepath.FromSlash(contract.BaselineRelPath))
+
+	if printOnly {
+		raw, err := contract.Marshal(cur)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error: 序列化契约失败:", err)
+			os.Exit(2)
+		}
+		fmt.Print(string(raw))
+		return
+	}
+	if write {
+		raw, err := contract.Marshal(cur)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error: 序列化契约失败:", err)
+			os.Exit(2)
+		}
+		if err := os.WriteFile(basePath, raw, 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, "error: 写契约基线失败:", err)
+			os.Exit(2)
+		}
+		fmt.Printf("schemacheck: 已重写契约基线 %s（flag %d 个、结构体 %d 个、正文键 %d 个）\n",
+			contract.BaselineRelPath, len(cur.Flags), len(cur.Structs), len(cur.Payload[contract.PayloadFunc]))
+		return
+	}
+
+	base, err := contract.Load(basePath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error: 读契约基线失败（不存在就先跑 -write-contract）:", err)
+		os.Exit(2)
+	}
+	if problems := contract.Diff(base, cur); len(problems) > 0 {
+		fmt.Printf("schemacheck: 契约与基线不一致 %d 处\n", len(problems))
+		for _, p := range problems {
+			fmt.Println("  " + p)
+		}
+		fmt.Println("提示: 契约有意变更时用 `go run ./cmd/schemacheck -write-contract` 重写基线，并在契约登记稿里说明")
+		os.Exit(1)
+	}
+	fmt.Printf("schemacheck: 契约一致（flag %d 个、结构体 %d 个、正文键 %d 个，基线 %s）\n",
+		len(cur.Flags), len(cur.Structs), len(cur.Payload[contract.PayloadFunc]), contract.BaselineRelPath)
 }
 
 // repoRoot 从当前目录向上找包含 go.mod 的目录。

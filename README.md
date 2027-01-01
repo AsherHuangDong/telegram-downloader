@@ -4,7 +4,7 @@
 
 技术栈是 [Wails v3](https://v3.wails.io/) + React/TypeScript + Go，下载内核用 [`github.com/iyear/tdl/core`](https://github.com/iyear/tdl)，定位是「给 tdl 补一个微信式的单窗口界面，并且能被脚本调用」。
 
-当前版本：**v0.3.0**（见 [Releases](https://github.com/AsherHuangDong/telegram-downloader/releases)）。
+当前版本：**v0.3.1**（见 [Releases](https://github.com/AsherHuangDong/telegram-downloader/releases)）。
 
 ## 能做什么
 
@@ -67,6 +67,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1 -Run
 ```
 
 这个脚本会：定位 Go → 检查 Node → 缺 `wails3` 就按 v3.1.0 自动安装 → `wails3 task build`（自动 `npm install`、生成绑定与图标、编 exe）→ 打印产物体积与 SHA-256，并写出 `bin\telegram-downloader.exe.sha256`。加 `-Run` 构建完直接起窗。
+
+**发版前先过门禁**（版本号四处一致 + `go build/vet/test` + 文档表格 + tgsearch 契约基线）：
+
+```powershell
+pwsh -File scripts\release-check.ps1        # 任一项不过即非 0 退出
+powershell -File scripts\build.ps1 -Gate    # 门禁通过才构建
+```
+
+契约有意变更时（加 flag、加/改 JSON 字段），用 `go run ./cmd/schemacheck -write-contract` 重写
+`internal/contract/baseline.json`，并与契约登记稿（`docs/contracts/`）同一次提交，否则门禁会红。
 
 不想用脚本，等价的手工命令：
 
@@ -153,7 +163,7 @@ Vite 开发服务器在 `http://localhost:9245`，改前端即时生效；改 Go
 
 `-chat` 接受 `t.me/xxx`、`https://t.me/xxx`、`@name` 或数字 ID（PowerShell 里 `@name` 容易被吃成参数，建议用 `t.me/xxx`）。`-chat` 可以留空，或直接给 `-global`：这时走 `messages.searchGlobal`，在全部会话里搜，`hits[]` 的每一条都带 `chatId / chatTitle / chatUsername / chatKind`（顶层 `chatId=0`、`chatTitle=全部会话`），调用方据此决定从哪个会话下载。`-kind` 取 `all / media / photo / document`（实测全局搜索配 `document` 服务器不给结果，跨会话搜请用默认 `all` 或 `media`）。结果 JSON 的字段固定为 `chatId / chatTitle / query / kind / total / scanned / hasMore / pages / nextCursor / hits[]`（`pages`、`nextCursor` 是 2026-12-31 新增，旧字段不变），`hits[].album[]` 带相册里每个文件的 `id / kind / file / ext / size / duration / width / height / text`。
 
-### 资源索引子命令：`-mode resources`（v0.3.0 阶段功能）
+### 资源索引子命令：`-mode resources`（自 v0.3.0 起）
 
 `-mode resources` 在本地建一份**资源索引库**（数据目录下的 `search_index.db`）：把频道消息喂进 SQLite，按内容身份（`doc:<documentID>`）跨源去重成资源，把文本清单抽成线索，并把每个来源的访问结论写回库里。它不碰交互式搜索的参数，只在索引库上工作。
 
@@ -289,12 +299,12 @@ internal/download    下载管理器：任务、并发、断点、命名、历�
 internal/telegram    tdl client 封装：登录、拉会话/消息、搜索、取媒体
 internal/localapi    进程内只读查询接口（给 tgsearch 直连）
 internal/store       SQLite（历史/断点/索引）与 bbolt（session + 设置）
-cmd/tgsearch         命令行搜索工具（给追更脚本）
+cmd/tgsearch         命令行搜索工具（给追更脚本）；对外契约由 internal/contract + schemacheck -check-contract 钉住
 frontend/            React + TypeScript 界面
 docs/                每个 Phase 的改动说明与真机验证记录
 docs/SKILL.md        给 Agent 用的技能文档（怎么用它、怎么改它、护栏、tgsearch 参数）
 docs/skill/          SKILL.md 的深读材料（架构、踩坑清单、构建与验证配方）
-scripts/             build.ps1 / dev.ps1
+scripts/             build.ps1 / dev.ps1 / release-check.ps1（发版门禁）
 ```
 
 > 用 Agent（豆包/Claude 等）来操作或改造这个项目时，把 [docs/SKILL.md](docs/SKILL.md) 交给它即可：里面的路径都是「默认值 + 可覆盖」，换机器只改路径不改流程。
@@ -317,5 +327,5 @@ wails3 task build                                          # 打包 exe
 
 ## 版本与许可
 
-- 版本：`v0.3.0`（`internal/version/version.go` 与 git tag 同步维护）。
+- 版本：`v0.3.1`（`internal/version/version.go` 与 git tag 同步维护）。
 - 许可：[AGPL-3.0](LICENSE)。第三方组件与许可见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

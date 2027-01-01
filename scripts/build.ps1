@@ -17,6 +17,10 @@
 .PARAMETER Check
     只做环境自检并打印版本，不构建。
 
+.PARAMETER Gate
+    构建前先跑发版门禁 `scripts\release-check.ps1`（版本一致 + build/vet/test + 文档表格 + 契约基线），
+    任何一项不过就不构建。发版必带，日常调试可不带。
+
 .PARAMETER Run
     构建完直接启动 exe。
 
@@ -32,6 +36,7 @@
 [CmdletBinding()]
 param(
     [switch]$Check,
+    [switch]$Gate,
     [switch]$Run,
     [string]$GoRoot = ""
 )
@@ -114,6 +119,15 @@ if ($Check) {
     Write-Host ''
     Write-Host '自检结束（-Check 模式，未构建）。' -ForegroundColor Cyan
     return
+}
+
+if ($Gate) {
+    Write-Step '发版门禁（release-check.ps1）'
+    & (Join-Path $PSScriptRoot 'release-check.ps1') -GoRoot $foundRoot
+    if ($LASTEXITCODE -ne 0) {
+        throw " 发版门禁没通过（rc=$LASTEXITCODE），不构建。"
+    }
+    Write-Ok '门禁通过'
 }
 
 # --- 4. 构建 ---------------------------------------------------------------

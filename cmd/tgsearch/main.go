@@ -587,7 +587,28 @@ func run(chatRef, query, kind, cursor string, pages, limit, seconds int, outPath
 	}
 	judgeStale(&meta, staleAfterSeconds)
 
-	payload := map[string]any{
+	body, err := json.MarshalIndent(searchPayload(chatID, chatTitle, query, kind, res, meta), "", "  ")
+	if err != nil {
+		return meta.fail(statusValidation, fmt.Errorf("序列化结果失败: %w", err))
+	}
+	if outPath == "" {
+		fmt.Println(string(body))
+		return nil
+	}
+	if err := writeResult(body, outPath, meta); err != nil {
+		return meta.fail(statusUnknown, fmt.Errorf("写结果失败: %w", err))
+	}
+	fmt.Printf("[tgsearch] %s | 命中 %d 条（%d 页）| %s | -> %s\n", chatTitle, len(res.hits), res.pages, meta.Status, outPath)
+	return nil
+}
+
+// searchPayload 组装单条搜索的输出正文。
+//
+// 这个 map 的键集**是对下游（追更管家）的契约**：只能加键、键名不许改、不许删。
+// `go run ./cmd/schemacheck -check-contract` 会按函数名定位这里的键集并与基线比对，
+// 改了键名门禁当场 rc=1 —— 别把这段的 map 拆散或改函数名。
+func searchPayload(chatID int64, chatTitle, query, kind string, res pagedSearch, meta readMeta) map[string]any {
+	return map[string]any{
 		"chatId":    chatID,
 		"chatTitle": chatTitle,
 		"query":     query,
@@ -602,19 +623,6 @@ func run(chatRef, query, kind, cursor string, pages, limit, seconds int, outPath
 		"hits":       res.hits,
 		"meta":       meta,
 	}
-	body, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		return meta.fail(statusValidation, fmt.Errorf("序列化结果失败: %w", err))
-	}
-	if outPath == "" {
-		fmt.Println(string(body))
-		return nil
-	}
-	if err := writeResult(body, outPath, meta); err != nil {
-		return meta.fail(statusUnknown, fmt.Errorf("写结果失败: %w", err))
-	}
-	fmt.Printf("[tgsearch] %s | 命中 %d 条（%d 页）| %s | -> %s\n", chatTitle, len(res.hits), res.pages, meta.Status, outPath)
-	return nil
 }
 
 // runBatch 一次打开会话库，进程内并发跑多条搜索（jobs 路）。

@@ -1,0 +1,185 @@
+{
+  "flags": [
+    "action",
+    "all",
+    "batch",
+    "chat",
+    "confirm",
+    "cursor",
+    "db",
+    "direct",
+    "global",
+    "jobs",
+    "kind",
+    "limit",
+    "max-chats",
+    "mode",
+    "note",
+    "out",
+    "pages",
+    "per-channel",
+    "q",
+    "query",
+    "ref",
+    "scope",
+    "session-dir",
+    "source",
+    "stale-after",
+    "timeout"
+  ],
+  "structs": {
+    "batchReq": [
+      "chat",
+      "kind",
+      "limit",
+      "q"
+    ],
+    "batchResult": [
+      "chat",
+      "error",
+      "ok",
+      "page",
+      "query"
+    ],
+    "crawlOut": [
+      "accessStatus",
+      "error",
+      "hints",
+      "inserted",
+      "lastErrorKind",
+      "messages",
+      "nextOffset",
+      "pages",
+      "resources",
+      "sourceId",
+      "stopped",
+      "updated"
+    ],
+    "migrationOut": [
+      "backfill",
+      "backup"
+    ],
+    "outHit": [
+      "album",
+      "chatId",
+      "chatKind",
+      "chatTitle",
+      "chatUsername",
+      "date",
+      "groupedId",
+      "id",
+      "text"
+    ],
+    "outMedia": [
+      "duration",
+      "ext",
+      "file",
+      "height",
+      "id",
+      "kind",
+      "size",
+      "text",
+      "width"
+    ],
+    "probeOut": [
+      "accessStatus",
+      "chatId",
+      "error",
+      "lastErrorKind",
+      "messages",
+      "peerKind",
+      "sourceId",
+      "title"
+    ],
+    "readMeta": [
+      "dataAgeSeconds",
+      "databaseLocked",
+      "errorCode",
+      "readAt",
+      "readMode",
+      "snapshotCreatedAt",
+      "sourceDbMtime",
+      "status",
+      "warnings"
+    ],
+    "searchChannelOut": [
+      "chatId",
+      "error",
+      "hasMore",
+      "inserted",
+      "kind",
+      "pages",
+      "resources",
+      "scanned",
+      "sourceId",
+      "title",
+      "updated",
+      "username"
+    ],
+    "searchOut": [
+      "channels",
+      "elapsedMs",
+      "hasMore",
+      "hints",
+      "nextCursor",
+      "pages",
+      "query",
+      "resources",
+      "scanned",
+      "scope"
+    ],
+    "searchReq": [
+      "chat",
+      "kind",
+      "limit",
+      "q"
+    ],
+    "sessionKVOut": [
+      "locked",
+      "path",
+      "reason",
+      "sha256Prefix16",
+      "size",
+      "skipped"
+    ],
+    "sourceOut": [
+      "accessStatus",
+      "enabled",
+      "id",
+      "kind",
+      "lastErrorKind",
+      "nextRetryAt",
+      "ref",
+      "retryCount",
+      "title"
+    ],
+    "statsOut": [
+      "dbPath",
+      "migration",
+      "schemaVersion",
+      "series",
+      "sessionKv",
+      "tables",
+      "unknownText"
+    ],
+    "unknownTextOut": [
+      "recent7d",
+      "total"
+    ]
+  },
+  "payload": {
+    "searchPayload": [
+      "chatId",
+      "chatTitle",
+      "hasMore",
+      "hits",
+      "kind",
+      "meta",
+      "nextCursor",
+      "pages",
+      "query",
+      "scanned",
+      "total"
+    ]
+  }
+}
