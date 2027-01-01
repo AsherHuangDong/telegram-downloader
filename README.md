@@ -4,7 +4,7 @@
 
 技术栈是 [Wails v3](https://v3.wails.io/) + React/TypeScript + Go，下载内核用 [`github.com/iyear/tdl/core`](https://github.com/iyear/tdl)，定位是「给 tdl 补一个微信式的单窗口界面，并且能被脚本调用」。
 
-当前版本：**v0.3.3**（见 [Releases](https://github.com/AsherHuangDong/telegram-downloader/releases)）。
+当前版本：**v0.3.4**（见 [Releases](https://github.com/AsherHuangDong/telegram-downloader/releases)）。
 
 ## 能做什么
 
@@ -327,5 +327,5 @@ wails3 task build                                          # 打包 exe
 
 ## 版本与许可
 
-- 版本：`v0.3.3`（`internal/version/version.go` 与 git tag 同步维护）。
+- 版本：`v0.3.4`（`internal/version/version.go` 与 git tag 同步维护）。
 - 许可：[AGPL-3.0](LICENSE)。第三方组件与许可见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

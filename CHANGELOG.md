@@ -2,6 +2,25 @@
 
 本文件记对外可见的变化。版本号只在 `internal/version/version.go` 维护一处，与 git tag 对齐。
 
+## v0.3.4 — 2027-01-02
+
+断点修复版：**只动下载收尾与进度基线**，CLI flag、对外 JSON 字段、库结构（schema v4）一字未动。
+
+- 修「暂停 → 继续」丢进度、从零重下：暂停时取消上下文，分片层看到的是 `context.Canceled`，
+  `OnDone` 把文件状态记成 `canceled`，收尾的 `keepOrDropPartial` 便按「用户主动取消」删掉了
+  半截 `.tmp` 和断点记录。任务卡上层被 `isPausing` 纠正成「已暂停」，看上去正常，其实断点已经没了，
+  点继续只能整文件重下。现在收尾时把「本轮是暂停、文件层报 canceled」归一成 `paused`，
+  保留 `.tmp` 与断点记录（字节按连续进度向下对齐到分片边界）。
+- 修「点继续瞬间进度掉到 0%」：切换「下载中」时行字节基线一律清 0，整组进度只累加未重置的行。
+  现在重置时带上该行暂停时的字节（`prepareRunRowsLocked` 的 seed），扫完断点后再用 SQLite 里的
+  真实断点字节校准一次（`applyResumeBaselineLocked`）；扫不到断点的条目才归零，不拿旧数字假装还在。
+- 取消的语义不变：点「取消」仍然删 `.tmp` + 删断点，「继续未完成」从 0 开始（有测试钉住）。
+- 新增回归 `internal/download/manager_resume_test.go`：真跑 `Start → 下到 6 片 → Pause → ResumeTask
+  → 完成`，断言续传首个分片偏移等于断点字节、继续后最小进度不低于暂停时看到的字节、最终文件
+  与源数据逐字节一致；另一条 `TestCancelThenResumeStartsFromZero` 断言取消后重下从 0 开始。
+  退回旧代码时第一条测试失败（已实测：断点记录被删、首个分片偏移 0）。
+- 下游影响：无。tgsearch 的 flag / JSON 字段 / 状态码 / 库结构均未改，契约基线未动。
+
 ## v0.3.3 — 2027-01-02
 
 取值修正版：**只动一个字段的取值**，flag、其余 JSON 字段、库结构（schema v4）一字未动。

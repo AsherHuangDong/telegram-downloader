@@ -1898,6 +1898,12 @@ func (m *Manager) finalize(taskID string, seq int, elems []*Elem, states []FileP
 				state.Error = "下载未能完成"
 			}
 		}
+		// 暂停 ≠ 取消：分片下载层看到的是 context.Canceled，OnDone 会把文件状态记成
+		// canceled；但用户点的是「暂停」，断点和半截 .tmp 必须留住，否则点「继续」
+		// 时断点已被当垃圾删掉，只能从 0 重下。这一行以前缺失，所以暂停→继续会丢进度。
+		if state.Status == StatusCanceled && (fallbackStatus == StatusPaused || m.isPausing(taskID)) {
+			state.Status = StatusPaused
+		}
 		if state.Status == StatusCanceled || state.Status == StatusPaused {
 			// 取消 / 暂停都是用户主动行为，不是错误；界面按状态展示即可。
 			state.Error = ""
@@ -2039,7 +2045,10 @@ func recount(task *Task) {
 // 这一步必须在推快照之前同步做：以前它留在 goroutine 里，还要先等上一轮退出（最长 5 秒），
 // 界面先收到「下载中 + 上一轮的失败行」，中间那段就是「失败 1 与下载中并存」、
 // 计数和进度条各说各话。
-func (m *Manager) prepareRunRowsLocked(taskID string, task *Task, items []ItemSpec) {
+//
+// seed 是本轮重置时已知的续传字节（按「会话:消息」索引）。暂停→继续时这里必须带上
+// 断点字节：以前一律清 0，界面在点「继续」的瞬间就掉到 0%，用户看到的就是「进度没了」。
+func (m *Manager) prepareRunRowsLocked(taskID string, task *Task, items []ItemSpec, seed map[string]int64) {
 	wanted := make(map[string]bool, len(items))
 	for _, item := range items {
 		wanted[progressKey(item.ChatID, item.MessageID)] = true
@@ -2049,16 +2058,17 @@ func (m *Manager) prepareRunRowsLocked(taskID string, task *Task, items []ItemSp
 	sum := int64(0)
 	for i := range task.Files {
 		f := &task.Files[i]
-		if wanted[progressKey(f.ChatID, f.MessageID)] {
+		key := progressKey(f.ChatID, f.MessageID)
+		if wanted[key] {
 			f.Status = StatusPending
-			f.Downloaded = 0
+			f.Downloaded = seed[key]
 			f.Speed = 0
 			f.ETA = 0
 			f.Error = ""
 			f.Code = ""
 			f.Note = ""
 		}
-		bytes[progressKey(f.ChatID, f.MessageID)] = f.Downloaded
+		bytes[key] = f.Downloaded
 		sum += f.Downloaded
 	}
 	// 组里已经完成的文件仍留在行里（它们本来就是这一组的一部分），
@@ -2076,6 +2086,31 @@ func (m *Manager) prepareRunRowsLocked(taskID string, task *Task, items []ItemSp
 	m.snapshotDownloaded[taskID] = bytes
 	m.fileSpeed[taskID] = make(map[string]float64)
 	task.avgs = make(map[string]*speedAverage)
+}
+
+// applyResumeBaselineLocked 用真实断点字节校准本轮各行与增量采样基线（调用方持锁）。
+//
+// 为什么要校准两次：切「下载中」那一刻还没扫完磁盘断点，只能先用界面上最后上报的字节兜着；
+// 扫完以后以断点记录为准——它在暂停收尾时刚落过库，比界面数字准，而且已经按分片对齐。
+// 扫不到断点的条目在这里归零：这一轮确实要从 0 下，界面上不能留着旧数字假装还在。
+func (m *Manager) applyResumeBaselineLocked(taskID string, task *Task, resumes map[string]*PartialRecord) {
+	bytes := make(map[string]int64, len(task.Files))
+	sum := int64(0)
+	for i := range task.Files {
+		f := &task.Files[i]
+		key := progressKey(f.ChatID, f.MessageID)
+		if f.Status == StatusPending || f.Status == StatusDownloading {
+			base := int64(0)
+			if rec := resumes[key]; rec != nil && rec.Bytes > 0 {
+				base = rec.Bytes
+			}
+			f.Downloaded = base
+		}
+		bytes[key] = f.Downloaded
+		sum += f.Downloaded
+	}
+	task.DownloadedBytes = sum
+	m.snapshotDownloaded[taskID] = bytes
 }
 
 // onFileProgress 处理单个文件的进度更新。
@@ -2403,7 +2438,14 @@ func (m *Manager) restart(taskID string, items []ItemSpec) error {
 	task.FinishedAt = time.Time{}
 	// 行与计数当场一起重置，和「下载中」这个状态同一时刻生效：界面收到的第一帧快照
 	// 就已经是「重试的行排队中、失败计数已归零」，不会出现失败与下载中并存。
-	m.prepareRunRowsLocked(taskID, task, items)
+	// 暂停→继续的行带上它暂停时的字节，界面不会先掉到 0 再跳回来。
+	seed := make(map[string]int64, len(items))
+	for _, f := range task.Files {
+		if f.Status == StatusPaused && f.Downloaded > 0 {
+			seed[progressKey(f.ChatID, f.MessageID)] = f.Downloaded
+		}
+	}
+	m.prepareRunRowsLocked(taskID, task, items, seed)
 	snapshot := cloneTask(task)
 	m.mu.Unlock()
 	m.notifyWithFile(snapshot, nil)
@@ -2487,10 +2529,16 @@ func (m *Manager) restart(taskID string, items []ItemSpec) error {
 		task.resumes = resumes
 		task.Resumed = task.Resumed || resumeBytes > 0
 		task.ResumeBytes = resumeBytes
+		// 断点扫完了：用 SQLite 里的真实字节把行与增量基线再校准一次。
+		// 扫不到断点的条目归零（这一轮确实要从 0 下），不能留着界面上的旧数字假装还在。
+		m.applyResumeBaselineLocked(taskID, task, resumes)
 		// 体积由本轮 prepare 重新累加，旧值必须先清掉，否则重试一轮就翻一倍。
 		task.TotalBytes = 0
 		task.lastProgress = time.Time{}
+		baseline := cloneTask(task)
 		m.mu.Unlock()
+
+		m.notifyWithFile(baseline, nil)
 
 		// 空窗期不该被算成「欠下的额度」，否则一恢复就突发。
 		if limiter := m.limiter(); limiter != nil {

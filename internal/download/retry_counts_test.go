@@ -173,7 +173,7 @@ func TestRetryCountsSequenceFollowsRows(t *testing.T) {
 
 	// 点「重试全部失败」的同步部分：行重置 + 计数重算，和 restart 里完全一致。
 	m.mu.Lock()
-	m.prepareRunRowsLocked(id, task, retried)
+	m.prepareRunRowsLocked(id, task, retried, nil)
 	m.mu.Unlock()
 	steps = append(steps, countOf(task)+"（点重试后）")
 	checkCounts(t, "点重试后", task)
