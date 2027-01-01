@@ -338,6 +338,36 @@ function establishedCount(episodes: SeriesEpisode[]): number {
     return seen.size;
 }
 
+/**
+ * 来源频道的行内文案（P1）：最多显示 3 个名字，其余用「+N」。
+ *
+ * 后端已经按「资源条数」排好序并给了预览列表，前端不再重排、不再全量统计——
+ * 列表可能是 806 部剧，任何一次前端聚合都是白烧 CPU（本页第 1 条硬约束）。
+ */
+function sourceChannelsText(it: SeriesItem): string {
+    const list = it.sourceChannels ?? [];
+    if (list.length === 0) {
+        return it.sourceCount > 0 ? `${it.sourceCount} 个来源` : "来源未知";
+    }
+    const names = list.map((s) => s.label).join("、");
+    const rest = it.sourceCount > list.length ? ` +${it.sourceCount - list.length}` : "";
+    return `来自 ${names}${rest}`;
+}
+
+/** hover 给全量来源清单（行内放不下时才靠它，不再点进去才知道）。 */
+function sourceChannelsTitle(it: SeriesItem): string {
+    const list = it.sourceChannels ?? [];
+    if (list.length === 0) {
+        return "库里没有这条剧的来源记录（可能是历史采集留下的行）";
+    }
+    const lines = list.map((s) => (s.chatId !== 0 ? `${s.label}（${s.chatId}）` : s.label));
+    const rest = it.sourceCount > list.length ? `\n…另有 ${it.sourceCount - list.length} 个来源` : "";
+    return `来源频道 ${it.sourceCount} 个：\n${lines.join("\n")}${rest}`;
+}
+
+/** 缺集明细（详情头）：最多列 24 个集号，多的用「…」收尾，避免一行铺不完。 */
+const MISSING_CHIP_LIMIT = 24;
+
 export function ResourcesPage({
     defaultDir,
     onStartDownload,
@@ -562,7 +592,10 @@ export function ResourcesPage({
         setDetailErr("");
         setActionErr("");
         setDetailBusy(true);
-        setDetail({id: item.id, data: {series: item, episodes: [], status: "loading"}});
+        setDetail({
+            id: item.id,
+            data: {series: item, episodes: [], status: "loading", missing: [], missingSummary: ""},
+        });
         try {
             const data = await resources.seriesDetail(item.id);
             setDetail({id: item.id, data});
@@ -597,6 +630,9 @@ export function ResourcesPage({
     }, [detail]);
 
     const episodes = detail?.data.episodes ?? [];
+    // 缺集明细：JSON 里 missing 可能是 null（后端 nil 切片），统一收成 []，
+    // 这样 JSX 里只用判 length，不再到处写 ?.  。
+    const missingEpisodes = detail?.data.missing ?? [];
     const established = useMemo(() => establishedCount(episodes), [episodes]);
     const guessedCount = useMemo(
         () => episodes.filter((e) => e.guessed).length,
@@ -1052,9 +1088,22 @@ export function ResourcesPage({
                             )}
                         </span>
                         <span className="muted">
-                            共 {established} 集 · {detail.data.series.resourceCount} 个文件
+                            共 {established} 集 · {detail.data.series.resourceCount} 个文件 ·{" "}
+                            {formatSize(detail.data.series.totalSize)}
                             {guessedCount > 0 ? ` · 其中 ${guessedCount} 集为推测号` : ""}
                         </span>
+                        {detail.data.missingSummary && (
+                            <span
+                                className={
+                                    missingEpisodes.length > 0
+                                        ? "res-gap-badge"
+                                        : "res-gap-badge is-ok"
+                                }
+                                title="缺集只在已知最小～最大真实集号之间判断，最大集号之后不猜「还缺」；推测集不参与判断"
+                            >
+                                {detail.data.missingSummary}
+                            </span>
+                        )}
                         <span className="res-spacer" />
                         <button
                             className="btn btn-primary btn-sm"
@@ -1081,6 +1130,33 @@ export function ResourcesPage({
                             入队未下载的 {notDownloaded.length} 集
                         </button>
                     </div>
+
+                    {/* P1：缺集明细。只读展示库里算出来的缺口，不反写采集/索引；
+                        missing 为空说明「真实集号不足 2 个」或「连号不缺」，两种情况都不显示。 */}
+                    {missingEpisodes.length > 0 && (
+                        <div className="res-gap-strip">
+                            <span className="res-gap-strip-label">
+                                缺 {missingEpisodes.length} 集
+                            </span>
+                            <span className="res-gap-chips">
+                                {missingEpisodes
+                                    .slice(0, MISSING_CHIP_LIMIT)
+                                    .map((n) => (
+                                        <span className="res-gap-chip" key={n}>
+                                            {n}
+                                        </span>
+                                    ))}
+                                {missingEpisodes.length > MISSING_CHIP_LIMIT && (
+                                    <span
+                                        className="res-gap-chip is-more"
+                                        title={`还有 ${missingEpisodes.length - MISSING_CHIP_LIMIT} 集未列出`}
+                                    >
+                                        +{missingEpisodes.length - MISSING_CHIP_LIMIT}
+                                    </span>
+                                )}
+                            </span>
+                        </div>
+                    )}
 
                     {detailErr && <ErrorAlert text={detailErr} />}
 
@@ -1203,20 +1279,44 @@ export function ResourcesPage({
                                     title={`点开看 ${it.title} 的集列表`}
                                 >
                                     <span className="res-series-title">
-                                        {it.title}
+                                        {/* 标题自己一个盒子做省略号：把角标塞进带 ellipsis 的
+                                            盒子里，长标题会把「缺 N 集」一起截掉。 */}
+                                        <span className="res-series-name">{it.title}</span>
                                         {it.season > 0 && (
                                             <span className="badge">第{it.season}季</span>
                                         )}
-                                    </span>
-                                    <span className="muted res-series-meta">
-                                        <span>{it.episodeCount} 集</span>
-                                        <span>{it.resourceCount} 个文件</span>
-                                        {it.guessedCount > 0 && (
-                                            <span className="res-badge-guess-text">
-                                                含 {it.guessedCount} 条推测
+                                        {/* P1：缺集在列表就能看见，不用点进去。
+                                            只在「够条件判断且有缺口」时出现：
+                                            missingSummary 为空串 = 真实集号不足 2 个，不做判断。 */}
+                                        {it.missingCount > 0 && (
+                                            <span
+                                                className="res-gap-badge"
+                                                title={it.missingSummary}
+                                            >
+                                                缺 {it.missingCount} 集
                                             </span>
                                         )}
-                                        <span>最近 {formatDateTime(it.lastSeenAt)}</span>
+                                    </span>
+                                    <span className="muted res-series-meta">
+                                        <span className="res-series-stat">
+                                            {it.episodeCount} 集 · {it.resourceCount} 文件
+                                            {it.guessedCount > 0
+                                                ? `（含 ${it.guessedCount} 推测）`
+                                                : ""}
+                                        </span>
+                                        {/* P1：大小 / 集数 / 来源频道三件都上列表行 */}
+                                        <span className="res-series-stat">
+                                            {formatSize(it.totalSize)}
+                                        </span>
+                                        <span
+                                            className="res-series-src"
+                                            title={sourceChannelsTitle(it)}
+                                        >
+                                            {sourceChannelsText(it)}
+                                        </span>
+                                        <span className="res-series-stat res-series-recent">
+                                            最近 {formatDateTime(it.lastSeenAt)}
+                                        </span>
                                     </span>
                                 </div>
                             ))}
@@ -1255,7 +1355,11 @@ export function ResourcesPage({
                                         title={`${it.name} · ${formatSize(it.size)}（点开看原图）`}
                                     >
                                         <PhotoThumb item={it} />
+                                        {/* P1：图片行也把大小摆在明面上，不再只藏在 tooltip 里 */}
                                         <span className="res-photo-name">{it.name}</span>
+                                        <span className="res-photo-size muted">
+                                            {formatSize(it.size)}
+                                        </span>
                                     </div>
                                 ))}
                             </div>

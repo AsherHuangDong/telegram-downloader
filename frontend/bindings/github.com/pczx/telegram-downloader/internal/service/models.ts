@@ -613,6 +613,17 @@ export interface RuleRun {
 export interface SeriesDetail {
     "series": SeriesItem;
     "episodes": SeriesEpisode[] | null;
+
+    /**
+     * Missing 是缺的集号（升序），口径与列表行完全一致（searchindex.EpisodeGap）。
+     * 空切片表示「不缺」或「真实集号不足 2 个，不做判断」——后者见 MissingSummary 为空串。
+     */
+    "missing": number[] | null;
+
+    /**
+     * MissingSummary 与列表行同一句，前端直接显示，不要在 TS 里再拼一遍。
+     */
+    "missingSummary": string;
     "status": string;
 }
 
@@ -689,6 +700,13 @@ export interface SeriesFilter {
 
 /**
  * SeriesItem 是剧集列表的一行。
+ * 
+ * P1（2027-01-01）给列表行补了三件事，目的都是「不点进去也能判断」：
+ *   - TotalSize：这部剧所有资源（不含图片）的字节合计；
+ *   - MissingCount / MissingSummary：缺集判定结果（口径见 searchindex.EpisodeGapSummary）；
+ *   - SourceCount / SourceChannels：来源频道数与前几个可显示的名字。
+ * 
+ * 三个字段全部由**只读查询**算出来，不写库、不改采集与索引写入。
  */
 export interface SeriesItem {
     "id": number;
@@ -703,6 +721,32 @@ export interface SeriesItem {
      * 不得参与「有没有这一集」的判断（见 searchindex.EstablishedEpisodes）。
      */
     "guessedCount": number;
+
+    /**
+     * TotalSize 是本剧资源字节合计（kind=photo 不计，与集列表口径一致）。
+     */
+    "totalSize": number;
+
+    /**
+     * MissingCount 是 [最小集号, 最大集号] 内缺的集数；0 有两种情况：
+     * 不缺集，或真实集号不足 2 个（此时 MissingSummary 为空串，前端据此不显示缺口）。
+     */
+    "missingCount": number;
+
+    /**
+     * MissingSummary 是给人看的一句话：「缺 3 集：3、7-9」/「集号连号，不缺集」/「」（不判断）。
+     */
+    "missingSummary": string;
+
+    /**
+     * SourceCount 是本剧的来源频道数（去重，只数 alive 的来源行）。
+     */
+    "sourceCount": number;
+
+    /**
+     * SourceChannels 是前几个来源频道（最多 3 个），label 已按 title → username → 频道 ID 兜底。
+     */
+    "sourceChannels": SourceBrief[] | null;
     "firstSeenAt": string;
     "lastSeenAt": string;
 }
@@ -752,6 +796,14 @@ export interface ServeRequest {
      * Raw 直接粘贴的消息链接（与 ChatID 二选一）。
      */
     "raw": string;
+}
+
+/**
+ * SourceBrief 是列表行上的一个来源频道。
+ */
+export interface SourceBrief {
+    "chatId": number;
+    "label": string;
 }
 
 /**

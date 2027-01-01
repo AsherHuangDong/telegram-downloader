@@ -71,6 +71,7 @@ export type {
     SeriesItem,
     SeriesPage,
     ServeRequest,
+    SourceBrief,
     TargetPreview,
     Variant,
     ViewInfo

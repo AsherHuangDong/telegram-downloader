@@ -811,9 +811,14 @@ func verdictOf(err error) accessVerdict {
 	default:
 		var flood *searchindex.ErrFloodWait
 		if errors.As(err, &flood) {
-			return accessVerdict{ErrorKind: "flood"}
+			return accessVerdict{ErrorKind: searchindex.ErrKindFlood}
 		}
-		return accessVerdict{ErrorKind: "network"}
+		// 客户端自己连不出去（断网 / DNS / 连不上）记 offline：与采集内核同一处判定，
+		// 两者都不动 retry_count（见 searchindex.CountsTowardBackoff）。
+		if searchindex.ClientUnreachable(err) {
+			return accessVerdict{ErrorKind: searchindex.ErrKindOffline}
+		}
+		return accessVerdict{ErrorKind: searchindex.ErrKindNetwork}
 	}
 }
 
@@ -840,7 +845,9 @@ SELECT id, kind, ref, title, access_status, enabled, retry_count, next_retry_at,
 //   - join_required：access_status=join_required、enabled=0；不动 retry_count（加入是人工动作，不该被退避计数）；
 //   - invalid / unresolvable：retry_count=上一轮+1，next_retry_at 按 C3 的 RetryBackoff（1h/6h/24h/72h，
 //     第 4 次之后为空 = 停止自动重探）；
-//   - flood / network：只记 last_error_kind/at，不动 access_status、不动 enabled、不动 retry_count。
+//   - flood / network / offline：只记 last_error_kind/at，不动 access_status、不动 enabled、
+//     不动 retry_count。offline 是「客户端自己不可达」，按 P2 口径连退避阶梯也不推进
+//     （采集内核同一口径，见 searchindex.CountsTowardBackoff）。
 //
 // chatID>0 时顺便把 chat_id 写成标记 ID（-100xxxx），保证与 GUI 侧口径一致。
 func persistAccess(ctx context.Context, st *searchindex.Store, sourceID string, v accessVerdict, chatID int64) (sourceOut, error) {

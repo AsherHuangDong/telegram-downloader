@@ -164,6 +164,20 @@ func (f *fixture) queryOne(t *testing.T, dest any, q string, args ...any) {
 	}
 }
 
+// store 打开同一份临时库的**可写** Store（只给测试造数用，服务本身永远只读）。
+//
+// 为什么不在 newFixture 里留一个 Store：fixture 建完就 Close，避免测试用例之间
+// 共享写连接导致「用例 A 的脏数据被用例 B 看见」。需要造数时单独开、用完关。
+func (f *fixture) store(t *testing.T) *searchindex.Store {
+	t.Helper()
+	st, err := searchindex.Open(f.path)
+	if err != nil {
+		t.Fatalf("打开可写库失败: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
 // service 返回指向该临时库的服务实例（busy_timeout 调小，测试不必等 5 秒）。
 func (f *fixture) service(t *testing.T) *ResourcesService {
 	t.Helper()
@@ -349,6 +363,139 @@ func TestResourcesGetSeriesOrderAndGuessed(t *testing.T) {
 		if ep.Kind == "photo" {
 			t.Fatalf("剧集详情里出现了图片：%s", ep.Name)
 		}
+	}
+}
+
+// TestResourcesSeriesRowShowsSizeEpisodesAndSources 是 P1-1/P1-2 的验收点：
+// 列表行不点进去就要能看到「多大 / 缺哪几集 / 从哪个频道来的」。
+//
+// 三步刻意按「真库演化的顺序」写：
+//  1. 初始只有第 8、9 集（连号）→ 不缺集，但要报出大小与来源；
+//  2. 追加真实第 12 集 → 缺 10、11（缺口来自 series_resources，只读算出来，不写库）；
+//  3. 同一部剧再挂一个来源频道 → 来源数变 2，名字都带出来（列表只预览前 3 个）。
+func TestResourcesSeriesRowShowsSizeEpisodesAndSources(t *testing.T) {
+	f := newFixture(t)
+	svc := f.service(t)
+	defer svc.Close()
+
+	page, fail := svc.ListSeries(SeriesFilter{Q: "疯狂的办公室", Limit: 10})
+	if fail != nil {
+		t.Fatalf("列剧集失败: %+v", fail)
+	}
+	if len(page.Items) != 1 {
+		t.Fatalf("应有 1 部剧，实际 %d", len(page.Items))
+	}
+	item := page.Items[0]
+	if item.TotalSize != 2000 {
+		t.Errorf("totalSize = %d, 期望 2000（两条 1000B 资源）", item.TotalSize)
+	}
+	if item.MissingCount != 0 || item.MissingSummary != "集号连号，不缺集" {
+		t.Errorf("缺集口径 = %d/%q, 期望 0/「集号连号，不缺集」", item.MissingCount, item.MissingSummary)
+	}
+	if item.SourceCount != 1 || len(item.SourceChannels) != 1 {
+		t.Fatalf("来源数 = %d/%d, 期望 1/1", item.SourceCount, len(item.SourceChannels))
+	}
+	if item.SourceChannels[0].Label != "短剧频道A" || item.SourceChannels[0].ChatID != -1001 {
+		t.Errorf("来源标签 = %q/%d, 期望 短剧频道A/-1001",
+			item.SourceChannels[0].Label, item.SourceChannels[0].ChatID)
+	}
+
+	// ② 追加真实第 12 集（只读展示要把缺口算出来；这条 INSERT 属于测试造数，不是服务写的）。
+	seriesID := f.series["疯狂的办公室"]
+	f.exec(t, `INSERT INTO discovered_resources
+        (id, content_key, title, norm_title, season, episode, kind, size, mime, document_id,
+         parse_status, resource_status, download_status, first_seen_at, last_seen_at)
+        VALUES ('r-ep12', 'doc:8012', '疯狂的办公室', '疯狂的办公室', 0, 12, 'video', 1500,
+                'video/mp4', 8012, 'parsed', 'discovered', 'none', ?, ?)`, testNow, testNow)
+	f.exec(t, `INSERT INTO resource_sources (resource_id, source_id, chat_id, message_id,
+                document_id, size, name, seen_at, alive)
+        VALUES ('r-ep12', 'src1', -1001, 112, 8012, 1500, '疯狂的办公室12.mp4', ?, 1)`, testNow)
+	f.exec(t, `INSERT INTO series_resources
+        (series_id, resource_id, episode_number, episode_source, guessed, confidence, release_batch_id)
+        VALUES (?, 'r-ep12', 12, 'filename', 0, 0.9, 'gb:A')`, seriesID)
+
+	page, fail = svc.ListSeries(SeriesFilter{Q: "疯狂的办公室", Limit: 10})
+	if fail != nil {
+		t.Fatalf("列剧集失败: %+v", fail)
+	}
+	item = page.Items[0]
+	if item.MissingCount != 2 || item.MissingSummary != "缺 2 集：10、11" {
+		t.Errorf("追加第 12 集后缺集 = %d/%q, 期望 2/「缺 2 集：10、11」", item.MissingCount, item.MissingSummary)
+	}
+	if item.TotalSize != 3500 {
+		t.Errorf("totalSize = %d, 期望 3500", item.TotalSize)
+	}
+
+	// ③ 同一部剧再加一个来源频道（标题留空，label 应按 username 兜底）。
+	if _, _, err := f.store(t).UpsertSource(context.Background(), searchindex.SourceChannel{
+		ID:           "src2",
+		Kind:         searchindex.SourceSearch,
+		Ref:          "t.me/duanjuB",
+		ChatID:       -1002,
+		Username:     "duanjuB",
+		ChatKind:     "channel",
+		AccessStatus: searchindex.AccessReadable,
+	}); err != nil {
+		t.Fatalf("写第二个来源失败: %v", err)
+	}
+	f.exec(t, `UPDATE resource_sources SET source_id = 'src2' WHERE resource_id = 'r-ep12'`)
+
+	page, fail = svc.ListSeries(SeriesFilter{Q: "疯狂的办公室", Limit: 10})
+	if fail != nil {
+		t.Fatalf("列剧集失败: %+v", fail)
+	}
+	item = page.Items[0]
+	if item.SourceCount != 2 {
+		t.Errorf("sourceCount = %d, 期望 2", item.SourceCount)
+	}
+	labels := make([]string, 0, len(item.SourceChannels))
+	for _, s := range item.SourceChannels {
+		labels = append(labels, s.Label)
+	}
+	if len(labels) != 2 || labels[0] != "短剧频道A" || labels[1] != "duanjuB" {
+		t.Errorf("来源标签 = %v, 期望 [短剧频道A duanjuB]（空标题按 username 兜底）", labels)
+	}
+
+	// 详情与列表必须同一口径：Missing 明细 + 同一句话。
+	detail, fail := svc.GetSeries(seriesID)
+	if fail != nil {
+		t.Fatalf("取详情失败: %+v", fail)
+	}
+	if len(detail.Missing) != 2 || detail.Missing[0] != 10 || detail.Missing[1] != 11 {
+		t.Errorf("detail.missing = %v, 期望 [10 11]", detail.Missing)
+	}
+	if detail.MissingSummary != item.MissingSummary {
+		t.Errorf("详情与列表口径不一致：%q vs %q", detail.MissingSummary, item.MissingSummary)
+	}
+	if detail.Series.TotalSize != item.TotalSize {
+		t.Errorf("详情 totalSize = %d, 列表 %d（同一口径应相等）",
+			detail.Series.TotalSize, item.TotalSize)
+	}
+}
+
+// TestResourcesSeriesSingleEpisodeNoMissingJudge 只有 1 个真实集号时不做缺集判断。
+//
+// 「韵母攻略第二季」只有第 3、4 集（2 个真实集号，连号）不算缺口；
+// 而「只有第 8 集」这种（真实集号 < 2）必须留空串，界面据此不显示缺口，绝不报「缺 7 集」。
+func TestResourcesSeriesSingleEpisodeNoMissingJudge(t *testing.T) {
+	f := newFixture(t)
+	svc := f.service(t)
+	defer svc.Close()
+
+	// 删掉 9 集，让「疯狂的办公室」只剩第 8 集这一个真实集号。
+	f.exec(t, `DELETE FROM series_resources
+                WHERE series_id = ? AND episode_number = 9`, f.series["疯狂的办公室"])
+
+	page, fail := svc.ListSeries(SeriesFilter{Q: "疯狂的办公室", Limit: 10})
+	if fail != nil {
+		t.Fatalf("列剧集失败: %+v", fail)
+	}
+	if len(page.Items) != 1 {
+		t.Fatalf("应有 1 部剧，实际 %d", len(page.Items))
+	}
+	if page.Items[0].MissingCount != 0 || page.Items[0].MissingSummary != "" {
+		t.Errorf("单个真实集号不该判缺集，实际 %d/%q",
+			page.Items[0].MissingCount, page.Items[0].MissingSummary)
 	}
 }
 

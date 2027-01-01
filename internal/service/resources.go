@@ -249,6 +249,13 @@ type SeriesFilter struct {
 }
 
 // SeriesItem 是剧集列表的一行。
+//
+// P1（2027-01-01）给列表行补了三件事，目的都是「不点进去也能判断」：
+//   - TotalSize：这部剧所有资源（不含图片）的字节合计；
+//   - MissingCount / MissingSummary：缺集判定结果（口径见 searchindex.EpisodeGapSummary）；
+//   - SourceCount / SourceChannels：来源频道数与前几个可显示的名字。
+//
+// 三个字段全部由**只读查询**算出来，不写库、不改采集与索引写入。
 type SeriesItem struct {
 	ID            int64  `json:"id"`
 	Title         string `json:"title"`
@@ -258,10 +265,30 @@ type SeriesItem struct {
 	EpisodeCount  int    `json:"episodeCount"`
 	// GuessedCount 是该剧里「推测集号」的条数，只用于展示时加“推测”标记，
 	// 不得参与「有没有这一集」的判断（见 searchindex.EstablishedEpisodes）。
-	GuessedCount int    `json:"guessedCount"`
-	FirstSeenAt  string `json:"firstSeenAt"`
-	LastSeenAt   string `json:"lastSeenAt"`
+	GuessedCount int `json:"guessedCount"`
+	// TotalSize 是本剧资源字节合计（kind=photo 不计，与集列表口径一致）。
+	TotalSize int64 `json:"totalSize"`
+	// MissingCount 是 [最小集号, 最大集号] 内缺的集数；0 有两种情况：
+	// 不缺集，或真实集号不足 2 个（此时 MissingSummary 为空串，前端据此不显示缺口）。
+	MissingCount int `json:"missingCount"`
+	// MissingSummary 是给人看的一句话：「缺 3 集：3、7-9」/「集号连号，不缺集」/「」（不判断）。
+	MissingSummary string `json:"missingSummary"`
+	// SourceCount 是本剧的来源频道数（去重，只数 alive 的来源行）。
+	SourceCount int `json:"sourceCount"`
+	// SourceChannels 是前几个来源频道（最多 3 个），label 已按 title → username → 频道 ID 兜底。
+	SourceChannels []SourceBrief `json:"sourceChannels"`
+	FirstSeenAt    string        `json:"firstSeenAt"`
+	LastSeenAt     string        `json:"lastSeenAt"`
 }
+
+// SourceBrief 是列表行上的一个来源频道。
+type SourceBrief struct {
+	ChatID int64  `json:"chatId"`
+	Label  string `json:"label"`
+}
+
+// seriesSourcePreview 是列表行最多显示几个来源频道名（其余用「+N」表示）。
+const seriesSourcePreview = 3
 
 // SeriesPage 是剧集列表的一页。
 type SeriesPage struct {
@@ -373,6 +400,10 @@ func (s *ResourcesService) ListSeries(filter SeriesFilter) (SeriesPage, *ErrorPa
 		last := page.Items[len(page.Items)-1]
 		page.NextCursor = encodeSeriesCursor(sort, cursorKeyOf(sort, last), last.ID)
 	}
+	// P1：给**本页**补大小 / 缺集 / 来源频道。放在截断之后，只补真正会显示的那几行。
+	if err := s.enrichSeries(ctx, tx, page.Items); err != nil {
+		return SeriesPage{}, ptr(classifyQueryErr(err))
+	}
 	if len(page.Items) == 0 {
 		page.Status = "empty"
 	}
@@ -416,6 +447,152 @@ func seriesSelectSQL(sort string, where []string, withCursor bool) string {
  WHERE ` + strings.Join(where, " AND ") + w.String() + `
  ORDER BY ` + order + `
  LIMIT ?`
+}
+
+// enrichSeries 给列表行补 P1 的三件事：字节合计 / 缺集 / 来源频道。
+//
+// 三条查询全部以「本页 id 集合」为 IN 条件、一次取回整页，**不做 N+1**：
+// 一页 50 部剧，逐部再发三次查询就是 150 次往返，在只读事务里也会把首屏拖慢。
+//
+// 口径（不许在别处再造一份）：
+//   - 大小只累加 kind<>'photo' 的资源，和集列表「图片不进剧集详情」保持一致；
+//   - 缺集只吃真实集号（series_resources.guessed=0），口径在 searchindex.EpisodeGap；
+//   - 来源只数 alive=1 的 resource_sources，label 按 title → username → 频道 ID 兜底。
+func (s *ResourcesService) enrichSeries(ctx context.Context, tx *sql.Tx, items []SeriesItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	ids := make([]any, 0, len(items))
+	in := make([]string, 0, len(items))
+	index := make(map[int64]*SeriesItem, len(items))
+	for i := range items {
+		ids = append(ids, items[i].ID)
+		in = append(in, "?")
+		index[items[i].ID] = &items[i]
+	}
+	inSQL := strings.Join(in, ",")
+
+	// ① 字节合计。
+	sizeRows, err := tx.QueryContext(ctx, `
+SELECT sr.series_id, COALESCE(SUM(r.size), 0)
+  FROM series_resources sr
+  JOIN discovered_resources r ON r.id = sr.resource_id
+ WHERE sr.series_id IN (`+inSQL+`) AND r.kind <> 'photo'
+ GROUP BY sr.series_id`, ids...)
+	if err != nil {
+		return err
+	}
+	for sizeRows.Next() {
+		var id, size int64
+		if err := sizeRows.Scan(&id, &size); err != nil {
+			sizeRows.Close()
+			return err
+		}
+		if it := index[id]; it != nil {
+			it.TotalSize = size
+		}
+	}
+	sizeRows.Close()
+	if err := sizeRows.Err(); err != nil {
+		return err
+	}
+
+	// ② 真实集号（GROUP_CONCAT 取回来在 Go 里解析：排序与去重都由 EpisodeGap 负责）。
+	epRows, err := tx.QueryContext(ctx, `
+SELECT series_id, GROUP_CONCAT(DISTINCT episode_number)
+  FROM series_resources
+ WHERE series_id IN (`+inSQL+`) AND guessed = 0 AND episode_number > 0
+ GROUP BY series_id`, ids...)
+	if err != nil {
+		return err
+	}
+	for epRows.Next() {
+		var id int64
+		var raw sql.NullString
+		if err := epRows.Scan(&id, &raw); err != nil {
+			epRows.Close()
+			return err
+		}
+		it := index[id]
+		if it == nil {
+			continue
+		}
+		missing, summary := searchindex.EpisodeGap(splitEpisodeNumbers(raw.String))
+		it.MissingCount = len(missing)
+		it.MissingSummary = summary
+	}
+	epRows.Close()
+	if err := epRows.Err(); err != nil {
+		return err
+	}
+
+	// ③ 来源频道：按「资源条数」降序，取前几个名字，同时给出频道总数。
+	srcRows, err := tx.QueryContext(ctx, `
+SELECT sr.series_id, sc.chat_id,
+       COALESCE(NULLIF(sc.title, ''), NULLIF(sc.username, '')),
+       COUNT(*) AS n
+  FROM series_resources sr
+  JOIN resource_sources rs ON rs.resource_id = sr.resource_id AND rs.alive = 1
+  JOIN source_channels sc ON sc.id = rs.source_id
+ WHERE sr.series_id IN (`+inSQL+`)
+ GROUP BY sr.series_id, sc.chat_id, 3
+ ORDER BY sr.series_id ASC, n DESC, sc.chat_id ASC`, ids...)
+	if err != nil {
+		return err
+	}
+	for srcRows.Next() {
+		var id, chatID int64
+		var name string
+		var n int
+		if err := srcRows.Scan(&id, &chatID, &name, &n); err != nil {
+			srcRows.Close()
+			return err
+		}
+		it := index[id]
+		if it == nil {
+			continue
+		}
+		it.SourceCount++
+		if len(it.SourceChannels) < seriesSourcePreview {
+			it.SourceChannels = append(it.SourceChannels, SourceBrief{
+				ChatID: chatID,
+				Label:  seriesSourceLabel(name, chatID),
+			})
+		}
+	}
+	srcRows.Close()
+	return srcRows.Err()
+}
+
+// seriesSourceLabel 给来源频道挑一个可显示的名字：title / username → 「频道 <chatID>」。
+//
+// 不退回 source_channels.id（"src:..."）：那是内部主键，出现在界面上等于没给人看。
+func seriesSourceLabel(name string, chatID int64) string {
+	if t := strings.TrimSpace(name); t != "" {
+		return t
+	}
+	if chatID != 0 {
+		return "频道 " + strconv.FormatInt(chatID, 10)
+	}
+	return "频道未知"
+}
+
+// splitEpisodeNumbers 解析 GROUP_CONCAT 出来的 "1,2,3"；坏值直接跳过。
+func splitEpisodeNumbers(raw string) []int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]int, 0, len(parts))
+	for _, p := range parts {
+		n, err := strconv.Atoi(strings.TrimSpace(p))
+		if err != nil {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
 }
 
 func countSeries(ctx context.Context, tx *sql.Tx, where []string, args []any) (int64, error) {
@@ -523,7 +700,12 @@ type SeriesEpisode struct {
 type SeriesDetail struct {
 	Series   SeriesItem      `json:"series"`
 	Episodes []SeriesEpisode `json:"episodes"`
-	Status   string          `json:"status"`
+	// Missing 是缺的集号（升序），口径与列表行完全一致（searchindex.EpisodeGap）。
+	// 空切片表示「不缺」或「真实集号不足 2 个，不做判断」——后者见 MissingSummary 为空串。
+	Missing []int `json:"missing"`
+	// MissingSummary 与列表行同一句，前端直接显示，不要在 TS 里再拼一遍。
+	MissingSummary string `json:"missingSummary"`
+	Status         string `json:"status"`
 }
 
 // GetSeries 返回一部剧的详情与集列表。
@@ -605,6 +787,25 @@ SELECT sr.episode_number, sr.guessed, sr.episode_source, sr.release_batch_id,
 	if err := rows.Err(); err != nil {
 		return SeriesDetail{}, ptr(classifyQueryErr(err))
 	}
+
+	// P1：缺集在**详情里也算一遍**，但用的是同一处口径（searchindex.EpisodeGap），
+	// 而且只吃真实集号——推测集（guessed=true）不参与，理由见 episodes.go 的注释。
+	established := make([]int, 0, len(out.Episodes))
+	var totalSize int64
+	for _, ep := range out.Episodes {
+		totalSize += ep.Size
+		if !ep.Guessed && ep.Episode > 0 {
+			established = append(established, ep.Episode)
+		}
+	}
+	// 详情头也报「多大」：集列表已经把每集大小读出来了，合计不额外查库。
+	out.Series.TotalSize = totalSize
+	out.Missing, out.MissingSummary = searchindex.EpisodeGap(established)
+	if out.Missing == nil {
+		out.Missing = []int{}
+	}
+	out.Series.MissingCount = len(out.Missing)
+	out.Series.MissingSummary = out.MissingSummary
 	out.Status = "ok"
 	return out, nil
 }

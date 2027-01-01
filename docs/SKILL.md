@@ -224,6 +224,37 @@ bin\tgsearch.exe -global -q "双生" -kind media -limit 100 -cursor '1798314621|
 - **前端同口径**：`TasksPage.tsx` 的 `doneCount/failCount/totalCount` 从 `files` 推，不直接用 `task.completed/task.failed`；「重试全部失败」点下去禁用并显示「重试中…」，等后端快照变 `running/pending` 或 5 秒兜底再解锁。
 - 回归测试：`internal/download/retry_counts_test.go`（第一帧快照 + 完整计数序列 + 失败与下载中不并存 + 临时文件/断点为 0）。
 
+## 资源列表行信息与缺集口径（2027-01-01，v0.3.1 之后）
+
+- **缺集判断只有一个实现**：`internal/searchindex/episodes.go`（纯函数，无 IO）。`DistinctEpisodes` 取真实集号，
+  `MissingEpisodes` 只在 `[min,max]` 内算缺口（**最大集号之后不猜「还缺」**），`EpisodeGapSummary` 生成一句话：
+  连续 ≥3 才并成 `7-9`，2 个连号逐条列（`3、4`），连号无缺口给「集号连号，不缺集」。
+- **真实集号 < 2 个不做判断**（`missingJudgeMinEpisodes`）：否则「只有第 8 集」会被报成「缺 1-7」。
+  此时 `missingSummary` 是**空串**，前端据此不显示缺口，不是「没算出」。
+- **推测集不参与**：`guessed=1` 的行只用于展示与排序，既不计入「共 N 集」，也不算进缺集（与既有
+  `EstablishedEpisodes` 同口径）。
+- **列表行的三个新字段全部只读算出**（`internal/service/resources.go` 的 `enrichSeries`）：`totalSize`（`kind<>'photo'`
+  的字节和）、`missingCount/missingSummary`、`sourceCount/sourceChannels`（最多预览 3 个，label 按
+  title → username → 「频道 ID」兜底）。**三条按本页 id 集合的 IN 批量查询，不做 N+1**；详情与列表同一口径。
+- **行内排版是「保一行」策略**：`≤1100 CSS px`（≈1440 窗口在 150% 缩放）把「最近」让位给「大小/来源」，
+  来源名超宽只省略不换行（`overflow:hidden` 兜底）。改这几个类之前先跑一遍无头取证，见下条。
+- **界面取证用 `.zzh` harness**：`vite` root 指 `.zzh`、`publicDir` 指回真实 `frontend/public`、`@wailsio/runtime`
+  换成按 `Call.ByID` 数字 id 分派真库样本的替身；样本由一次性 `cmd/zzh-sampledump` 用**真 service 读真库副本**导出
+  （手写假数据证明不了「真库上显示对不对」）。页面自己把度量画在截图里：`docOverflowX/Y`、逐元素越界数、
+  角标被裁数、`photoSizeLabels`；`PASS/FAIL` 与数字同屏，headless Chrome `--dump-dom` 也能取到同一段文字。
+
+## 卡住判定按「客户端可达时长」（2027-01-01）
+
+- **判定只有一处**：`internal/searchindex/reachability.go`。`ClientUnreachable(err)` 认 `*net.DNSError`、
+  `*net.OpError{Op:"dial"}`、`ECONNREFUSED/ENETUNREACH/EHOSTUNREACH`，外加少量文案兜底。
+- **markers 刻意不含 `connection reset by peer` / `broken pipe`**：那是「连上了又断」，客户端可达，
+  不能替服务端洗白。`OpError` 只认 `Op=="dial"`，read/write 阶段失败一律算服务端侧。
+- **offline 不推进阶梯**：`recordSourceError` 的 offline 分支只写 `last_error_kind/last_error_at/updated_at`，
+  不动 `retry_count` / `next_retry_at`，并追加一行 `maintenance_log(op=probe_offline, actor=system)`；
+  其它错误照旧 1h/6h/24h/72h。`cmd/tgsearch` 的 `verdictOf` 用同一套常量，命令行与 GUI 不漏判。
+- 回归测试：`internal/searchindex/reachability_test.go`（表测 9 例 + 连断网 4 次计数不动 + 服务端错误仍进阶梯 +
+  混合场景按「可达失败」计数）。
+
 ## 端到端验收（Phase66，2026-12-31）
 
 - **沙箱要跑真链路，只注入「分片从哪来」**：`download.Options.ChunkSource func(*Elem) ChunkSource`

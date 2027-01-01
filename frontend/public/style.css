@@ -3881,6 +3881,13 @@ body {
     gap: 6px;
     min-width: 0;
     overflow: hidden;
+    white-space: nowrap;
+}
+
+/* 标题本体才做省略号；同级的角标保持原样不被截断 */
+.res-series-name {
+    min-width: 0;
+    overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
@@ -3888,13 +3895,106 @@ body {
 .res-series-meta {
     align-items: center;
     display: flex;
-    flex-shrink: 0;
+    /* 0 1 auto：信息多了（集数/大小/来源/最近）允许被压缩；
+       原来是 0 0 auto 直接把标题挤没了，125%/150% 下会顶出横向滚动。 */
+    flex: 0 1 auto;
+    flex-wrap: nowrap;
     font-size: 12px;
-    gap: 10px;
+    gap: 4px 10px;
+    justify-content: flex-end;
+    /* 兜底：真到放不下时在 meta 内部裁掉，不要溢出到整页去 */
+    min-width: 0;
+    overflow: hidden;
+}
+
+.res-series-stat {
+    flex-shrink: 0;
+    white-space: nowrap;
+}
+
+/* 来源频道：一个来源时保持一行；多来源 +N 也不能撑宽整行，超了就省略号 */
+.res-series-src {
+    flex: 0 1 auto;
+    max-width: 22ch;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* 「最近」是这几项里最不关键的一件：窄窗口（1440 窗口在 150% 缩放下 ≈ 960 CSS px）
+   把它让给「大小 / 来源」，保证列表行始终单行、不换行也不裁切。 */
+@media (max-width: 1100px) {
+    .res-series-recent {
+        display: none;
+    }
+}
+
+/* 宽屏多给来源几个字，少让用户去 hover */
+@media (min-width: 1200px) {
+    .res-series-src {
+        max-width: 30ch;
+    }
 }
 
 .res-badge-guess-text {
     color: var(--warning);
+}
+
+/* 缺集角标：列表行 + 详情头同一套样式，红字提醒但不抢主色 */
+.res-gap-badge {
+    background: rgba(255, 120, 80, 0.12);
+    border: 1px solid rgba(255, 120, 80, 0.38);
+    border-radius: 999px;
+    color: var(--warning);
+    flex-shrink: 0;
+    font-size: 11px;
+    line-height: 1.5;
+    padding: 0 7px;
+    white-space: nowrap;
+}
+
+/* 「连号不缺」时用中性色，避免用户以为有错 */
+.res-gap-badge.is-ok {
+    background: transparent;
+    border-color: var(--border);
+    color: var(--text-muted);
+}
+
+.res-gap-strip {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 2px 0 4px;
+}
+
+.res-gap-strip-label {
+    color: var(--warning);
+    flex-shrink: 0;
+    font-size: 12px;
+}
+
+.res-gap-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    min-width: 0;
+}
+
+.res-gap-chip {
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--text-muted);
+    font-size: 11px;
+    min-width: 22px;
+    padding: 0 5px;
+    text-align: center;
+}
+
+.res-gap-chip.is-more {
+    border-style: dashed;
 }
 
 /* ---------- 详情 ---------- */
@@ -4123,6 +4223,15 @@ body {
 .res-photo-name {
     color: var(--text-muted);
     font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* 图片大小：和文件名同一行块内第二行，字号更小、颜色更淡 */
+.res-photo-size {
+    font-size: 10px;
+    line-height: 1.2;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

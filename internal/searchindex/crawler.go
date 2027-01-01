@@ -339,7 +339,7 @@ func (c *Crawler) stopOnFetchError(ctx context.Context, sourceID string, src sou
 	case errors.As(err, &flood):
 		// 重试用尽：不前进 offset，记 error + last_error_kind=flood，等下一轮再来。
 		res.Stopped = StoppedFlood
-		persistErr := c.recordSourceError(ctx, sourceID, "flood", src.RetryCount)
+		persistErr := c.recordSourceError(ctx, sourceID, ErrKindFlood, src.RetryCount)
 		phaseErr := c.setStatePhase(ctx, sourceID, PhaseError, err.Error())
 		return res, errors.Join(err, persistErr, phaseErr)
 
@@ -363,9 +363,16 @@ func (c *Crawler) stopOnFetchError(ctx context.Context, sourceID string, src sou
 
 	default:
 		res.Stopped = StoppedError
-		persistErr := c.recordSourceError(ctx, sourceID, "network", src.RetryCount)
+		// 客户端不可达（断网 / DNS / 连不上）与服务端取不到要分开记：
+		// 前者按派单口径**不计入退避次数**（见 reachability.go），后者照旧推进阶梯。
+		kind := ClassifyFetchErrorKind(err)
+		persistErr := c.recordSourceError(ctx, sourceID, kind, src.RetryCount)
+		note := err.Error()
+		if kind == ErrKindOffline {
+			note = "客户端不可达，本次不计入重探退避：" + note
+		}
 		// 网络类错误也要把 phase 落成 error：留在 running 会被读成「还在采」。
-		phaseErr := c.setStatePhase(ctx, sourceID, PhaseError, err.Error())
+		phaseErr := c.setStatePhase(ctx, sourceID, PhaseError, note)
 		return res, errors.Join(err, persistErr, phaseErr)
 	}
 }
@@ -886,8 +893,39 @@ ON CONFLICT(source_id) DO UPDATE SET
 }
 
 // recordSourceError 记源级错误（last_error_kind/at）并推进重探退避。
+//
+// **客户端不可达（kind=offline）不计入阶梯**（P2，2027-01-01）：
+// 只写 last_error_kind/last_error_at，retry_count 与 next_retry_at 一个字不动，
+// 另追加一行 maintenance_log(op=probe_offline) 留「这次为什么没算」的审计。
+// 于是退避阶梯的计步依据就是「客户端可达时长」：没网的时间一步都不算。
 func (c *Crawler) recordSourceError(ctx context.Context, sourceID, kind string, retryCount int) error {
 	now := c.clock.Now().UTC()
+
+	if !CountsTowardBackoff(kind) {
+		tx, err := c.store.DB().BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("searchindex: begin offline error: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, `
+UPDATE source_channels
+   SET last_error_kind = ?, last_error_at = ?, updated_at = ?
+ WHERE id = ?`,
+			kind, now.Format(time.RFC3339), now.Format(time.RFC3339), sourceID); err != nil {
+			return fmt.Errorf("searchindex: record offline error: %w", err)
+		}
+		detail, _ := json.Marshal(map[string]any{
+			"kind":       kind,
+			"note":       "客户端不可达，未计入重探退避",
+			"retryCount": retryCount,
+		})
+		if err := c.appendMaintenance(ctx, tx, "probe_offline", sourceID, string(detail), "system",
+			now.Format(time.RFC3339)); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+
 	nextAt := NextRetryAt(now, retryCount+1)
 
 	_, err := c.store.DB().ExecContext(ctx, `

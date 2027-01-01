@@ -2,6 +2,19 @@
 
 本文件记对外可见的变化。版本号只在 `internal/version/version.go` 维护一处，与 git tag 对齐。
 
+## 未发布（v0.3.1 之后的体验项，升版号待董事长拍板）
+
+不改 CLI、不改 JSON 字段、不带新 flag 时行为与 v0.3.1 一致；只补界面信息与失败计数口径。
+
+- 资源列表行补齐三件事（P1）：`totalSize`（不含图片的字节合计）、`missingCount`/`missingSummary`（缺集）、
+  `sourceCount`/`sourceChannels`（来源频道，最多预览 3 个，按资源条数排序）。前端多了一个「缺 N 集」角标
+  与「来自 A、B +N」文案，窄窗口（≤1100 CSS px）把「最近」让位，保证单行不裁切。
+- 剧集详情头显示缺集结论，并给出缺集条（最多列 24 个集号，其余 `+N`）。
+- 图片格显示字节大小（原来只在 tooltip 里）。
+- 退避计数按「客户端可达时长」（P2）：断网 / DNS 失败 / dial 被拒这类**客户端不可达**的失败记为
+  `last_error_kind=offline`，**不推进** `retry_count` / `next_retry_at`，只写一行 `maintenance_log(op=probe_offline)`；
+  服务端错误（含限流、连上之后被掐断）维持原 1h/6h/24h/72h 阶梯。
+
 ## v0.3.1 — 2027-01-01
 
 CLI 契约收口版：对外**只加不改**，旧 flag 与旧 JSON 字段一字未动。
