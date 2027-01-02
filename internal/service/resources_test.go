@@ -1318,3 +1318,104 @@ func TestResourcesSearchPassesNormalizedRequest(t *testing.T) {
 		t.Fatalf("搜索后状态查询失败: %+v", fail)
 	}
 }
+
+// ── 关键词宽松匹配（标点差异不再导致「搜不到」）────────────────────────────
+
+// TestResourcesKeywordIgnoresPunctuation 守住真机报障（2027-01-02）：
+//
+// 库里真实剧名是「橙•琼明神女录」（中间带间隔号），用户在关键词框手打
+// 「橙琼明神女录」→ 只做原样子串匹配时 0 条，界面显示「没有匹配的剧」。
+// 数据一直在库里（series id=2075），错的是匹配口径。
+//
+// 这里用真实写入路径（UpsertResource）造带标点的剧集/图片/线索各一条，断言：
+//  1. 不带标点的关键词能搜到带标点的（剧集/图片/线索三个列表）；
+//  2. 带上标点照样能搜到（原样子串这条路不能被改坏）；
+//  3. 无关关键词仍然是 0（宽松匹配不能退化成「全都命中」）；
+//  4. 关键词全是标点时也不许把整库捞出来。
+func TestResourcesKeywordIgnoresPunctuation(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	st := f.store(t)
+
+	writeRes := func(doc int64, msg int, title, name, kind, mime string) {
+		t.Helper()
+		if _, err := st.UpsertResource(ctx, searchindex.Resource{
+			ContentKey:     searchindex.ContentKeyDoc(doc),
+			DocumentID:     doc,
+			Title:          title,
+			NormTitle:      searchindex.NormalizeTitle(title),
+			Kind:           kind,
+			Size:           1000,
+			Mime:           mime,
+			DownloadStatus: searchindex.DlNone,
+		}, []searchindex.ResourceSource{{
+			SourceID:   "src1",
+			ChatID:     -1001,
+			MessageID:  msg,
+			DocumentID: doc,
+			Size:       1000,
+			Name:       name,
+			SeenAt:     testLater,
+		}}); err != nil {
+			t.Fatalf("写资源 %s 失败: %v", name, err)
+		}
+	}
+	// 真机那条剧名的形状：间隔号 • 夹在名字中间。
+	writeRes(9101, 501, "橙•琼明神女录", "橙•琼明神女录 第1集上半部分.mp4", "video", "video/mp4")
+	// 井号后面跟频道标签：另一种常见写法。
+	writeRes(9102, 502, "琼明神女录 #黄果短剧", "琼明神女录-第2集.mp4", "video", "video/mp4")
+	writeRes(9103, 503, "橙•琼明神女录 海报", "橙•琼明神女录-海报.jpg", "photo", "image/jpeg")
+
+	f.exec(t, `INSERT INTO listing_hints (source_id, message_id, text, links_json, names_json, created_at)
+        VALUES ('src1', 950, '橙•琼明神女录 EP3 已更新', '[]', '[]', ?)`, testLater)
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("关闭造数连接失败: %v", err)
+	}
+
+	svc := f.service(t)
+
+	seriesCases := []struct {
+		q    string
+		want int
+		why  string
+	}{
+		{"橙琼明神女录", 1, "不带间隔号要能搜到「橙•琼明神女录」"},
+		{"橙•琼明神女录", 1, "带间隔号的原样写法不能被改坏"},
+		{"琼明神女录", 2, "宽松匹配要能同时命中「琼明神女录 #黄果短剧」"},
+		{"橙 琼明", 1, "空格也是标点，折叠后同样命中"},
+		{"量子力学", 0, "无关关键词必须仍为 0"},
+		{"•••", 0, "全是标点的关键词不能把整库捞出来"},
+	}
+	for _, c := range seriesCases {
+		page, fail := svc.ListSeries(SeriesFilter{Q: c.q, Limit: 20})
+		if fail != nil {
+			t.Fatalf("剧集 q=%q 查询失败: %+v", c.q, fail)
+		}
+		if len(page.Items) != c.want || int(page.TotalHint) != c.want {
+			t.Fatalf("剧集 q=%q items=%d totalHint=%d，期望 %d（%s）",
+				c.q, len(page.Items), page.TotalHint, c.want, c.why)
+		}
+	}
+
+	photos, fail := svc.ListPhotos(PhotoFilter{Q: "橙琼明神女录", Limit: 20})
+	if fail != nil {
+		t.Fatalf("图片查询失败: %+v", fail)
+	}
+	if len(photos.Items) != 1 || photos.Items[0].Name != "橙•琼明神女录 海报" {
+		t.Fatalf("图片 q=橙琼明神女录 应命中带间隔号的那张，实际 %+v", photos.Items)
+	}
+
+	hints, fail := svc.ListHints(HintFilter{Q: "橙琼明神女录", Limit: 20})
+	if fail != nil {
+		t.Fatalf("线索查询失败: %+v", fail)
+	}
+	if len(hints.Items) != 1 {
+		t.Fatalf("线索 q=橙琼明神女录 应命中「橙•琼明神女录 EP3」，实际 %d 条", len(hints.Items))
+	}
+
+	// 宽松键本身的折叠规则：标点/空白/大小写都要归一，字母数字和汉字留着。
+	if got := looseQuery(" 橙•琼明-神女录_EP3 #黄果 "); got != "橙琼明神女录ep3黄果" {
+		t.Fatalf("looseQuery 折叠不对：%q", got)
+	}
+}

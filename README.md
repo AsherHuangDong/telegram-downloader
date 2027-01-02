@@ -4,7 +4,7 @@
 
 技术栈是 [Wails v3](https://v3.wails.io/) + React/TypeScript + Go，下载内核用 [`github.com/iyear/tdl/core`](https://github.com/iyear/tdl)，定位是「给 tdl 补一个微信式的单窗口界面，并且能被脚本调用」。
 
-当前版本：**v0.3.4**（见 [Releases](https://github.com/AsherHuangDong/telegram-downloader/releases)）。
+当前版本：**v0.3.5**（见 [Releases](https://github.com/AsherHuangDong/telegram-downloader/releases)）。
 
 ## 能做什么
 
@@ -228,6 +228,7 @@ Vite 开发服务器在 `http://localhost:9245`，改前端即时生效；改 Go
 - **详情**：集列表按「批次 + 集号」排序（跨批次重号的推测集不会串成 1,1,2,2）；行内可「播放」（复用片库那套边下边播浮层，不用先下载）或「下载本集」；底部一键入队没下载的集。文件状态四态（未下载 / 排队中 / 下载中 / 已下载）与「已在片库」是两件事，分开显示。集号是推测出来的会打「推测」角标，**不计入「共 N 集」，也不参与缺集判断**。
 - **库版本旧**：页面会给「升级索引」按钮（GUI **不会**自动迁移）。升级前自动备份成 `search_index.pre-v4.<时间戳>.db`，在一个写事务里完成；采集进行中抢不到写锁会提示稍后重试，库不会被写坏。
 - **在线搜索**：搜索框右边的范围下拉 + 按钮会真的发 Telegram 请求（不是拿已采数据再过滤）。下拉「频道搜索」走 `messages.searchGlobal`（`broadcasts_only`），「含已加入会话」走同一个接口但连群组一起搜；两档都是**一页一个请求**，实测都在 3 秒内返回（早期「逐个会话补搜」的实现要 80 秒以上，已换成这条快路，逐频道深挖留在命令行 `-per-channel`）。还有下一页时按钮变成「继续翻页」（带官方游标，游标与范围严格绑定，换范围会重新从第一页开始），到底了自动变回「在线搜索」并提示「已到最后一页」。结果写进同一份索引库，与命令行的 `-action search` 是同一个内核；同一关键词重复搜「新增资源 0」是幂等的结果，不是搜索失败。
+- **关键词匹配口径**（v0.3.5 起）：搜索框的过滤按「原样子串 + 折叠标点后子串」两条腿匹配。库里的剧名保留原始写法（例如 `橙•琼明神女录`、`某剧 #黄果短剧`），你手打 `橙琼明神女录`（不带间隔号）也能搜到；折叠时只去掉标点与空白、并统一大小写，汉字/字母/数字不动，所以不会把无关的剧也捞出来。关键词全由标点组成时退回原文匹配，不会返回整库。
 - **库还是空的**：页面给一条可复制的采集命令，跑完点「刷新状态」即可。
 
 `search_index.db` 与 `session\kv.db` 是两份独立的库，采集不写登录态；采集进程要读 `kv.db`，客户端开着时 `tgsearch` 会走只读快照，不必特意退出。
@@ -327,5 +328,5 @@ wails3 task build                                          # 打包 exe
 
 ## 版本与许可
 
-- 版本：`v0.3.4`（`internal/version/version.go` 与 git tag 同步维护）。
+- 版本：`v0.3.5`（`internal/version/version.go` 与 git tag 同步维护）。
 - 许可：[AGPL-3.0](LICENSE)。第三方组件与许可见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

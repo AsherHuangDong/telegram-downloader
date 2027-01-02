@@ -351,9 +351,9 @@ func (s *ResourcesService) ListSeries(filter SeriesFilter) (SeriesPage, *ErrorPa
 	where := []string{"1=1"}
 	args := []any{}
 	if q := strings.TrimSpace(filter.Q); q != "" {
-		pat := "%" + q + "%"
-		where = append(where, "(s.norm_title LIKE ? OR s.title LIKE ?)")
-		args = append(args, pat, pat)
+		clause, qArgs := titleMatchClause("s.title", "s.norm_title", q)
+		where = append(where, clause)
+		args = append(args, qArgs...)
 	}
 	if kind == "video" {
 		// 只保留「至少有一条视频资源」的剧；图片不进 series，这里排除的是
@@ -408,6 +408,62 @@ func (s *ResourcesService) ListSeries(filter SeriesFilter) (SeriesPage, *ErrorPa
 		page.Status = "empty"
 	}
 	return page, nil
+}
+
+// looseDropRunes 是在「宽松匹配」里要丢掉的标点与分隔符。
+//
+// 库里的剧名保留原始写法（例如「橙•琼明神女录」「琼明神女录 #黄果短剧」），
+// 用户手打关键词时几乎不会带上这些点和井号，只做原样子串匹配就会出现
+// 「明明库里有，搜了却是空的」。这里把两边都折叠成「只留汉字/字母/数字」再比。
+const looseDropRunes = "•·-—–_|#,.，。:：;；!！?？、/\\()（）[]【】{}<>《》“”‘’ \t"
+
+// looseQuery 把关键词折叠成宽松形式（去掉 looseDropRunes 里的字符并转小写）。
+func looseQuery(q string) string {
+	var b strings.Builder
+	b.Grow(len(q))
+	for _, r := range strings.ToLower(q) {
+		if strings.ContainsRune(looseDropRunes, r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// looseOrSelf 返回宽松形式；关键词里全是标点时（折叠后为空串）退回原文，
+// 免得空串 LIKE '%%' 把整库都当命中。
+func looseOrSelf(q string) string {
+	if lq := looseQuery(q); lq != "" {
+		return lq
+	}
+	return q
+}
+
+// looseTitleExpr 返回「折叠掉标点后」的列表达式，与 looseQuery 用同一份字符集。
+func looseTitleExpr(col string) string {
+	expr := "lower(" + col + ")"
+	for _, r := range looseDropRunes {
+		expr = "replace(" + expr + ", '" + string(r) + "', '')"
+	}
+	return expr
+}
+
+// titleMatchClause 生成标题/资源名的关键词条件：原样子串 + 折叠标点后的子串。
+//
+// 两条都带上而不是二选一：原样匹配能吃到索引（常见情况仍然快），
+// 折叠匹配兜住「写法不同但有同一个名字」的情况。
+func titleMatchClause(titleCol, normCol, q string) (string, []any) {
+	pat := "%" + q + "%"
+	clauses := []string{normCol + " LIKE ?", titleCol + " LIKE ?"}
+	args := []any{pat, pat}
+	if lq := looseQuery(q); lq != "" {
+		lpat := "%" + lq + "%"
+		clauses = append(clauses,
+			looseTitleExpr(normCol)+" LIKE ?",
+			looseTitleExpr(titleCol)+" LIKE ?")
+		args = append(args, lpat, lpat)
+	}
+	return "(" + strings.Join(clauses, " OR ") + ")", args
 }
 
 func clampLimit(limit int) int {
@@ -879,9 +935,9 @@ func (s *ResourcesService) ListPhotos(filter PhotoFilter) (PhotoPage, *ErrorPayl
 	where := []string{"r.kind = 'photo'"}
 	args := []any{}
 	if q := strings.TrimSpace(filter.Q); q != "" {
-		pat := "%" + q + "%"
-		where = append(where, "(r.norm_title LIKE ? OR r.title LIKE ?)")
-		args = append(args, pat, pat)
+		clause, qArgs := titleMatchClause("r.title", "r.norm_title", q)
+		where = append(where, clause)
+		args = append(args, qArgs...)
 	}
 	whereSQL := strings.Join(where, " AND ")
 
@@ -1000,8 +1056,10 @@ func (s *ResourcesService) ListHints(filter HintFilter) (HintPage, *ErrorPayload
 	where := []string{"1=1"}
 	args := []any{}
 	if q := strings.TrimSpace(filter.Q); q != "" {
-		where = append(where, "h.text LIKE ?")
-		args = append(args, "%"+q+"%")
+		// 线索是整段文字，同样按「原样 + 折叠标点」两条腿匹配：
+		// 用户搜「橙琼明神女录」也要能命中写着「橙•琼明神女录 EP3」的线索。
+		where = append(where, "(h.text LIKE ? OR "+looseTitleExpr("h.text")+" LIKE ?)")
+		args = append(args, "%"+q+"%", "%"+looseOrSelf(q)+"%")
 	}
 	whereSQL := strings.Join(where, " AND ")
 
