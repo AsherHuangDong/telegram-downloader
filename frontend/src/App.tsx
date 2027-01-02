@@ -290,6 +290,16 @@ function App() {
         [goChat]
     );
 
+    // 从别的页（资源发现页线索卡）点链接进来：先把左栏切回会话，再切会话并定位。
+    // 不切 tab 的话会话会「打开在背后」，用户看着资源页毫无反应。
+    const handleOpenChatFromPage = useCallback(
+        (next: Chat, messageId: number) => {
+            setTab("chats");
+            goChat(next, messageId, true);
+        },
+        [goChat]
+    );
+
     /** goBack 回到上一个会话：页面本来就常驻，这里只切显隐，滚动位置原样保留。 */
     const goBack = useCallback(() => {
         const prev = framesRef.current;
@@ -386,6 +396,7 @@ function App() {
                 <ResourcesPage
                     defaultDir={defaultDir}
                     onStartDownload={handleStartDownload}
+                    onOpenChat={handleOpenChatFromPage}
                 />
             );
         }

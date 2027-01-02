@@ -4288,40 +4288,26 @@ body {
     overflow: hidden;
 }
 
-.res-hint-links {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-}
-
-/* 链接行与正文同处一块，靠左对齐成列，不再单独包一层背景块。 */
-.res-hint-link {
-    align-items: center;
-    color: var(--text-dim);
-    display: flex;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
-    gap: 6px;
-    margin-top: 2px;
-    overflow-wrap: anywhere;
-}
-
-/* 链接本体做成按钮而不是 <a>：Wails webview 里 target=_blank 打不开，
-   点击要交给系统浏览器（DialogService.OpenURL）。 */
-.res-hint-link-text {
+/* 正文里的链接：像 Telegram 消息那样内嵌在句子里高亮可点，
+   不再单独列「https://t.me/… ［复制］」清单（用户明确要求）。
+   做成 <button> 而不是 <a>：Wails webview 里 target=_blank 打不开，
+   点击要交回前端切会话 / 应用内定位。 */
+.res-hint-inline {
     background: none;
     border: 0;
     color: var(--accent);
     cursor: pointer;
-    flex: 1;
     font: inherit;
     padding: 0;
     text-align: left;
+    text-decoration: underline;
+    text-underline-offset: 2px;
     word-break: break-all;
 }
 
-.res-hint-link-text:hover {
-    text-decoration: underline;
+.res-hint-inline:hover {
+    color: var(--accent-hover, var(--accent));
+    text-decoration-thickness: 2px;
 }
 
 /* ---------- 错误态动作区 ---------- */

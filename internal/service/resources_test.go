@@ -10,9 +10,11 @@ package service
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1492,5 +1494,137 @@ func TestResourcesExpandHintReadsLinksAndReports(t *testing.T) {
 	if _, fail := svc.ExpandHint("", 0); fail == nil ||
 		fail.Code != string(apperr.CodeInvalidArgument) {
 		t.Fatalf("空定位应报 invalid_argument，实际 %+v", fail)
+	}
+}
+
+// TestResourcesSearchAutoExpandsHintLinks 钉住「搜索剧集时直接把清单内容拿过来」：
+// 搜索成功后，本服务要自己按关键词捞相关线索里的链接交给展开实现，并把展开的
+// 新增数并进报告——不再要求用户先去线索 tab 手动点「取回链接」。
+func TestResourcesSearchAutoExpandsHintLinks(t *testing.T) {
+	f := newFixture(t)
+	// 线索正文写的是带间隔号的「橙•琼明神女录」，用户搜不带标点的写法也要命中。
+	f.exec(t, `INSERT INTO listing_hints (source_id, message_id, text, links_json, names_json, created_at)
+        VALUES ('src1', 970, '清单：橙•琼明神女录 EP1-EP3', ?, '[]', ?)`,
+		`["https://t.me/abc/21","https://t.me/abc/22"]`, testLater)
+	// 另一条同关键词线索，含一条重复链接（去重后仍只展开一次）。
+	f.exec(t, `INSERT INTO listing_hints (source_id, message_id, text, links_json, names_json, created_at)
+        VALUES ('src1', 971, '橙•琼明神女录 合集', ?, '[]', ?)`,
+		`["https://t.me/abc/22","https://t.me/abc/23"]`, testNow)
+
+	svc := NewResourcesServiceWithSearch(f.dir, nil,
+		func(ctx context.Context, indexPath string, req ResourceSearchRequest) (ResourceSearchReport, error) {
+			return ResourceSearchReport{
+				Query: req.Query, Scope: req.Scope, Channels: 3, Scanned: 16,
+				Resources: 5, Inserted: 1,
+			}, nil
+		})
+	t.Cleanup(func() { _ = svc.Close() })
+
+	var gotLinks []string
+	calls := 0
+	svc.SetHintExpander(func(ctx context.Context, indexPath string, links []string) (HintExpandReport, error) {
+		calls++
+		gotLinks = links
+		if !strings.HasSuffix(filepath.ToSlash(indexPath), "search_index.db") {
+			t.Errorf("应把索引库路径交给展开实现，实际 %q", indexPath)
+		}
+		return HintExpandReport{
+			Links:     len(links),
+			Fetched:   len(links),
+			Channels:  2,
+			Resources: len(links),
+			Inserted:  3,
+			Failed: []HintLinkFailure{
+				{Link: "https://t.me/abc/23", Reason: "取消息失败：频道不可访问"},
+			},
+		}, nil
+	})
+
+	rep, fail := svc.Search(ResourceSearchRequest{Query: "橙琼明神女录", Scope: "channels"})
+	if fail != nil {
+		t.Fatalf("搜索失败: %+v", fail)
+	}
+	if calls != 1 {
+		t.Fatalf("搜索后应当自动展开一次，实际调用 %d 次", calls)
+	}
+	// 三条不重复的链接（取 970 与 971 两条线索，重复的 abc/22 只算一次）。
+	// 顺序不钉：线索行按 created_at 排，这里是同一轮写入，先后不影响「都取到了」。
+	want := map[string]bool{
+		"https://t.me/abc/21": true,
+		"https://t.me/abc/22": true,
+		"https://t.me/abc/23": true,
+	}
+	if len(gotLinks) != len(want) {
+		t.Fatalf("应把命中的线索链接去重后交给实现，实际 %v（期望 %v）", gotLinks, want)
+	}
+	for _, l := range gotLinks {
+		if !want[l] {
+			t.Fatalf("出现了不该展开的链接 %q（整批 %v）", l, gotLinks)
+		}
+	}
+	if rep.ExpandedLinks != 3 || rep.ExpandedInserted != 3 || rep.ExpandedFetched != 3 {
+		t.Fatalf("展开计数没回填：%+v", rep)
+	}
+	// 搜索本身新增 1 条 + 展开新增 3 条：界面上的「新增资源」要含展开来的。
+	if rep.Inserted != 4 {
+		t.Fatalf("新增资源应合并搜索与展开，实际 %d 期望 4", rep.Inserted)
+	}
+	if len(rep.ExpandFailed) != 1 || rep.ExpandFailed[0].Link != "https://t.me/abc/23" {
+		t.Fatalf("取不回来的链接要原样回传，实际 %+v", rep.ExpandFailed)
+	}
+	if rep.ExpandError != "" {
+		t.Fatalf("成功时不该有 expandError，实际 %q", rep.ExpandError)
+	}
+
+	// 无关关键词：库里没有匹配线索，不能凭空调用展开实现。
+	before := calls
+	rep2, fail := svc.Search(ResourceSearchRequest{Query: "完全不存在的关键词XYZ", Scope: "channels"})
+	if fail != nil {
+		t.Fatalf("第二次搜索失败: %+v", fail)
+	}
+	if calls != before {
+		t.Fatalf("没有相关线索时不该调用展开实现，实际多调用 %d 次", calls-before)
+	}
+	if rep2.ExpandedLinks != 0 || rep2.ExpandSkipped != 0 {
+		t.Fatalf("没有相关线索时展开计数应为 0，实际 %+v", rep2)
+	}
+}
+
+// TestResourcesSearchAutoExpandLinksCapped 验证预算上限：链接超过上限时只展开前 N 条，
+// 并把没展开的条数如实报出来（不假装全展开了）。
+func TestResourcesSearchAutoExpandLinksCapped(t *testing.T) {
+	f := newFixture(t)
+	links := make([]string, 0, hintAutoExpandLinks+3)
+	for i := 0; i < hintAutoExpandLinks+3; i++ {
+		links = append(links, "https://t.me/cap/"+strconv.Itoa(i+1))
+	}
+	raw, err := json.Marshal(links)
+	if err != nil {
+		t.Fatalf("拼链接失败: %v", err)
+	}
+	f.exec(t, `INSERT INTO listing_hints (source_id, message_id, text, links_json, names_json, created_at)
+        VALUES ('src1', 980, '上限测试清单 01.mp4', ?, '[]', ?)`,
+		string(raw), testLater)
+
+	svc := NewResourcesServiceWithSearch(f.dir, nil,
+		func(ctx context.Context, indexPath string, req ResourceSearchRequest) (ResourceSearchReport, error) {
+			return ResourceSearchReport{Query: req.Query, Scope: req.Scope, Channels: 1, Scanned: 1}, nil
+		})
+	t.Cleanup(func() { _ = svc.Close() })
+	var got int
+	svc.SetHintExpander(func(ctx context.Context, indexPath string, links []string) (HintExpandReport, error) {
+		got = len(links)
+		return HintExpandReport{Links: len(links)}, nil
+	})
+
+	rep, fail := svc.Search(ResourceSearchRequest{Query: "上限测试清单", Scope: "channels"})
+	if fail != nil {
+		t.Fatalf("搜索失败: %+v", fail)
+	}
+	if got != hintAutoExpandLinks {
+		t.Fatalf("最多只该展开 %d 条，实际 %d", hintAutoExpandLinks, got)
+	}
+	if rep.ExpandSkipped != 3 {
+		t.Fatalf("超出上限的条数要如实报出，实际 %d 期望 3", rep.ExpandSkipped)
 	}
 }

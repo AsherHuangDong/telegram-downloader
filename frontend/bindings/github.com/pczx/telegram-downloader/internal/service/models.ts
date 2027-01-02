@@ -619,6 +619,36 @@ export interface ResourceSearchReport {
      */
     "inserted": number;
     "hints": number;
+
+    /**
+     * ExpandedInserted 是这次搜索**自动**从「文本清单」线索里取回并新增的资源条数。
+     * 
+     * 用户诉求：搜剧集时不该先去线索里手动「取回链接」，内容要直接拿过来。
+     * 所以搜索一边返回命中、一边把清单里的链接取回落库；这里把「其中多少是新资源」
+     * 单独报出来，界面才能说明「新增 N 条里有 M 条是清单展开来的」。
+     */
+    "expandedInserted": number;
+
+    /**
+     * ExpandedLinks 参与自动展开的清单链接数；ExpandSkipped 是受预算上限没展开的条数。
+     */
+    "expandedLinks": number;
+    "expandSkipped": number;
+
+    /**
+     * ExpandedFetched 成功取回并落库的消息条数。
+     */
+    "expandedFetched": number;
+
+    /**
+     * ExpandError 自动展开这一步失败的原因（搜索本身已经成功，不推翻结果）。
+     */
+    "expandError"?: string;
+
+    /**
+     * ExpandFailed 取不回来的清单链接（逐条给原因，不吞）。
+     */
+    "expandFailed"?: HintLinkFailure[] | null;
     "nextCursor"?: string;
     "hasMore": boolean;
     "elapsedMs": number;

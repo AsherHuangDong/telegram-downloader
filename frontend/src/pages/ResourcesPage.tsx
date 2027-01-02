@@ -9,8 +9,10 @@
 //
 // 页面结构：状态条 / 二级 tab（剧集·图片·线索）/ 列表区；点剧名在同页切到详情。
 import {useCallback, useEffect, useMemo, useRef, useState} from "react";
-import {dialogs, player, resources} from "../api";
+import type {ReactNode} from "react";
+import {chats, dialogs, player, resources} from "../api";
 import type {
+    Chat,
     HintItem,
     IndexStatus,
     ItemSpec,
@@ -34,6 +36,89 @@ import {
 const PAGE = 50;
 /** 空库时给用户抄的那条采集命令。 */
 const COLLECT_CMD = "tgsearch -mode resources -action crawl -all";
+
+/**
+ * 线索正文里可点的 Telegram 链接：t.me/<name>/<id>、t.me/c/<id>/<id>、telegram.me/…、tg://…。
+ *
+ * 只认 Telegram 自家的链接——正文里其他网址照原样当文字，不劫持。
+ * 用 source + 每次新建 RegExp 的写法，避免全局正则的 lastIndex 在多次渲染间串味。
+ */
+const HINT_LINK_RE = /(?:https?:\/\/)?(?:t\.me|telegram\.me)\/[^\s<>"'）)]+|tg:\/\/[^\s<>"']+/i;
+
+/**
+ * hintLinkNodes 把线索正文渲染成「文字 + 内嵌可点链接」——链接就是文案的一部分。
+ *
+ * 用户诉求（2027-01-02）：不要把链接单独列成一行行带「复制」的清单，要像 Telegram
+ * 消息那样让链接高亮在句子里。所以这里按原文位置切分正文，命中链接的位置换成
+ * 可点按钮，其余部分保持原样（含换行）。
+ *
+ * dbLinks 是库里存的那批链接（正文可能只显示了前 6 行、或链接在 caption 实体里）：
+ * 正文里一个都没命中时才把它们补在末尾，仍然以「文案」形态出现，不退回清单。
+ */
+function hintLinkNodes(
+    text: string,
+    onOpen: (url: string) => void,
+    dbLinks: string[]
+): ReactNode[] {
+    const re = new RegExp(HINT_LINK_RE.source, "gi");
+    const out: ReactNode[] = [];
+    let last = 0;
+    let hit = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+        const raw = m[0];
+        if (m.index > last) {
+            out.push(text.slice(last, m.index));
+        }
+        // 正文里常写成 t.me/xxx/12（不带协议），点开前补成完整 https 地址。
+        const url = /^(?:https?:|tg:)/i.test(raw) ? raw : `https://${raw}`;
+        out.push(
+            <button
+                type="button"
+                className="res-hint-inline"
+                key={`hl${hit}`}
+                title={`在客户端里打开 ${url}`}
+                onClick={(ev) => {
+                    ev.stopPropagation();
+                    onOpen(url);
+                }}
+            >
+                {raw}
+            </button>
+        );
+        hit += 1;
+        last = m.index + raw.length;
+    }
+    if (last < text.length) {
+        out.push(text.slice(last));
+    }
+    if (hit === 0 && dbLinks.length > 0) {
+        if (out.length > 0) {
+            out.push("\n");
+        }
+        dbLinks.forEach((link, idx) => {
+            if (idx > 0) {
+                out.push(" ");
+            }
+            const url = /^(?:https?:|tg:)/i.test(link) ? link : `https://${link}`;
+            out.push(
+                <button
+                    type="button"
+                    className="res-hint-inline"
+                    key={`dl${idx}`}
+                    title={`在客户端里打开 ${url}`}
+                    onClick={(ev) => {
+                        ev.stopPropagation();
+                        onOpen(url);
+                    }}
+                >
+                    {link}
+                </button>
+            );
+        });
+    }
+    return out;
+}
 
 type TabKey = "series" | "photos" | "hints";
 
@@ -371,11 +456,18 @@ const MISSING_CHIP_LIMIT = 24;
 export function ResourcesPage({
     defaultDir,
     onStartDownload,
+    onOpenChat,
 }: {
     /** 默认下载目录（来自设置）。 */
     defaultDir: string;
     /** 入队下载：与会话页 / 片库页共用同一条入口。 */
     onStartDownload: (dir: string, items: ItemSpec[]) => Promise<void>;
+    /**
+     * 在**本客户端内**切到某个会话并定位到一条消息（线索卡里点链接走这里）。
+     *
+     * 不是唤起官方客户端：用户明确要求「点链接进的是当前客户端的频道」。
+     */
+    onOpenChat?: (chat: Chat, messageId: number) => void;
 }) {
     const [status, setStatus] = useState<IndexStatus | null>(null);
     const [statusErr, setStatusErr] = useState("");
@@ -498,6 +590,27 @@ export function ResourcesPage({
                 }
                 if (rep.hints > 0) {
                     bits.push(`线索 ${rep.hints}`);
+                }
+                // 清单展开是这版的关键动作：搜索时就把「文本清单」里的 t.me 链接取回落库，
+                // 不再要用户先去线索 tab 手动取回。这里把展开结果如实报出来（含没展开的）。
+                if (rep.expandedLinks > 0) {
+                    bits.push(
+                        `顺手展开清单 ${rep.expandedLinks} 条链接（新增 ${rep.expandedInserted} 条）`
+                    );
+                }
+                if (rep.expandSkipped > 0) {
+                    bits.push(
+                        `还有 ${rep.expandSkipped} 条清单链接这轮没展开（可在线索卡的「取回链接」补齐）`
+                    );
+                }
+                if (rep.expandError) {
+                    bits.push(`清单展开失败：${rep.expandError}`);
+                }
+                const expandFailed = rep.expandFailed ?? [];
+                if (expandFailed.length > 0) {
+                    bits.push(
+                        `${expandFailed.length} 条清单链接取不回来（例：${expandFailed[0].reason}）`
+                    );
                 }
                 if (rep.throttled) {
                     bits.push("这次一条都没拿到（可能被限流或关键词太窄），稍后再试");
@@ -751,13 +864,30 @@ export function ResourcesPage({
         }
     };
 
-    /** openLink 在 Telegram 客户端里打开一条消息链接（跳到对应频道的那条消息）。 */
+    /**
+     * openLink 打开线索正文里的一条消息链接。
+     *
+     * 真机反馈（2027-01-02）：点链接不能把用户甩到官方 Telegram 客户端，要留在
+     * **当前客户端**里——所以先让后端把链接解析成「会话 + 消息 ID」，再交给上层
+     * 切会话并定位到那条消息（与消息正文里点链接是同一套动作）。解析不出来才退回
+     * 系统协议唤起，并且把失败原因显示出来，不假装跳转成功。
+     */
     const openLink = async (link: string) => {
         try {
+            const target = await chats.openLink(link);
+            if (onOpenChat) {
+                onOpenChat(target.chat, target.messageId);
+                setNotice(
+                    target.messageId > 0
+                        ? `已跳到「${target.chat.title}」第 ${target.messageId} 条`
+                        : `已跳到「${target.chat.title}」`
+                );
+                return;
+            }
+            // 上层没给跳转能力（理论不会发生）：退回系统协议，至少别静默没反应。
             await dialogs.openTelegram(link);
         } catch (err) {
-            // 没装客户端时后端会退回浏览器并带回说明——要显示出来，不能当跳转成功。
-            setNotice(errorMessage(err));
+            setNotice(`打不开这个链接：${errorMessage(err)}`);
         }
     };
 
@@ -1381,7 +1511,10 @@ export function ResourcesPage({
                             {series.items.length === 0 && !series.loading && !series.err && (
                                 <div className="empty res-empty">
                                     <div>没有匹配的剧</div>
-                                    <div className="hint">换个关键词，或把排序切回「最近活跃」。</div>
+                                    <div className="hint">
+                                        本地库里还没有；点上方「在线搜索」会真去 Telegram 搜，
+                                        顺手把「文本清单」线索里的 t.me 链接也取回来，不用先去线索 tab 手动取。
+                                    </div>
                                 </div>
                             )}
                             <div className="res-more" ref={series.markerRef}>
@@ -1506,32 +1639,19 @@ export function ResourcesPage({
                                                 </button>
                                             )}
                                         </div>
-                                        {/* 文案与链接是同一个整体：链接紧跟在正文下面、
-                                            同一块里按行排，不再单独开一块「链接区」。
-                                            点链接是在 Telegram 里跳到那条消息，不是开浏览器。
-                                            只有正文那段会被 6 行折叠，链接永远可见。 */}
+                                        {/* 文案与链接是同一个整体（用户给的参照就是 Telegram 消息气泡）：
+                                            链接**内嵌在正文里**、按原文位置高亮可点，不再单独列一串
+                                            「https://t.me/… ［复制］」清单。
+                                            点链接留在当前客户端里跳到那条消息，不开浏览器、不唤起官方客户端。
+                                            只有正文那段会被 6 行折叠。 */}
                                         <div className="res-hint-text">
                                             <span className={clipped ? "res-hint-clip" : ""}>
-                                                {(open ? lines : lines.slice(0, 6)).join("\n")}
+                                                {hintLinkNodes(
+                                                    (open ? lines : lines.slice(0, 6)).join("\n"),
+                                                    (url) => void openLink(url),
+                                                    links
+                                                )}
                                             </span>
-                                            {links.map((link) => (
-                                                <span className="res-hint-link" key={link}>
-                                                    <button
-                                                        className="res-hint-link-text"
-                                                        title="在 Telegram 里跳到这条消息"
-                                                        onClick={() => void openLink(link)}
-                                                    >
-                                                        {link}
-                                                    </button>
-                                                    <button
-                                                        className="btn btn-ghost btn-xs"
-                                                        title="复制这条链接"
-                                                        onClick={() => void copyLink(link)}
-                                                    >
-                                                        {copiedLink === link ? "已复制" : "复制"}
-                                                    </button>
-                                                </span>
-                                            ))}
                                         </div>
                                     </div>
                                 );

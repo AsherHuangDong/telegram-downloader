@@ -1674,9 +1674,24 @@ type ResourceSearchReport struct {
 	// 后者以前只显示「新增资源 0」，看着像翻页没生效。
 	Inserted int `json:"inserted"`
 	Hints    int `json:"hints"`
-	NextCursor string `json:"nextCursor,omitempty"`
-	HasMore    bool   `json:"hasMore"`
-	ElapsedMs  int64  `json:"elapsedMs"`
+	// ExpandedInserted 是这次搜索**自动**从「文本清单」线索里取回并新增的资源条数。
+	//
+	// 用户诉求：搜剧集时不该先去线索里手动「取回链接」，内容要直接拿过来。
+	// 所以搜索一边返回命中、一边把清单里的链接取回落库；这里把「其中多少是新资源」
+	// 单独报出来，界面才能说明「新增 N 条里有 M 条是清单展开来的」。
+	ExpandedInserted int `json:"expandedInserted"`
+	// ExpandedLinks 参与自动展开的清单链接数；ExpandSkipped 是受预算上限没展开的条数。
+	ExpandedLinks int `json:"expandedLinks"`
+	ExpandSkipped int `json:"expandSkipped"`
+	// ExpandedFetched 成功取回并落库的消息条数。
+	ExpandedFetched int `json:"expandedFetched"`
+	// ExpandError 自动展开这一步失败的原因（搜索本身已经成功，不推翻结果）。
+	ExpandError string `json:"expandError,omitempty"`
+	// ExpandFailed 取不回来的清单链接（逐条给原因，不吞）。
+	ExpandFailed []HintLinkFailure `json:"expandFailed,omitempty"`
+	NextCursor   string            `json:"nextCursor,omitempty"`
+	HasMore      bool              `json:"hasMore"`
+	ElapsedMs    int64             `json:"elapsedMs"`
 	// Throttled 表示本次一条消息都没拿到（多为频率限制），文案里会提示稍后再试。
 	Throttled bool `json:"throttled,omitempty"`
 }
@@ -1754,6 +1769,11 @@ func (s *ResourcesService) Search(req ResourceSearchRequest) (ResourceSearchRepo
 
 	// 库变了：丢掉长驻只读连接，下次查询重建（否则界面可能读到搜索前的快照）。
 	_ = s.Close()
+
+	// 搜索完顺手把「与关键词相关」的清单线索里的链接取回来：
+	// 用户诉求是「搜剧集应该直接把内容拿过来、并且允许翻页」，不该让他先去线索 tab
+	// 手动点「取回链接」。只对 GUI 这条链路做（tgsearch 的 CLI 契约不动，下游不受影响）。
+	rep = s.autoExpandHintLinks(rep, req.Query, started)
 	return rep, nil
 }
 
@@ -1881,3 +1901,133 @@ func (s *ResourcesService) hintLinks(ctx context.Context, sourceID string, messa
 // hintExpandTimeout 是一次线索展开的总时限：一条链接一次 RPC，
 // 一条线索常见 10–20 条链接，给 120s 留足慢网余量。
 const hintExpandTimeout = 120 * time.Second
+
+// ── 搜索时自动展开清单链接 ─────────────────────────────────────────────
+//
+// 用户诉求（2027-01-02）：「搜索剧集应该直接把内容拿过来，并允许翻页」——上一版
+// 要求用户先去「线索」tab 手动点「取回 N 条链接」，被明确判为不满足预期。
+//
+// 所以搜索成功后，本服务自己按关键词去 listing_hints 里捞相关清单线索（与线索 tab
+// 同一套「原样 + 折叠标点」匹配），把里面的 t.me 链接交给注入的展开实现逐条取回，
+// 走的是与手动「取回链接」完全同一条落库路径，因此搜出来的剧集与它们合成一份。
+//
+// 只做 GUI 这条链路：tgsearch 的 `-action search` 不经过 service，CLI 的 flag 与
+// 对外 JSON 一字不动，下游（OMIYARA 追更管家）行为不受影响。
+// 取不回来的链接与没展开的条数都如实报出来，不假装全都取到了。
+
+const (
+	// hintAutoExpandLinks 一次搜索自动展开的链接上限：一条清单常见 10–20 条链接，
+	// 25 条能整条取完最近的一条清单。
+	//
+	// 定 25 而不是更大是按实测算的：真机副本上取一条链接 ≈2.4 秒（6 条 14.2s），
+	// 25 条约 60 秒，正好落在下面的时间上限里，不会取到一半被掐断。
+	// 剩下的条数如实报出来，用户可以点「继续翻页」或线索卡上的「取回 N 条链接」补齐。
+	hintAutoExpandLinks = 25
+	// hintAutoExpandRows 一次搜索最多看多少条线索行（按最近写入优先）。
+	hintAutoExpandRows = 30
+	// hintAutoExpandTimeout 自动展开的时间上限，超时就停并如实说明。
+	hintAutoExpandTimeout = 90 * time.Second
+)
+
+// autoExpandHintLinks 把与关键词相关的清单线索里的链接取回并落库，返回补齐后的报告。
+//
+// 失败不推翻搜索本身：搜索已经成功落库，这里失败只写进报告的 expandError。
+func (s *ResourcesService) autoExpandHintLinks(rep ResourceSearchReport, query string, started time.Time) ResourceSearchReport {
+	if strings.TrimSpace(query) == "" {
+		return rep
+	}
+	s.mu.Lock()
+	fn := s.expander
+	s.mu.Unlock()
+	if fn == nil {
+		// 没接入展开实现（比如未登录）：搜索照常返回，不报错、不假装展开过。
+		return rep
+	}
+
+	readCtx, cancelRead := context.WithTimeout(context.Background(), defaultQueryTimeout)
+	links, skipped, fail := s.hintLinksForQuery(readCtx, query, hintAutoExpandLinks)
+	cancelRead()
+	rep.ExpandSkipped = skipped
+	if fail != nil {
+		rep.ExpandError = fail.Code + " " + fail.Message
+		return rep
+	}
+	if len(links) == 0 {
+		return rep
+	}
+
+	// 再丢一次长驻只读连接：展开要写库。
+	_ = s.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), hintAutoExpandTimeout)
+	defer cancel()
+
+	ex, err := fn(ctx, s.IndexPath(), links)
+	rep.ExpandedLinks = len(links)
+	if err != nil {
+		rep.ExpandError = err.Error()
+		_ = s.Close()
+		return rep
+	}
+	rep.ExpandedInserted = ex.Inserted
+	rep.ExpandedFetched = ex.Fetched
+	rep.ExpandFailed = ex.Failed
+	rep.Inserted += ex.Inserted
+	rep.Resources += ex.Resources
+	rep.Hints += ex.Hints
+	if rep.ElapsedMs == 0 || time.Since(started).Milliseconds() > rep.ElapsedMs {
+		// 搜索本身耗时 + 展开耗时要一起算，界面上的秒数才是这一轮真实等待。
+		rep.ElapsedMs = time.Since(started).Milliseconds()
+	}
+	_ = s.Close()
+	return rep
+}
+
+// hintLinksForQuery 按关键词捞相关线索里的链接（去重、按上限截断）。
+//
+// 匹配方式与线索 tab 的 ListHints 一致：原样子串 + 折叠标点后子串，两条腿都留，
+// 所以搜「橙琼明神女录」也能命中写着「橙•琼明神女录 EP3」的清单。
+// 返回的 skipped 是超过 limit 没展开的链接数。
+func (s *ResourcesService) hintLinksForQuery(ctx context.Context, q string, limit int) ([]string, int, *ErrorPayload) {
+	tx, fail := s.readTx(ctx)
+	if fail != nil {
+		return nil, 0, fail
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT links_json FROM listing_hints h
+		  WHERE h.text LIKE ? OR `+looseTitleExpr("h.text")+` LIKE ?
+		  ORDER BY h.created_at DESC, h.source_id ASC, h.message_id DESC
+		  LIMIT ?`,
+		"%"+q+"%", "%"+looseOrSelf(q)+"%", hintAutoExpandRows)
+	if err != nil {
+		return nil, 0, ptr(classifyQueryErr(err))
+	}
+	defer rows.Close()
+
+	seen := map[string]bool{}
+	var links []string
+	skipped := 0
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, 0, ptr(Failuref(CodeIndexFailed, "读取线索行失败："+err.Error()))
+		}
+		for _, l := range decodeStringArray(raw) {
+			l = strings.TrimSpace(l)
+			if l == "" || seen[l] {
+				continue
+			}
+			seen[l] = true
+			if len(links) >= limit {
+				skipped++
+				continue
+			}
+			links = append(links, l)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, ptr(classifyQueryErr(err))
+	}
+	return links, skipped, nil
+}
