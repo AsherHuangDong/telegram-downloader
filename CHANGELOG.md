@@ -2,6 +2,26 @@
 
 本文件记对外可见的变化。版本号只在 `internal/version/version.go` 维护一处，与 git tag 对齐。
 
+## v0.4.1 — 2027-01-02
+
+修 v0.4.0 没修透的「继续翻页」：**上一版只把提示条讲清楚了，真正的翻页 bug 还在**。库结构、CLI flag、
+对外 JSON 字段均未动。
+
+- 真机复现（副本库 + 副本会话，真打服务端）：关键词 `橙琼明神女录` 首页 15 条、`hasMore` 真，
+  用上一版产出的游标翻第二页拿到 **0 条**；换成宽关键词 `短剧`，首页 100 条、游标翻页仍是**同一页**。
+- 根因：续翻游标里的 `rate` 用的是「末条命中的消息日期」，服务端只认它自己给的 `next_rate`。
+  同一关键词对比四种组合（探针 `bin\cursorprobe`，不入库）：
+  `rate=next_rate + 末条 peer + 末条 id` → 真正下一页（`短剧`：首页 last=75232 → 下一页 last=74591）；
+  `rate=末条日期 + 同样 peer/id` → 完整页原样返回首页、分片页返回空。
+- 修法：新增纯函数 `cursorFor`（`internal/telegram/search_fetcher.go`）——`rate` 取服务端 `next_rate`，
+  拿不到 `next_rate`（`MessagesMessages` 完整结果）就不给游标、`hasMore=false`，界面按钮退回「在线搜索」；
+  末条 peer/id 缺失时也不谎报「还有下一页」。顺带修 `runChannelSearch` 里「一页命中全是私聊/普通群
+  就直接判定没有下一页」的错判（上一版会把后面的页整段丢掉）。
+- 测试：新增 `internal/telegram/search_cursor_test.go` 4 条（有 next_rate 用 next_rate / 完整结果无游标 /
+  分片无 next_rate 无游标 / 缺末条定位不谎报），全量 `go test ./...` 顶层 **324 PASS / 0 FAIL / 2 SKIP**。
+- 真机复验（同一副本库、真打服务端）：`短剧` 第 1 页 100 条 / 新增 94，游标 `…|75258`；第 2 页 100 条 /
+  新增 98，游标推进到 `…|74601`（156 条新资源真的落库）；`橙琼明神女录` 15 条 / `hasMore=false` / 无游标。
+
 ## v0.4.0 — 2027-01-02
 
 线索可用版：**只加不改**——库结构（schema v4）、tgsearch 的 flag 与对外 JSON 字段、已有页面行为都没改，

@@ -123,8 +123,8 @@ type ResourceSearchResult struct {
 	Scanned   int                     `json:"scanned"`
 	Resources int                     `json:"resources"`
 	// Inserted 是其中**新增**的资源条数（同一批消息重复命中时为 0）。
-	Inserted int    `json:"inserted"`
-	Hints    int    `json:"hints"`
+	Inserted int `json:"inserted"`
+	Hints    int `json:"hints"`
 	// NextCursor 是 channels 腿的下一页游标；HasMore 表示还能续翻。
 	NextCursor string `json:"nextCursor,omitempty"`
 	HasMore    bool   `json:"hasMore"`
@@ -341,7 +341,15 @@ func runChannelSearch(ctx context.Context, fetcher *SearchFetcher, query string,
 			return next, more
 		}
 		if len(chunk.Entries) == 0 {
-			return next, false
+			// 本页命中全是私聊/普通群（只当翻页锚点），不是资源但也不能当成「没有下一页」：
+			// 以前这里直接 return false，接下来的页就永远翻不到。
+			if !chunk.HasMore {
+				return next, false
+			}
+			next = chunk.Next
+			more = true
+			cur = chunk.Next
+			continue
 		}
 		// 一页可能横跨好几个频道：按 chatID 分组，交给上层按频道落库。
 		for chatID, entries := range groupByChat(chunk.Entries) {

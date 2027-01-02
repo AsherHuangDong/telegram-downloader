@@ -494,16 +494,21 @@ func (c *Client) searchGlobal(ctx context.Context, manager *peers.Manager,
 	return page, nil
 }
 
-// nextRateFor 决定翻页游标里的 rate：优先用最后一条命中自己的日期。
+// nextRateFor 决定翻页游标里的 rate：优先用服务端给的 next_rate。
 //
-// 一次请求内部可能已经连翻了十几批，`slice.next_rate` 只是「这批之后从那一天继续」，
-// 和「最后一条命中的 peer + id」拼在一起会互相矛盾——实测关键词「金鳞」翻到第 3 页时
-// 服务端直接返回空页（rate 是 2023 年的，id 却是 2026 年的消息），搜索就停在那儿了。
+// 2027-01-02 真机实测推翻了旧口径（旧代码优先用末条命中日期，理由写的是「next_rate 与
+// peer+id 拼起来会矛盾」）。直接对比同一关键词的游标组合：
+//
+//	rate=next_rate + 末条 peer + 末条 id → 真正下一页（关键词「短剧」：首页 first=5600/last=75232，
+//	    下一页 first=75232/last=74591）
+//	rate=末条日期 + 同样的 peer + id     → 完整页原样返回首页、分片时返回 0 条
+//
+// 也就是说按日期填 rate 才是不被服务端认的；拿不到 next_rate 时才退回末条日期。
 func nextRateFor(lastDate int, sliceNextRate int) int {
-	if lastDate > 0 {
-		return lastDate
+	if sliceNextRate > 0 {
+		return sliceNextRate
 	}
-	return sliceNextRate
+	return lastDate
 }
 
 // messagesTotal 取服务端报告的命中总数。

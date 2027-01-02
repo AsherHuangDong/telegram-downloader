@@ -163,7 +163,6 @@ func (f *SearchFetcher) globalPage(ctx context.Context, keyword string,
 
 	out.Entries = make([]searchindex.PageEntry, 0, len(raw))
 	lastID := 0
-	lastDate := 0
 	lastPeerID := int64(0)
 	lastPeerKind := ""
 	for _, item := range raw {
@@ -174,7 +173,6 @@ func (f *SearchFetcher) globalPage(ctx context.Context, keyword string,
 		}
 		// 游标一律用原始返回的最后一条（含私聊），否则下一页会错位。
 		lastID = msg.ID
-		lastDate = msg.Date
 		lastPeerID = inputPeerID(msg.PeerID)
 		lastPeerKind = peerKind(msg.PeerID)
 
@@ -189,20 +187,41 @@ func (f *SearchFetcher) globalPage(ctx context.Context, keyword string,
 		out.Entries = append(out.Entries, entry)
 	}
 
-	sliceNextRate := 0
-	if slice, ok := res.(*tg.MessagesMessagesSlice); ok {
-		sliceNextRate = slice.NextRate
+	// 下一页游标只能由「服务端这一页的分片信息」决定，见 cursorFor：
+	// 拿最后一条命中的日期当 rate 会被服务端当成无效游标（真机实测直接返回 0 条），
+	// 所以这里不再自己拼 rate。
+	out.Next, out.HasMore = cursorFor(res, lastID, lastPeerID, lastPeerKind)
+	return out, nil
+}
+
+// cursorFor 决定「下一页游标」与「还有没有下一页」。
+//
+// 为什么不用最后一条命中的日期当 rate（2027-01-02 真机实测，推翻了旧注释）：
+// 直接打 messages.searchGlobal 对比同一关键词的几种游标组合，结果很干脆——
+//
+//	rate=服务端 nextRate + 末条 peer + 末条 id → 拿到真正下一页（阔关键词「短剧」：
+//	    首页 first=5600…last=75232，下一页 first=75232…last=74591）
+//	rate=末条消息日期 + 同样的 peer + id → 完整页时原样返回首页，分片时返回 0 条
+//
+// 也就是说 rate 必须是服务端给的 next_rate，自己按日期填会让「继续翻页」变成空页
+// （用户报障「点继续翻页数据没有任何更新」就是这个）。
+// 一次请求返回 *tg.MessagesMessages（完整结果、没有 next_rate）时，本来就没有下一页，
+// 游标必须给零值，否则界面会一直显示「继续翻页」。
+func cursorFor(res tg.MessagesMessagesClass, lastID int, lastPeerID int64, lastPeerKind string) (SearchCursor, bool) {
+	var nextRate int
+	switch r := res.(type) {
+	case *tg.MessagesMessagesSlice:
+		nextRate = r.NextRate
 	}
-	out.Next = SearchCursor{
-		// rate 用最后一条命中的日期，而不是整批的 next_rate：一批结果可能跨好几个会话，
-		// next_rate 与「本条的 peer+id」拼起来会互相矛盾，服务端直接返回空页。
-		Rate:     nextRateFor(lastDate, sliceNextRate),
+	if nextRate == 0 || lastID == 0 || lastPeerID == 0 {
+		return SearchCursor{}, false
+	}
+	return SearchCursor{
+		Rate:     nextRate,
 		PeerID:   lastPeerID,
 		PeerKind: lastPeerKind,
 		OffsetID: lastID,
-	}
-	out.HasMore = (sliceNextRate != 0 || len(raw) >= limit) && lastID != 0 && lastPeerID != 0
-	return out, nil
+	}, true
 }
 
 // PeerPage 搜「已加入频道里面」这一腿：在单个频道内按关键词翻页。
