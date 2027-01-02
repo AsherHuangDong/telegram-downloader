@@ -122,7 +122,9 @@ type ResourceSearchResult struct {
 	Channels  []ResourceSearchChannel `json:"channels"`
 	Scanned   int                     `json:"scanned"`
 	Resources int                     `json:"resources"`
-	Hints     int                     `json:"hints"`
+	// Inserted 是其中**新增**的资源条数（同一批消息重复命中时为 0）。
+	Inserted int    `json:"inserted"`
+	Hints    int    `json:"hints"`
 	// NextCursor 是 channels 腿的下一页游标；HasMore 表示还能续翻。
 	NextCursor string `json:"nextCursor,omitempty"`
 	HasMore    bool   `json:"hasMore"`
@@ -305,6 +307,7 @@ func (c *Client) ResourceSearch(ctx context.Context, st *searchindex.Store,
 		item.Inserted = res.Inserted
 		item.Updated = res.Updated
 		out.Resources += res.Resources
+		out.Inserted += res.Inserted
 		out.Hints += res.Hints
 		out.Scanned += len(entries)
 		out.Channels = append(out.Channels, item)

@@ -44,6 +44,7 @@ func newResourceSearcher(client *telegram.Client) service.ResourceSearchFunc {
 			Channels:   len(res.Channels),
 			Scanned:    res.Scanned,
 			Resources:  res.Resources,
+			Inserted:   res.Inserted,
 			Hints:      res.Hints,
 			NextCursor: res.NextCursor,
 			HasMore:    res.HasMore,
@@ -51,5 +52,36 @@ func newResourceSearcher(client *telegram.Client) service.ResourceSearchFunc {
 			// 一条消息都没拿到：基本都是频率限制或关键词太窄，界面提示稍后再试。
 			Throttled: res.Scanned == 0,
 		}, nil
+	}
+}
+
+// newHintExpander 返回「把线索里的消息链接取回并落库」的实现。
+//
+// 与在线搜索同一套落库路径（internal/telegram.ExpandMessageLinks →
+// searchindex.IngestSearchPage），所以线索展开出来的剧集与搜索出来的同源。
+func newHintExpander(client *telegram.Client) service.HintExpandFunc {
+	return func(ctx context.Context, indexPath string, links []string) (service.HintExpandReport, error) {
+		st, err := searchindex.Open(indexPath)
+		if err != nil {
+			return service.HintExpandReport{}, fmt.Errorf("打开索引库失败: %w", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		res, serr := client.ExpandMessageLinks(ctx, st, links, nil)
+		if serr != nil {
+			return service.HintExpandReport{}, serr
+		}
+		out := service.HintExpandReport{
+			Links:     res.Links,
+			Fetched:   res.Fetched,
+			Channels:  res.Channels,
+			Resources: res.Resources,
+			Inserted:  res.Inserted,
+			Hints:     res.Hints,
+		}
+		for _, f := range res.Failed {
+			out.Failed = append(out.Failed, service.HintLinkFailure{Link: f.Link, Reason: f.Reason})
+		}
+		return out, nil
 	}
 }

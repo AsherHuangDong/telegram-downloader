@@ -516,6 +516,15 @@ export const dialogs = {
     /** openUrl 用系统默认浏览器打开 http/https 链接。 */
     openUrl: async (url: string) =>
         unwrapVoid(await DialogService.OpenURL(url)),
+    /**
+     * openTelegram 在 Telegram 客户端里打开一条 t.me 链接（跳到对应频道/消息）。
+     *
+     * 为什么不用 openUrl：线索卡里的链接点开要的是「跳过去接着看、接着下」，
+     * 浏览器打开的只是网页预览。没装客户端时后端会退回浏览器并带回错误说明，
+     * 调用方要把这条说明显示出来，不能当成跳转成功。
+     */
+    openTelegram: async (url: string) =>
+        unwrapVoid(await DialogService.OpenTelegram(url)),
     revealFile: async (path: string) =>
         unwrapVoid(await DialogService.RevealFile(path)),
 };
@@ -652,6 +661,18 @@ export const resources = {
      */
     search: async (req: serviceModels.ResourceSearchRequest): Promise<serviceModels.ResourceSearchReport> =>
         unwrap(await ResourcesService.Search(req), "在线搜索失败"),
+    /**
+     * expandHint 把一条线索里的 t.me 链接逐条取回并落库。
+     *
+     * 线索是被判定为「文本清单/片单」的消息，正文里全是链接；这些链接此前只能看
+     * 不能取，所以「线索一大堆、剧集只有一个」。取回后剧集 tab 才真的变多。
+     * 取不回来的链接会出现在 failed 里（逐条给原因），不会被当成成功。
+     */
+    expandHint: async (
+        sourceId: string,
+        messageId: number
+    ): Promise<serviceModels.HintExpandReport> =>
+        unwrap(await ResourcesService.ExpandHint(sourceId, messageId), "取回线索链接失败"),
 };
 
 // ---- 本地 HTTP 服务（tdl --serve） ----

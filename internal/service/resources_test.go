@@ -1419,3 +1419,78 @@ func TestResourcesKeywordIgnoresPunctuation(t *testing.T) {
 		t.Fatalf("looseQuery 折叠不对：%q", got)
 	}
 }
+
+// ── 线索展开（把文本清单里的链接取回成真实资源）──────────────────────────
+
+// TestResourcesExpandHintReadsLinksAndReports 守住线索展开这条链路的三个要点：
+//  1. 链接是从库里那条线索真实读出来的（不是前端传进来的，前端只给定位）；
+//  2. 取不回来的链接要原样回传（界面要逐条显示原因，不能只说「部分失败」）；
+//  3. 没接入实现 / 线索不在库里 / 线索里没有链接，三种情况必须分别是
+//     INDEX_FAILED、not_found、invalid_argument，不能都当成功返回 0。
+func TestResourcesExpandHintReadsLinksAndReports(t *testing.T) {
+	f := newFixture(t)
+	f.exec(t, `INSERT INTO listing_hints (source_id, message_id, text, links_json, names_json, created_at)
+        VALUES ('src1', 960, '清单：橙•琼明神女录', '["https://t.me/abc/11","https://t.me/abc/12"]', '[]', ?)`,
+		testLater)
+	// 没有链接的线索（纯文本）。
+	f.exec(t, `INSERT INTO listing_hints (source_id, message_id, text, links_json, names_json, created_at)
+        VALUES ('src1', 961, '本周无链接清单', '[]', '[]', ?)`, testNow)
+
+	// 未接入实现：必须明确报错，不能假装「取回 0 条」。
+	svcNoFn := f.service(t)
+	if _, fail := svcNoFn.ExpandHint("src1", 960); fail == nil || fail.Code != string(CodeIndexFailed) {
+		t.Fatalf("未接入时应报 INDEX_FAILED，实际 %+v", fail)
+	}
+
+	svc := f.service(t)
+	var gotLinks []string
+	svc.SetHintExpander(func(ctx context.Context, indexPath string, links []string) (HintExpandReport, error) {
+		gotLinks = links
+		if !strings.HasSuffix(filepath.ToSlash(indexPath), "search_index.db") {
+			t.Errorf("应把索引库路径交给实现，实际 %q", indexPath)
+		}
+		return HintExpandReport{
+			Links:     len(links),
+			Fetched:   1,
+			Channels:  1,
+			Resources: 1,
+			Inserted:  1,
+			Failed: []HintLinkFailure{
+				{Link: "https://t.me/abc/12", Reason: "取消息失败：消息不存在"},
+			},
+		}, nil
+	})
+
+	rep, fail := svc.ExpandHint("src1", 960)
+	if fail != nil {
+		t.Fatalf("展开线索失败: %+v", fail)
+	}
+	if len(gotLinks) != 2 || gotLinks[0] != "https://t.me/abc/11" {
+		t.Fatalf("应该把库里的两条链接原样交给实现，实际 %v", gotLinks)
+	}
+	if rep.SourceID != "src1" || rep.MessageID != 960 {
+		t.Fatalf("回执要带定位，实际 %+v", rep)
+	}
+	if rep.Inserted != 1 || rep.Fetched != 1 || rep.Channels != 1 {
+		t.Fatalf("计数没透传：%+v", rep)
+	}
+	if len(rep.Failed) != 1 || rep.Failed[0].Link != "https://t.me/abc/12" {
+		t.Fatalf("取不回来的链接要原样回传，实际 %+v", rep.Failed)
+	}
+
+	// 线索不在库里：报 not_found，而不是「0 条成功」。
+	if _, fail := svc.ExpandHint("src1", 999999); fail == nil ||
+		fail.Code != string(apperr.CodeNotFound) {
+		t.Fatalf("线索不存在应报 not_found，实际 %+v", fail)
+	}
+	// 线索里没有链接：报 invalid_argument 并说明原因。
+	if _, fail := svc.ExpandHint("src1", 961); fail == nil ||
+		fail.Code != string(apperr.CodeInvalidArgument) {
+		t.Fatalf("没有链接应报 invalid_argument，实际 %+v", fail)
+	}
+	// 定位参数不完整：先拦下来，不去碰库。
+	if _, fail := svc.ExpandHint("", 0); fail == nil ||
+		fail.Code != string(apperr.CodeInvalidArgument) {
+		t.Fatalf("空定位应报 invalid_argument，实际 %+v", fail)
+	}
+}

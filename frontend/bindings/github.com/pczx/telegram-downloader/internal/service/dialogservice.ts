@@ -56,6 +56,13 @@ export function OpenFile(path: string): $CancellablePromise<$models.ErrorPayload
 }
 
 /**
+ * OpenTelegram 把一条 Telegram 消息链接在 Telegram 客户端里打开。
+ */
+export function OpenTelegram(raw: string): $CancellablePromise<$models.ErrorPayload | null> {
+    return $Call.ByID(4191064689, raw);
+}
+
+/**
  * OpenURL 用系统默认浏览器打开一个 http/https 链接。
  */
 export function OpenURL(raw: string): $CancellablePromise<$models.ErrorPayload | null> {

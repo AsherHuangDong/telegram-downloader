@@ -22,6 +22,13 @@ export function Close(): $CancellablePromise<void> {
 }
 
 /**
+ * ExpandHint 把一条线索里的链接逐条取回并落库，返回真实计数。
+ */
+export function ExpandHint(sourceID: string, messageID: number): $CancellablePromise<[$models.HintExpandReport, $models.ErrorPayload | null]> {
+    return $Call.ByID(4213665792, sourceID, messageID);
+}
+
+/**
  * GetSeries 返回一部剧的详情与集列表。
  * 
  * 集列表排序键是 (release_batch_id, episode_number)：同一个 release_batch_id 内
@@ -116,4 +123,11 @@ export function PreparePeers(chatIDs: number[] | null): $CancellablePromise<[$mo
  */
 export function Search(req: $models.ResourceSearchRequest): $CancellablePromise<[$models.ResourceSearchReport, $models.ErrorPayload | null]> {
     return $Call.ByID(2071138661, req);
+}
+
+/**
+ * SetHintExpander 注入线索展开实现（只能从 Go 侧注入，不做成导出方法）。
+ */
+export function SetHintExpander(fn: $models.HintExpandFunc): $CancellablePromise<void> {
+    return $Call.ByID(4019197453, fn);
 }

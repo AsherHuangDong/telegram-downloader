@@ -484,18 +484,31 @@ export function ResourcesPage({
                     pages: 2,
                     cursor,
                 });
+                // 提示条要说清「这次到底有没有新东西」：以前只报「新增资源 N」，
+                // 翻第二页命中的消息库里都有时就是 0，看上去像翻页没生效。
                 const bits = [
-                    `搜索「${rep.query}」：${rep.channels} 个频道 / ${rep.scanned} 条消息 / 新增资源 ${rep.resources}`,
+                    `搜索「${rep.query}」：${rep.channels} 个频道 / ${rep.scanned} 条消息`,
                 ];
+                if (rep.inserted > 0) {
+                    bits.push(`新增资源 ${rep.inserted} 条`);
+                } else if (rep.resources > 0) {
+                    bits.push(`这 ${rep.resources} 条消息库里都有（没有新资源）`);
+                } else {
+                    bits.push("没有可入库的资源");
+                }
                 if (rep.hints > 0) {
                     bits.push(`线索 ${rep.hints}`);
                 }
                 if (rep.throttled) {
                     bits.push("这次一条都没拿到（可能被限流或关键词太窄），稍后再试");
                 } else if (rep.hasMore) {
-                    bits.push("还有下一页，点「继续翻页」接着搜");
+                    bits.push(
+                        cursor === ""
+                            ? "还有下一页，点「继续翻页」接着搜"
+                            : "还有更早的一页，点「继续翻页」接着搜"
+                    );
                 } else if (cursor !== "") {
-                    bits.push("已到最后一页");
+                    bits.push("已到最后一页（再往后没有命中）");
                 }
                 setNotice(bits.join(" · "));
                 setOnlineQuery(q);
@@ -738,12 +751,57 @@ export function ResourcesPage({
         }
     };
 
-    /** openLink 用系统默认浏览器打开链接（应用内 webview 里 target=_blank 打不开）。 */
+    /** openLink 在 Telegram 客户端里打开一条消息链接（跳到对应频道的那条消息）。 */
     const openLink = async (link: string) => {
         try {
-            await dialogs.openUrl(link);
+            await dialogs.openTelegram(link);
+        } catch (err) {
+            // 没装客户端时后端会退回浏览器并带回说明——要显示出来，不能当跳转成功。
+            setNotice(errorMessage(err));
+        }
+    };
+
+    // 正在「取回链接」的线索（key，空表示没有在跑）。同时只跑一条，避免一串 RPC 打架。
+    const [expandingKey, setExpandingKey] = useState("");
+
+    /**
+     * expandHint 把这条线索里的链接逐条取回并入库。
+     *
+     * 为什么要有这个动作（真机反馈，2027-01-02）：线索正文里一串 t.me 链接，
+     * 但那些链接背后的文件从来没进过库，于是「线索一大堆、剧集只有一个」。
+     * 取回后走的是与在线搜索同源的落库路径，剧集 tab 才会真的变多。
+     * 取不回来的链接逐条列原因，不假装成功。
+     */
+    const expandHint = async (it: HintItem) => {
+        const key = `${it.sourceId}:${it.messageId}`;
+        if (expandingKey !== "") {
+            return;
+        }
+        setExpandingKey(key);
+        setNotice("");
+        try {
+            const rep = await resources.expandHint(it.sourceId, it.messageId);
+            const bits = [
+                `取回 ${rep.links} 条链接：拿到 ${rep.fetched} 条消息`,
+                `涉及 ${rep.channels} 个频道`,
+                `新增资源 ${rep.inserted} 条（本批共 ${rep.resources} 条）`,
+            ];
+            if (rep.hints > 0) {
+                bits.push(`新增线索 ${rep.hints} 条`);
+            }
+            const failed = rep.failed ?? [];
+            if (failed.length > 0) {
+                bits.push(
+                    `${failed.length} 条取不回来（例：${failed[0].link} — ${failed[0].reason}）`
+                );
+            }
+            setNotice(bits.join(" · "));
+            setDataVersion((v) => v + 1);
+            void loadStatus();
         } catch (err) {
             setNotice(errorMessage(err));
+        } finally {
+            setExpandingKey("");
         }
     };
 
@@ -1395,9 +1453,10 @@ export function ResourcesPage({
                                 const lines = (it.text ?? "").split("\n");
                                 const links = it.links ?? [];
                                 const clipped = !open && lines.length > 6;
-                                // 「展开」一次管两件事：正文超过 6 行、以及那一串链接。
-                                // 链接默认收起——12 个链接铺开一张卡就占半屏，一屏只看得见两条线索。
-                                const canExpand = lines.length > 6 || links.length > 0;
+                                // 「展开」只管正文太长；链接不再藏进展开里——
+                                // 链接是这张卡的可操作部分，藏起来等于让人找不到入口。
+                                const canExpand = lines.length > 6;
+                                const busy = expandingKey === key;
                                 return (
                                     <div className="res-hint" key={key}>
                                         <div className="res-hint-head">
@@ -1411,7 +1470,7 @@ export function ResourcesPage({
                                                     : ""}
                                             </span>
                                             {/* 没有 URL 的线索（纯 caption）也要能一键复制，
-                                                不能只靠展开后的链接区——那种线索展开后是空的。 */}
+                                                不能只靠链接区——那种线索没有链接行。 */}
                                             <button
                                                 className="btn btn-ghost btn-xs"
                                                 title="复制这条线索的全文"
@@ -1419,6 +1478,20 @@ export function ResourcesPage({
                                             >
                                                 {copiedLink === key ? "已复制" : "复制"}
                                             </button>
+                                            {/* 线索里的链接「取回来」才算真资源：点了才会去
+                                                逐条取消息并入库，剧集 tab 才会多起来。 */}
+                                            {links.length > 0 && (
+                                                <button
+                                                    className="btn btn-ghost btn-xs"
+                                                    title="把这些链接对应的消息逐条取回并入库"
+                                                    disabled={busy}
+                                                    onClick={() => void expandHint(it)}
+                                                >
+                                                    {busy
+                                                        ? "取回中…"
+                                                        : `取回 ${links.length} 条链接`}
+                                                </button>
+                                            )}
                                             {canExpand && (
                                                 <button
                                                     className="btn btn-ghost btn-xs"
@@ -1433,31 +1506,33 @@ export function ResourcesPage({
                                                 </button>
                                             )}
                                         </div>
-                                        <div className={clipped ? "res-hint-text is-clipped" : "res-hint-text"}>
-                                            {(open ? lines : lines.slice(0, 6)).join("\n")}
+                                        {/* 文案与链接是同一个整体：链接紧跟在正文下面、
+                                            同一块里按行排，不再单独开一块「链接区」。
+                                            点链接是在 Telegram 里跳到那条消息，不是开浏览器。
+                                            只有正文那段会被 6 行折叠，链接永远可见。 */}
+                                        <div className="res-hint-text">
+                                            <span className={clipped ? "res-hint-clip" : ""}>
+                                                {(open ? lines : lines.slice(0, 6)).join("\n")}
+                                            </span>
+                                            {links.map((link) => (
+                                                <span className="res-hint-link" key={link}>
+                                                    <button
+                                                        className="res-hint-link-text"
+                                                        title="在 Telegram 里跳到这条消息"
+                                                        onClick={() => void openLink(link)}
+                                                    >
+                                                        {link}
+                                                    </button>
+                                                    <button
+                                                        className="btn btn-ghost btn-xs"
+                                                        title="复制这条链接"
+                                                        onClick={() => void copyLink(link)}
+                                                    >
+                                                        {copiedLink === link ? "已复制" : "复制"}
+                                                    </button>
+                                                </span>
+                                            ))}
                                         </div>
-                                        {open && links.length > 0 && (
-                                            <div className="res-hint-links">
-                                                {links.map((link) => (
-                                                    <span className="res-hint-link" key={link}>
-                                                        <button
-                                                            className="res-hint-link-text"
-                                                            title="在系统浏览器里打开"
-                                                            onClick={() => void openLink(link)}
-                                                        >
-                                                            {link}
-                                                        </button>
-                                                        <button
-                                                            className="btn btn-ghost btn-xs"
-                                                            title="复制这条链接"
-                                                            onClick={() => void copyLink(link)}
-                                                        >
-                                                            {copiedLink === link ? "已复制" : "复制"}
-                                                        </button>
-                                                    </span>
-                                                ))}
-                                            </div>
-                                        )}
                                     </div>
                                 );
                             })}

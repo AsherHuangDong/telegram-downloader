@@ -144,6 +144,8 @@ func main() { // 集中加载配置，启动即校验，失败快速退出。
 	// 频道搜索按官方游标翻页），结果写进同一份索引库。没登录时调用会报错回来。
 	resourcesService := service.NewResourcesServiceWithSearch(
 		cfg.DataDir, tgClient, newResourceSearcher(tgClient))
+	// 线索展开：把文本清单里的 t.me 链接取回成真实资源（剧集随之变多）。
+	resourcesService.SetHintExpander(newHintExpander(tgClient))
 	defer func() { _ = resourcesService.Close() }()
 
 	app := application.New(application.Options{

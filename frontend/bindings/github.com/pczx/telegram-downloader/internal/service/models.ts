@@ -179,6 +179,53 @@ export interface ExportResult {
 }
 
 /**
+ * HintExpandFunc 是「按链接取回消息并落库」的实现，由 main 注入。
+ * 
+ * 与 ResourceSearchFunc 同理：查询层不依赖连接层，写库由注入方负责。
+ */
+export type HintExpandFunc = any;
+
+/**
+ * HintExpandReport 是一次线索展开的结果。
+ */
+export interface HintExpandReport {
+    "sourceId": string;
+    "messageId": number;
+
+    /**
+     * Links 参与处理的链接数（去重后）。
+     */
+    "links": number;
+
+    /**
+     * Fetched 成功取回的消息条数。
+     */
+    "fetched": number;
+
+    /**
+     * Channels 涉及多少个频道。
+     */
+    "channels": number;
+
+    /**
+     * Resources 本批落库的资源行数；Inserted 其中新增的。
+     */
+    "resources": number;
+    "inserted": number;
+    "hints": number;
+
+    /**
+     * Failed 取不回来的链接与原因（界面要能逐条看，不能只说「部分失败」）。
+     */
+    "failed"?: HintLinkFailure[] | null;
+
+    /**
+     * ElapsedMs 耗时。
+     */
+    "elapsedMs": number;
+}
+
+/**
  * HintFilter 是 ListHints 的入参。
  */
 export interface HintFilter {
@@ -206,6 +253,14 @@ export interface HintItem {
     "links": string[] | null;
     "names": string[] | null;
     "createdAt": string;
+}
+
+/**
+ * HintLinkFailure 是一条链接取不回来的原因。
+ */
+export interface HintLinkFailure {
+    "link": string;
+    "reason": string;
 }
 
 /**
@@ -555,6 +610,14 @@ export interface ResourceSearchReport {
     "channels": number;
     "scanned": number;
     "resources": number;
+
+    /**
+     * Inserted 是这批结果里**新入库**的资源条数（重复命中的是 0）。
+     * 
+     * 界面用它区分「这一页真的带来新东西」与「这一页命中的消息库里早就有」，
+     * 后者以前只显示「新增资源 0」，看着像翻页没生效。
+     */
+    "inserted": number;
     "hints": number;
     "nextCursor"?: string;
     "hasMore": boolean;

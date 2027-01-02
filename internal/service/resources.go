@@ -88,6 +88,10 @@ type ResourcesService struct {
 	// searcher 是「在线搜索」的实现（main 注入 telegram.Client 的搜索内核）。
 	// 为 nil 时 Search 明确报「未接入」，不会假装成功。
 	searcher ResourceSearchFunc
+
+	// expander 是「把线索里的消息链接取回并落库」的实现（main 注入）。
+	// 为 nil 时 ExpandHint 明确报「未接入」，不会假装成功。
+	expander HintExpandFunc
 }
 
 // NewResourcesService 创建资源发现查询服务。dataDir 为空时按 TD_GUI_DATA_DIR →
@@ -1664,7 +1668,12 @@ type ResourceSearchReport struct {
 	Channels   int    `json:"channels"`
 	Scanned    int    `json:"scanned"`
 	Resources  int    `json:"resources"`
-	Hints      int    `json:"hints"`
+	// Inserted 是这批结果里**新入库**的资源条数（重复命中的是 0）。
+	//
+	// 界面用它区分「这一页真的带来新东西」与「这一页命中的消息库里早就有」，
+	// 后者以前只显示「新增资源 0」，看着像翻页没生效。
+	Inserted int `json:"inserted"`
+	Hints    int `json:"hints"`
 	NextCursor string `json:"nextCursor,omitempty"`
 	HasMore    bool   `json:"hasMore"`
 	ElapsedMs  int64  `json:"elapsedMs"`
@@ -1751,3 +1760,124 @@ func (s *ResourcesService) Search(req ResourceSearchRequest) (ResourceSearchRepo
 // searchTimeout 是一次在线搜索的总时限：两条腿 × 每页 100 条 × 最多 20 页，
 // 真机实测「2 页 + 12 个频道」约 22 秒，给到 180s 留足慢网与翻页余量。
 const searchTimeout = 180 * time.Second
+
+// ── 线索展开（把文本清单里的消息链接取回成真实资源）────────────────────
+//
+// 背景（真机报障，2027-01-02）：「线索」tab 有几十条清单消息，每条正文里一串
+// t.me 链接，可「剧集」只有一个——因为剧集只统计真实文件资源，而清单消息里的
+// 链接从来没被取回来过。这里给线索卡加一个显式的「取回链接」动作：按链接逐条
+// 取消息 → 走与搜索同源的落库路径 → 剧集随之变多。
+//
+// 红线：取不回来的链接逐条上报原因，不造资源、不报成功。
+
+// HintLinkFailure 是一条链接取不回来的原因。
+type HintLinkFailure struct {
+	Link   string `json:"link"`
+	Reason string `json:"reason"`
+}
+
+// HintExpandReport 是一次线索展开的结果。
+type HintExpandReport struct {
+	SourceID  string `json:"sourceId"`
+	MessageID int    `json:"messageId"`
+	// Links 参与处理的链接数（去重后）。
+	Links int `json:"links"`
+	// Fetched 成功取回的消息条数。
+	Fetched int `json:"fetched"`
+	// Channels 涉及多少个频道。
+	Channels int `json:"channels"`
+	// Resources 本批落库的资源行数；Inserted 其中新增的。
+	Resources int `json:"resources"`
+	Inserted  int `json:"inserted"`
+	Hints     int `json:"hints"`
+	// Failed 取不回来的链接与原因（界面要能逐条看，不能只说「部分失败」）。
+	Failed []HintLinkFailure `json:"failed,omitempty"`
+	// ElapsedMs 耗时。
+	ElapsedMs int64 `json:"elapsedMs"`
+}
+
+// HintExpandFunc 是「按链接取回消息并落库」的实现，由 main 注入。
+//
+// 与 ResourceSearchFunc 同理：查询层不依赖连接层，写库由注入方负责。
+type HintExpandFunc func(ctx context.Context, indexPath string, links []string) (HintExpandReport, error)
+
+// SetHintExpander 注入线索展开实现（只能从 Go 侧注入，不做成导出方法）。
+func (s *ResourcesService) SetHintExpander(fn HintExpandFunc) {
+	s.mu.Lock()
+	s.expander = fn
+	s.mu.Unlock()
+}
+
+// ExpandHint 把一条线索里的链接逐条取回并落库，返回真实计数。
+func (s *ResourcesService) ExpandHint(sourceID string, messageID int) (HintExpandReport, *ErrorPayload) {
+	sourceID = strings.TrimSpace(sourceID)
+	if sourceID == "" || messageID <= 0 {
+		return HintExpandReport{}, ptr(Failuref(apperr.CodeInvalidArgument, "线索定位参数不完整"))
+	}
+
+	s.mu.Lock()
+	fn := s.expander
+	s.mu.Unlock()
+	if fn == nil {
+		return HintExpandReport{}, ptr(Failuref(CodeIndexFailed,
+			"取回线索链接未接入（需要已登录的 Telegram 连接）"))
+	}
+
+	// 读链接清单：只读连接读一次就关，别让长驻快照挡住后面的写。
+	readCtx, cancelRead := context.WithTimeout(context.Background(), defaultQueryTimeout)
+	links, fail := s.hintLinks(readCtx, sourceID, messageID)
+	cancelRead()
+	if fail != nil {
+		return HintExpandReport{}, fail
+	}
+	if len(links) == 0 {
+		return HintExpandReport{}, ptr(Failuref(apperr.CodeInvalidArgument,
+			"这条线索里没有链接（纯文本清单），没有可取的资源"))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), hintExpandTimeout)
+	defer cancel()
+	_ = s.Close()
+
+	started := time.Now()
+	rep, err := fn(ctx, s.IndexPath(), links)
+	if err != nil {
+		if isBusyErr(err) {
+			return HintExpandReport{}, ptr(Failuref(CodeIndexBusy,
+				"索引库正被占用（采集可能正在跑），稍后重试"))
+		}
+		return HintExpandReport{}, ptr(Failuref(CodeIndexFailed, "取回线索链接失败："+err.Error()))
+	}
+	rep.SourceID = sourceID
+	rep.MessageID = messageID
+	if rep.ElapsedMs == 0 {
+		rep.ElapsedMs = time.Since(started).Milliseconds()
+	}
+	_ = s.Close()
+	return rep, nil
+}
+
+// hintLinks 读出某条线索的链接清单。
+func (s *ResourcesService) hintLinks(ctx context.Context, sourceID string, messageID int) ([]string, *ErrorPayload) {
+	tx, fail := s.readTx(ctx)
+	if fail != nil {
+		return nil, fail
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var raw string
+	err := tx.QueryRowContext(ctx,
+		`SELECT links_json FROM listing_hints WHERE source_id = ? AND message_id = ?`,
+		sourceID, messageID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ptr(Failuref(apperr.CodeNotFound, "这条线索不在索引库里（可能已随库重建）"))
+	}
+	if err != nil {
+		return nil, ptr(classifyQueryErr(err))
+	}
+	return decodeStringArray(raw), nil
+}
+
+// hintExpandTimeout 是一次线索展开的总时限：一条链接一次 RPC，
+// 一条线索常见 10–20 条链接，给 120s 留足慢网余量。
+const hintExpandTimeout = 120 * time.Second

@@ -4273,6 +4273,14 @@ body {
     word-break: break-word;
 }
 
+/* 正文超过 6 行时只折这一段：链接跟正文是同一块，但不能被折没。 */
+.res-hint-clip {
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 6;
+    display: -webkit-box;
+    overflow: hidden;
+}
+
 .res-hint-text.is-clipped {
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 6;
@@ -4286,6 +4294,7 @@ body {
     gap: 2px;
 }
 
+/* 链接行与正文同处一块，靠左对齐成列，不再单独包一层背景块。 */
 .res-hint-link {
     align-items: center;
     color: var(--text-dim);
@@ -4293,6 +4302,7 @@ body {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 11px;
     gap: 6px;
+    margin-top: 2px;
     overflow-wrap: anywhere;
 }
 
